@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
   const auto& cfg = engine.config();
   const auto& st0 = engine.stats();
   std::fprintf(stderr,
-               "[ModelDock Native Metal] %s (arch=%s, L=%u, H=%u, I=%u, heads=%u/%u, D=%u, vocab=%u, qk_norm=%s)\n",
+               "[Mako Native Metal] %s (arch=%s, L=%u, H=%u, I=%u, heads=%u/%u, D=%u, vocab=%u, qk_norm=%s)\n",
                cfg.name.c_str(), cfg.arch.c_str(), cfg.n_layers, cfg.hidden_size, cfg.inter_size,
                cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size, cfg.has_qk_norm ? "yes" : "no");
   std::fprintf(stderr,

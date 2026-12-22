@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"modeldock/internal/vault"
+	"mako/internal/vault"
 )
 
 func testSecrets() *vault.Box {

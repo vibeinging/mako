@@ -392,19 +392,21 @@ class PleAccelerator {
       if (home && home[0] != '\0') {
         size_t slash = blob_path.find_last_of('/');
         std::string base = (slash == std::string::npos) ? blob_path : blob_path.substr(slash + 1);
-        std::string cache_dir = std::string(home) + "/Library/Caches/ModelDock/ple";
+        std::string cache_dir = std::string(home) + "/Library/Caches/Mako/ple";
         std::string mirror_path = cache_dir + "/" + base + ".ple";
         struct stat mst {};
         if (::stat(mirror_path.c_str(), &mst) == 0 && static_cast<uint64_t>(mst.st_size) == n_bytes) {
           open_path = mirror_path;
           ple_fd_base_ = 0u;
-        } else if (const char* opt = std::getenv("MODELDOCK_PLE_NVME_CACHE");
+        } else if (const char* opt = std::getenv("MAKO_PLE_NVME_CACHE")
+                                         ? std::getenv("MAKO_PLE_NVME_CACHE")
+                                         : std::getenv("MODELDOCK_PLE_NVME_CACHE");
                    opt && std::strcmp(opt, "1") == 0) {
           struct statvfs svfs {};
           if (::statvfs(home, &svfs) == 0 &&
               static_cast<uint64_t>(svfs.f_bavail) * static_cast<uint64_t>(svfs.f_frsize) >=
                   n_bytes + (12ULL << 30)) {
-            ::mkdir((std::string(home) + "/Library/Caches/ModelDock").c_str(), 0700);
+            ::mkdir((std::string(home) + "/Library/Caches/Mako").c_str(), 0700);
             ::mkdir(cache_dir.c_str(), 0700);
             std::string tmp_path = mirror_path + ".tmp";
             int sfd = ::open(blob_path.c_str(), O_RDONLY);
@@ -3355,8 +3357,10 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       std::vector<int32_t> context_tokens(prompt_ids.begin(), prompt_ids.end());
       context_tokens.reserve(prompt_ids.size() + params.max_tokens);
 
-      const bool force_dflash = (std::getenv("MODELDOCK_DFLASH_ALWAYS") != nullptr &&
-                                 std::strcmp(std::getenv("MODELDOCK_DFLASH_ALWAYS"), "1") == 0);
+      const char* force_env = std::getenv("MAKO_DFLASH_ALWAYS")
+                                  ? std::getenv("MAKO_DFLASH_ALWAYS")
+                                  : std::getenv("MODELDOCK_DFLASH_ALWAYS");
+      const bool force_dflash = (force_env != nullptr && std::strcmp(force_env, "1") == 0);
       const bool can_use_mtp_gear = !force_dflash && impl_->mtp.loaded && impl_->b_mtp_pending_h && fast_gpu_greedy;
 
       const uint32_t max_draft = std::clamp<uint32_t>(impl_->dflash_max_draft, 1u, 7u);

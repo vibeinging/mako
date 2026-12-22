@@ -2,6 +2,9 @@ package vault
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -31,5 +34,28 @@ func TestEncryptionPersistenceAndTamper(t *testing.T) {
 	wrong := &Box{LoadKey: func() ([]byte, error) { return bytes.Repeat([]byte{8}, 32), nil }}
 	if _, e = wrong.Decrypt(sealed); e == nil {
 		t.Fatal("wrong master key accepted")
+	}
+}
+
+func TestLegacyAADBackwardCompatibility(t *testing.T) {
+	key := bytes.Repeat([]byte{9}, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := bytes.Repeat([]byte{3}, gcm.NonceSize())
+	legacyCipher := base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte("legacy-secret-key"), []byte("modeldock:v1")))
+
+	box := &Box{LoadKey: func() ([]byte, error) { return key, nil }}
+	got, err := box.Decrypt(legacyCipher)
+	if err != nil || got != "legacy-secret-key" {
+		t.Fatalf("legacy AAD decrypt failed: got=%q err=%v", got, err)
+	}
+	if _, err := box.Decrypt(legacyCipher[:len(legacyCipher)-4] + "ZZZZ"); err == nil {
+		t.Fatal("tampered legacy ciphertext accepted")
 	}
 }

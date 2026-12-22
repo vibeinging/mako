@@ -1701,38 +1701,44 @@ std::string find_default_dflash2_gguf() {
   namespace fs = std::filesystem;
   std::error_code ec;
 
-  if (const char* env_p = std::getenv("MODELDOCK_DFLASH2_PATH"); env_p && env_p[0] != '\0') {
-    fs::path p(env_p);
-    if (fs::is_regular_file(p, ec)) {
-      return p.string();
+  for (const char* env_name : {"MAKO_DFLASH2_PATH", "MODELDOCK_DFLASH2_PATH"}) {
+    if (const char* env_p = std::getenv(env_name); env_p && env_p[0] != '\0') {
+      fs::path p(env_p);
+      if (fs::is_regular_file(p, ec)) {
+        return p.string();
+      }
     }
   }
 
   const char* home = std::getenv("HOME");
   if (!home || home[0] == '\0') return "";
 
-  fs::path dir = fs::path(home) / "Library" / "Caches" / "ModelDock" / "drafters";
-  if (!fs::is_directory(dir, ec)) return "";
+  for (const char* app_dir : {"Mako", "ModelDock"}) {
+    fs::path dir = fs::path(home) / "Library" / "Caches" / app_dir / "drafters";
+    if (!fs::is_directory(dir, ec)) continue;
 
-  fs::path preferred = dir / "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf";
-  if (fs::is_regular_file(preferred, ec)) {
-    return preferred.string();
-  }
+    fs::path preferred = dir / "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf";
+    if (fs::is_regular_file(preferred, ec)) {
+      return preferred.string();
+    }
 
-  std::vector<std::string> matches;
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    if (!entry.is_regular_file(ec)) continue;
-    const std::string fname = entry.path().filename().string();
-    const std::string lower = to_lower_ascii(fname);
-    if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".part") == 0) continue;
-    if (lower.size() < 5 || lower.compare(lower.size() - 5, 5, ".gguf") != 0) continue;
-    if (lower.find("dflash2") != std::string::npos) {
-      matches.push_back(entry.path().string());
+    std::vector<std::string> matches;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      if (!entry.is_regular_file(ec)) continue;
+      const std::string fname = entry.path().filename().string();
+      const std::string lower = to_lower_ascii(fname);
+      if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".part") == 0) continue;
+      if (lower.size() < 5 || lower.compare(lower.size() - 5, 5, ".gguf") != 0) continue;
+      if (lower.find("dflash2") != std::string::npos) {
+        matches.push_back(entry.path().string());
+      }
+    }
+    if (!matches.empty()) {
+      std::sort(matches.begin(), matches.end());
+      return matches.front();
     }
   }
-  if (matches.empty()) return "";
-  std::sort(matches.begin(), matches.end());
-  return matches.front();
+  return "";
 }
 
 // Pure-C++ bridge helpers used by md_dflash2_test.cpp (allows compiling test as -x c++)

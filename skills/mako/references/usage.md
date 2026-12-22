@@ -1,8 +1,8 @@
-# ModelDock 使用说明
+# Mako 使用说明
 
 ## 第一次配置
 
-1. 打开 ModelDock，在“厂商连接”点击“添加连接”，选择厂商模板。
+1. 打开 Mako，在“厂商连接”点击“添加连接”，选择厂商模板。
 2. 填写连接名称、完整 Base URL 与该连接的 API Key。连接名称是自己的备注，例如“项目1”；同一厂商的不同 Key / 业务空间分别添加连接。模板只是默认值，地址可改成对应地区、业务空间、加速域名或代理根地址。
 3. 点击“保存并获取模型”，从厂商清单勾选模型。清单不代表所有模型均已开通；厂商没有列表接口或查询失败时，可手动填写准确的上游模型 ID。
 4. 在“模型库”检查模型已启用，再到“接入 Agent”选择模型、复制配置。CLI `models` 和本地 `GET /v1/models` 只显示已选入并启用的本地模型，不是厂商的全部模型。
@@ -17,7 +17,7 @@ OpenAI 兼容客户端：
 
 ```dotenv
 OPENAI_BASE_URL=http://127.0.0.1:17321/v1
-OPENAI_API_KEY=modeldock-local
+OPENAI_API_KEY=mako-local
 OPENAI_MODEL=从目录选出的完整模型别名
 ```
 
@@ -25,24 +25,24 @@ Anthropic 原生客户端：
 
 ```dotenv
 ANTHROPIC_BASE_URL=http://127.0.0.1:17321
-ANTHROPIC_API_KEY=modeldock-local
+ANTHROPIC_API_KEY=mako-local
 ANTHROPIC_MODEL=从目录选出的完整模型别名
 ```
 
-这些变量仅在目标项目确实读取它们时有效。也可将相同值传给项目已有的 SDK 构造参数或配置文件；不要给已经包含 `/v1` 的地址重复拼接 `/v1`。`modeldock-local` 是占位值，真实厂商 Key 由本机服务在转发时注入。
+这些变量仅在目标项目确实读取它们时有效。也可将相同值传给项目已有的 SDK 构造参数或配置文件；不要给已经包含 `/v1` 的地址重复拼接 `/v1`。`mako-local` 是占位值，真实厂商 Key 由本机服务在转发时注入。
 
 | 协议 | 当前接口 |
 | --- | --- |
 | OpenAI 兼容 | `/v1/chat/completions`、`/v1/responses`、`/v1/embeddings` |
 | Anthropic 原生 | `/v1/messages`、`/v1/messages/count_tokens` |
 
-选择相应协议的路由。Anthropic 客户端（如 Claude Code）通过 `/v1/messages` 调用 OpenAI 兼容路由（包括 `ModelDock Native` 本机 Metal 模型）时，ModelDock 会自动进行流式/非流式协议桥接；Chat 与 Responses 不自动互转，也不会自动切换备用模型。框架需要 Responses 时，不能因厂商支持 Chat 就推断其支持 Responses。
+选择相应协议的路由。Anthropic 客户端（如 Claude Code）通过 `/v1/messages` 调用 OpenAI 兼容路由（包括 `Mako Native` 本机 Metal 模型）时，Mako 会自动进行流式/非流式协议桥接；Chat 与 Responses 不自动互转，也不会自动切换备用模型。框架需要 Responses 时，不能因厂商支持 Chat 就推断其支持 Responses。
 
 ## 看板和预估费用
 
 - “总览”支持今天、近 7 天、近 30 天；可按连接 / 模型筛选，并切换厂商、连接、模型排行。
 - Token 由厂商返回的 `usage` 采集。旧请求、未返回完整用量的请求显示未知，不能补造成 0。输入包含缓存，输出包含推理，不重复相加。
-- Chat 流式调用需要厂商支持并返回 usage；客户端可按厂商支持情况设置 `stream_options: {"include_usage": true}`。ModelDock 不强行添加，未返回时不猜算。
+- Chat 流式调用需要厂商支持并返回 usage；客户端可按厂商支持情况设置 `stream_options: {"include_usage": true}`。Mako 不强行添加，未返回时不猜算。
 - 点击“设置单价”，按 **每百万 Token** 填写输入、输出及可选缓存价格。免费模型填 0；缺用量、缓存信息或需要的缓存单价时不估价。单价按连接与上游模型保存，只影响之后的请求。
 - CNY / USD 分开，不换汇合计。这里只做 Token 估价，套餐、折扣和实际账单以厂商为准；没有余额查询。
 - 首字节可能是角色块或心跳；首次有效内容与流式生成速度是另一项观测，不能据此判断人的活跃时长或工具执行时间。
@@ -57,8 +57,8 @@ ANTHROPIC_MODEL=从目录选出的完整模型别名
 - **查不到模型**：先看 App 是否运行、连接和模型是否启用；用户的“项目”应匹配目录的连接名称。厂商尚未选入的模型不会出现在本地目录。
 - **出现多个候选**：展示厂商 / 连接 / 上游模型 / 完整别名，使用用户明确选定的那一条。
 - **连接失败**：检查本地服务、完整 Base URL、地区 / 业务空间、上游模型 ID 和目标接口协议。保留实际地址和模型 ID，依据错误修正，不擅自恢复模板默认值或换模型。
-- **生成配置但 Agent 未生效**：查项目是否加载 `.env.modeldock` 或对应 JSON、是否被其他配置覆盖、运行进程是否已重载。
-- **看板没有 Token / 费用**：检查请求是否经 ModelDock，厂商是否返回完整 usage，单价和所需缓存价格是否已设置。缺失用量并不等于免费。
+- **生成配置但 Agent 未生效**：查项目是否加载 `.env.mako` 或对应 JSON、是否被其他配置覆盖、运行进程是否已重载。
+- **看板没有 Token / 费用**：检查请求是否经 Mako，厂商是否返回完整 usage，单价和所需缓存价格是否已设置。缺失用量并不等于免费。
 
 查询目录不调用模型。用户要求测试时只执行该任务需要的调用，不自动遍历模型或无限重试。
 
@@ -69,8 +69,8 @@ ANTHROPIC_MODEL=从目录选出的完整模型别名
 ```json
 {
   "mcpServers": {
-    "modeldock": {
-      "command": "/Applications/ModelDock.app/Contents/MacOS/modeldock-service",
+    "mako": {
+      "command": "/Applications/Mako.app/Contents/MacOS/mako-service",
       "args": ["mcp"]
     }
   }

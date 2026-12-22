@@ -41,7 +41,7 @@ func (b *Box) Encrypt(s string) (string, error) {
 	if _, e = rand.Read(n); e != nil {
 		return "", e
 	}
-	return base64.StdEncoding.EncodeToString(a.Seal(n, n, []byte(s), []byte("modeldock:v1"))), nil
+	return base64.StdEncoding.EncodeToString(a.Seal(n, n, []byte(s), []byte("mako:v1"))), nil
 }
 func (b *Box) Decrypt(s string) (string, error) {
 	a, e := b.aead()
@@ -52,7 +52,10 @@ func (b *Box) Decrypt(s string) (string, error) {
 	if e != nil || len(raw) < a.NonceSize() {
 		return "", errors.New("密钥数据损坏")
 	}
-	p, e := a.Open(nil, raw[:a.NonceSize()], raw[a.NonceSize():], []byte("modeldock:v1"))
+	p, e := a.Open(nil, raw[:a.NonceSize()], raw[a.NonceSize():], []byte("mako:v1"))
+	if e != nil {
+		p, e = a.Open(nil, raw[:a.NonceSize()], raw[a.NonceSize():], []byte("modeldock:v1"))
+	}
 	if e != nil {
 		return "", errors.New("无法解密 Key，请检查钥匙串")
 	}

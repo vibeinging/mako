@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"modeldock/ui"
+	"mako/ui"
 )
 
 func TestProviderCatalogUsableAndConsistent(t *testing.T) {

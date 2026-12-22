@@ -1,7 +1,7 @@
 'use strict';
 // Runs in <head>, before styles and page content, so the first paint uses the saved mode.
 (() => {
-  const storageKey = 'modeldock-theme';
+  const storageKey = 'mako-theme';
   const valid = value => ['system', 'light', 'dark'].includes(value);
   const root = document.documentElement;
   const media = matchMedia('(prefers-color-scheme: dark)');
@@ -9,7 +9,7 @@
   let preference = 'system', revision = 0, paintRevision = 0;
   try { const stored = localStorage.getItem(storageKey); if (valid(stored)) preference = stored; } catch {}
   // AppKit persists the same preference and supplies it before the document starts.
-  if (valid(window.ModelDockNativeTheme)) preference = window.ModelDockNativeTheme;
+  if (valid(window.MakoNativeTheme)) preference = window.MakoNativeTheme;
 
   function paint(mode) {
     if (root.dataset.colorMode && root.dataset.colorMode !== mode) {

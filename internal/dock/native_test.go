@@ -45,7 +45,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 			m.mu.Unlock()
 			jsonOut(w, 200, NativeEngineStatus{
 				OK:             true,
-				Engine:         "modeldock-native-metal",
+				Engine:         "mako-native-metal",
 				LoadedModel:    loaded,
 				Arch:           arch,
 				Busy:           false,
@@ -71,7 +71,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 				{
 					ID:        "qwen3.5-35b-a3b",
 					Object:    "model",
-					OwnedBy:   "modeldock-native",
+					OwnedBy:   "mako-native",
 					Name:      "Qwen 3.5 35B-A3B",
 					Arch:      "qwen4exp",
 					SizeLabel: "35B-A3B",
@@ -83,7 +83,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 			allLocal := append(append([]NativeModelInfo{}, supported...), NativeModelInfo{
 				ID:        "bge-m3",
 				Object:    "model",
-				OwnedBy:   "modeldock-native",
+				OwnedBy:   "mako-native",
 				Name:      "BGE-M3 Embedding",
 				Arch:      "bert",
 				SizeLabel: "568M",
@@ -110,7 +110,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 			m.mu.Unlock()
 			jsonOut(w, 200, NativeEngineStatus{
 				OK:             true,
-				Engine:         "modeldock-native-metal",
+				Engine:         "mako-native-metal",
 				LoadedModel:    in.Model,
 				Arch:           "qwen4exp",
 				MTPEnabled:     in.EnableMTP,
@@ -123,7 +123,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 			m.mu.Unlock()
 			jsonOut(w, 200, NativeEngineStatus{
 				OK:             true,
-				Engine:         "modeldock-native-metal",
+				Engine:         "mako-native-metal",
 				LoadedModel:    "",
 				MemoryPressure: "normal",
 			})
@@ -165,7 +165,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 							"cached_tokens": 120,
 						},
 					},
-					"x_modeldock_native": map[string]any{
+					"x_mako_native": map[string]any{
 						"decode_tps":           56.8,
 						"prefill_tps":          4300.0,
 						"ttft_ms":              45.0,
@@ -180,7 +180,7 @@ func newMockNativeEngine(t *testing.T) *mockNativeEngine {
 			chunks := []string{
 				`{"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"思考步骤1"}}]}`,
 				`{"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"答案内容"}}]}`,
-				`{"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":140,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":120}},"x_modeldock_native":{"decode_tps":56.8,"prefill_tps":4300,"ttft_ms":45,"mtp_accept_rate":0.83,"cached_prefix_tokens":120}}`,
+				`{"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":140,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":120}},"x_mako_native":{"decode_tps":56.8,"prefill_tps":4300,"ttft_ms":45,"mtp_accept_rate":0.83,"cached_prefix_tokens":120}}`,
 			}
 			for _, c := range chunks {
 				fmt.Fprintf(w, "data: %s\n\n", c)
@@ -250,10 +250,10 @@ func TestNativeStreamingChatReasoningAndAnthropicBridge(t *testing.T) {
 	s, ts, _ := nativeFixture(t, mock.server.URL)
 	alias := bootstrapNative(t, s, ts)
 
-	// 1a. OpenAI streaming via /v1/chat/completions passes through reasoning_content & x_modeldock_native
+	// 1a. OpenAI streaming via /v1/chat/completions passes through reasoning_content & x_mako_native
 	resp := post(t, ts, "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, alias))
 	body := read(t, resp)
-	if resp.StatusCode != 200 || !strings.Contains(body, "reasoning_content") || !strings.Contains(body, "x_modeldock_native") {
+	if resp.StatusCode != 200 || !strings.Contains(body, "reasoning_content") || !strings.Contains(body, "x_mako_native") {
 		t.Fatalf("openai streaming failed (%d): %s", resp.StatusCode, body)
 	}
 
@@ -266,7 +266,7 @@ func TestNativeStreamingChatReasoningAndAnthropicBridge(t *testing.T) {
 	chatPayload := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":"a1","reasoning_content":"prior-thought"},{"role":"user","content":"q2"}]}`, conv.ID, alias)
 	chatResp := apiRequest(t, ts, "POST", "/api/chat", s.Token, chatPayload)
 	chatBody := read(t, chatResp)
-	if chatResp.StatusCode != 200 || !strings.Contains(chatBody, "x_modeldock_native") {
+	if chatResp.StatusCode != 200 || !strings.Contains(chatBody, "x_mako_native") {
 		t.Fatalf("/api/chat stream failed (%d): %s", chatResp.StatusCode, chatBody)
 	}
 	mock.mu.Lock()

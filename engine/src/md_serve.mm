@@ -767,9 +767,9 @@ std::string resolve_cache_dir(const std::string& explicit_dir) {
   } else {
     const char* home = std::getenv("HOME");
     if (home && home[0] != '\0') {
-      target = std::filesystem::path(home) / "Library" / "Caches" / "ModelDock" / "metal";
+      target = std::filesystem::path(home) / "Library" / "Caches" / "Mako" / "metal";
     } else {
-      target = std::filesystem::path("/tmp") / "ModelDock" / "metal";
+      target = std::filesystem::path("/tmp") / "Mako" / "metal";
     }
   }
   mkdir_recursive_0700(target);
@@ -1251,7 +1251,7 @@ json::Value model_info_to_json(const LocalModelInfo& m) {
   json::Value obj = json::Value::object();
   obj.set("id", json::Value::string(m.id));
   obj.set("object", json::Value::string("model"));
-  obj.set("owned_by", json::Value::string("modeldock-native"));
+  obj.set("owned_by", json::Value::string("mako-native"));
   obj.set("name", json::Value::string(m.name));
   obj.set("arch", json::Value::string(m.arch));
   obj.set("size_label", json::Value::string(m.size_label));
@@ -1320,7 +1320,7 @@ std::string build_sse_stage_chunk(const std::string& id, int64_t created, const 
   out.append(",\"model\":");
   out.append(json::quote_string(model));
   out.append(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]");
-  out.append(",\"x_modeldock_stage\":{\"phase\":");
+  out.append(",\"x_mako_stage\":{\"phase\":");
   out.append(json::quote_string(phase));
   out.append(",\"elapsed_ms\":");
   out.append(std::to_string(elapsed_ms < 0 ? 0 : elapsed_ms));
@@ -1385,7 +1385,7 @@ std::string build_sse_final_chunk(const std::string& id, int64_t created, const 
   if (include_usage) {
     root.set("usage", build_usage_json(st));
   }
-  root.set("x_modeldock_native", build_native_ext_json(st));
+  root.set("x_mako_native", build_native_ext_json(st));
   return "data: " + json::stringify(root) + "\n\n";
 }
 
@@ -1506,7 +1506,7 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
 struct ServeServer::Impl {
   explicit Impl(ServeConfig cfg) : config(std::move(cfg)) {
     status.ok = true;
-    status.engine = "modeldock-native-metal";
+    status.engine = "mako-native-metal";
     status.memory_pressure = "normal";
     status.mtp_enabled = config.default_enable_mtp;
     status.dflash_enabled = false;
@@ -1815,22 +1815,29 @@ struct ServeServer::Impl {
       opts.enable_mtp = enable_mtp;
       opts.enable_dflash = true;
       opts.enable_ngram = true;
-      if (const char* env = std::getenv("MODELDOCK_DISABLE_DFLASH");
+      auto getenv_compat = [](const char* primary, const char* legacy) -> const char* {
+        if (const char* v = std::getenv(primary); v && v[0] != '\0') return v;
+        if (const char* v = std::getenv(legacy); v && v[0] != '\0') return v;
+        return nullptr;
+      };
+      if (const char* env = getenv_compat("MAKO_DISABLE_DFLASH", "MODELDOCK_DISABLE_DFLASH");
           env && std::strcmp(env, "1") == 0) {
         opts.enable_dflash = false;
       }
-      if (const char* env = std::getenv("MODELDOCK_DISABLE_NGRAM");
+      if (const char* env = getenv_compat("MAKO_DISABLE_NGRAM", "MODELDOCK_DISABLE_NGRAM");
           env && std::strcmp(env, "1") == 0) {
         opts.enable_ngram = false;
       }
-      if (const char* env = std::getenv("MODELDOCK_DFLASH_MAX_DRAFT"); env && env[0] != '\0') {
+      if (const char* env = getenv_compat("MAKO_DFLASH_MAX_DRAFT", "MODELDOCK_DFLASH_MAX_DRAFT");
+          env && env[0] != '\0') {
         char* endp = nullptr;
         long val = std::strtol(env, &endp, 10);
         if (endp && *endp == '\0' && val >= 1 && val <= 7) {
           opts.dflash_max_draft = static_cast<uint32_t>(val);
         }
       }
-      if (const char* env = std::getenv("MODELDOCK_DFLASH_PATH"); env && env[0] != '\0') {
+      if (const char* env = getenv_compat("MAKO_DFLASH_PATH", "MODELDOCK_DFLASH_PATH");
+          env && env[0] != '\0') {
         opts.dflash_path = env;
       }
       opts.shader_path = shader_dir + "/md_qwen4_kernels.metal";
@@ -1906,7 +1913,7 @@ struct ServeServer::Impl {
   }
 
   void install_memory_pressure_monitor() {
-    mp_queue = dispatch_queue_create("com.modeldock.serve.mempressure", DISPATCH_QUEUE_SERIAL);
+    mp_queue = dispatch_queue_create("dev.mako.serve.mempressure", DISPATCH_QUEUE_SERIAL);
     mp_source = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
         DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
@@ -2873,7 +2880,7 @@ struct ServeServer::Impl {
     resp.set("model", json::Value::string(req.model));
     resp.set("choices", std::move(choices));
     resp.set("usage", build_usage_json(stats));
-    resp.set("x_modeldock_native", build_native_ext_json(stats));
+    resp.set("x_mako_native", build_native_ext_json(stats));
 
     send_json_response(fd, 200, json::stringify(resp));
   }

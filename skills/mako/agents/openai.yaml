@@ -1,3 +1,3 @@
 interface:
-  display_name: "ModelDock · 模型坞"
+  display_name: "Mako"
   short_description: "查询本机模型，按厂商和连接为 Agent 配置入口并查看用量"

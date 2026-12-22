@@ -294,11 +294,11 @@ void test_path_resolution() {
   CHECK(::stat(resolved_cache.c_str(), &st) == 0, "stat cache dir");
   CHECK((st.st_mode & 0777) == 0700, "cache dir permissions must be 0700");
 
-  // Default cache dir under $HOME/Library/Caches/ModelDock/metal
+  // Default cache dir under $HOME/Library/Caches/Mako/metal
   const char* home = std::getenv("HOME");
   if (home && home[0] != '\0') {
     std::string def_cache = mdock::resolve_cache_dir("");
-    CHECK(def_cache.find("/Library/Caches/ModelDock/metal") != std::string::npos,
+    CHECK(def_cache.find("/Library/Caches/Mako/metal") != std::string::npos,
           ("unexpected default cache dir: " + def_cache).c_str());
   }
 
@@ -416,7 +416,7 @@ void test_loopback_http_sse_and_cancel() {
     mdock::json::Value j;
     CHECK(mdock::json::parse(r.body, j, err), "health valid JSON");
     CHECK(j.get("ok")->as_bool() == true, "health ok == true");
-    CHECK(j.get("engine")->as_string() == "modeldock-native-metal", "engine name");
+    CHECK(j.get("engine")->as_string() == "mako-native-metal", "engine name");
     CHECK(j.get("memory_pressure")->as_string() == "normal", "memory_pressure normal");
     CHECK(j.get("last_stats") && j.get("last_stats")->is_object(), "last_stats object present");
   }
@@ -430,10 +430,10 @@ void test_loopback_http_sse_and_cancel() {
     CHECK(j.get("object")->as_string() == "list", "object == list");
     CHECK(j.get("data")->arr.size() == 1, "only supported model in data");
     CHECK(j.get("all_local")->arr.size() == 2, "all models in all_local");
-    CHECK(j.get("data")->arr[0].get("owned_by")->as_string() == "modeldock-native", "owned_by");
+    CHECK(j.get("data")->arr[0].get("owned_by")->as_string() == "mako-native", "owned_by");
   }
 
-  // 4c. POST /v1/chat/completions streaming SSE (reasoning + content + usage + x_modeldock_native + [DONE])
+  // 4c. POST /v1/chat/completions streaming SSE (reasoning + content + usage + x_mako_native + [DONE])
   {
     const std::string body =
         R"({"model":"qwen4:mock-think","stream":true,"stop":" STOP_HERE","messages":[{"role":"user","content":"hi"}]})";
@@ -488,7 +488,7 @@ void test_loopback_http_sse_and_cancel() {
         saw_usage = (u->get("prompt_tokens")->as_int() == 24 &&
                      u->get("prompt_tokens_details")->get("cached_tokens")->as_int() == 12);
       }
-      if (const auto* x = chunk.get("x_modeldock_native"); x && x->is_object()) {
+      if (const auto* x = chunk.get("x_mako_native"); x && x->is_object()) {
         saw_ext = (x->get("decode_tps")->as_double() > 95.0 &&
                    x->get("mtp_accept_rate")->as_double() > 68.0);
       }
@@ -499,7 +499,7 @@ void test_loopback_http_sse_and_cancel() {
     CHECK(agg_content == "Hello 世界", ("SSE content/stop mismatch: " + agg_content).c_str());
     CHECK(finish_reason == "stop", "SSE finish_reason == stop");
     CHECK(saw_usage, "SSE final chunk includes usage + cached_tokens");
-    CHECK(saw_ext, "SSE final chunk includes x_modeldock_native");
+    CHECK(saw_ext, "SSE final chunk includes x_mako_native");
     CHECK(saw_done, "SSE ends with [DONE]");
   }
 
@@ -537,7 +537,7 @@ void test_loopback_http_sse_and_cancel() {
     CHECK(msg->get("content")->as_string() == "Hello 世界", "non-stream content");
     CHECK(msg->get("reasoning_content")->as_string() == "thinking step 1", "non-stream reasoning");
     CHECK(j.get("usage")->get("prompt_tokens")->as_int() == 24, "non-stream usage");
-    CHECK(j.get("x_modeldock_native")->get("cached_prefix_tokens")->as_int() == 12, "non-stream ext");
+    CHECK(j.get("x_mako_native")->get("cached_prefix_tokens")->as_int() == 12, "non-stream ext");
   }
 
   // 4f. Malformed JSON -> 400 error JSON

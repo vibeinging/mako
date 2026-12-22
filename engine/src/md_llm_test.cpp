@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
   // TEST 2: Full 4-Layer Qwen3 End-to-End CPU vs GPU Parity (ZeroCopy Q4_K + Repacked Q4_32!)
   // =========================================================================
   std::printf("\n=== Test 2: Full Multi-Layer Qwen3 GGUF CPU-vs-GPU Parity (Q4_K & Repacked Q4_32) ===\n");
-  const std::string tmp_gguf = "/tmp/modeldock_phase2_parity_test.gguf";
+  const std::string tmp_gguf = "/tmp/mako_phase2_parity_test.gguf";
   CpuTransformer cpu{};
   cpu.vocab = 512;
   cpu.n_layers = 4;
@@ -609,7 +609,7 @@ int main(int argc, char** argv) {
   // =========================================================================
   std::printf("\n=== Test 3: Synthetic Tokenizer::encode_chat_messages & Anti-Injection ===\n");
   {
-    const std::string syn_tok_gguf = "/tmp/modeldock_syn_tok_test.gguf";
+    const std::string syn_tok_gguf = "/tmp/mako_syn_tok_test.gguf";
     GgufWriter w;
     w.put<uint32_t>(0x46554747u);
     w.put<uint32_t>(3u);
@@ -722,7 +722,7 @@ int main(int argc, char** argv) {
 
     // Create a synthetic OLLAMA_MODELS directory to verify manifest discovery, naming, dedup & sort
     namespace fs = std::filesystem;
-    const fs::path tmp_ollama = "/tmp/modeldock_test_ollama_models";
+    const fs::path tmp_ollama = "/tmp/mako_test_ollama_models";
     std::error_code ec;
     fs::remove_all(tmp_ollama, ec);
     fs::create_directories(tmp_ollama / "blobs", ec);

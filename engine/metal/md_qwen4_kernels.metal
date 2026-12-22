@@ -4,7 +4,7 @@
 using namespace metal;
 
 // ============================================================================
-// ModelDock Native Metal Kernels for Qwen4-35B-A3B (qwen4exp)
+// Mako Native Metal Kernels for Qwen4-35B-A3B (qwen4exp)
 // 100% Exact Math:
 //   - 4-stream Hyper-Connections (HC)
 //   - Per-Layer N-gram Embeddings (PLE, layer 1, lazy CPU Q5_0 mmap)

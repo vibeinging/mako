@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
   }
 
   auto info = engine.info();
-  std::printf("=== ModelDock Native Metal 4 Engine — Phase 1 Real-Silicon Benchmark ===\n");
+  std::printf("=== Mako Native Metal 4 Engine — Phase 1 Real-Silicon Benchmark ===\n");
   std::printf("GPU Device        : %s (Unified=%s, Metal4=%s)\n",
               info.name.c_str(), info.unified_memory ? "yes" : "no", info.supports_metal4 ? "yes" : "no");
   std::printf("Physical RAM      : %.1f GiB | Recommended GPU Working Set: %.1f GiB | wired_limit_mb=%llu\n",

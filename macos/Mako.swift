@@ -88,10 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var didLoad = false
     var isQuitting = false
     let bridge = NativeBridge()
-    let servicePort: Int = (Bundle.main.object(forInfoDictionaryKey: "ModelDockPort") as? Int) ?? 17321
-    let nativePort: Int = (Bundle.main.object(forInfoDictionaryKey: "ModelDockNativePort") as? Int) ?? 17322
-    let dataSubdir: String = (Bundle.main.object(forInfoDictionaryKey: "ModelDockDataSubdir") as? String) ?? "ModelDock"
-    let appDisplayName: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "ModelDock"
+    let servicePort: Int = (Bundle.main.object(forInfoDictionaryKey: "MakoPort") as? Int) ?? (Bundle.main.object(forInfoDictionaryKey: "ModelDockPort") as? Int) ?? 17321
+    let nativePort: Int = (Bundle.main.object(forInfoDictionaryKey: "MakoNativePort") as? Int) ?? (Bundle.main.object(forInfoDictionaryKey: "ModelDockNativePort") as? Int) ?? 17322
+    let dataSubdir: String = (Bundle.main.object(forInfoDictionaryKey: "MakoDataSubdir") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "ModelDockDataSubdir") as? String) ?? "Mako"
+    let appDisplayName: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "Mako"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -99,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         applyAppearance(savedAppearance(), persist: false)
         configureMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.title = "\(appDisplayName) · 模型坞"
+        window.title = appDisplayName
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 900, height: 650)
@@ -139,12 +139,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func savedAppearance() -> String {
-        let value = UserDefaults.standard.string(forKey: "ModelDockTheme") ?? "system"
+        let value = UserDefaults.standard.string(forKey: "MakoTheme") ?? UserDefaults.standard.string(forKey: "ModelDockTheme") ?? "system"
         return ["system", "light", "dark"].contains(value) ? value : "system"
     }
 
     func installAppearanceScript(_ preference: String, controller: WKUserContentController) {
-        let prefix = "window.ModelDockNativeTheme = "
+        let prefix = "window.MakoNativeTheme = "
         let others = controller.userScripts.filter { !$0.source.hasPrefix(prefix) }
         controller.removeAllUserScripts()
         for script in others { controller.addUserScript(script) }
@@ -152,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     @discardableResult func applyAppearance(_ preference: String, persist: Bool = true) -> String {
-        if persist { UserDefaults.standard.set(preference, forKey: "ModelDockTheme") }
+        if persist { UserDefaults.standard.set(preference, forKey: "MakoTheme") }
         switch preference {
         case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
@@ -191,14 +191,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func launchService() {
         let process = Process()
-        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/modeldock-service")
+        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/mako-service")
         process.arguments = ["serve", "--parent", String(ProcessInfo.processInfo.processIdentifier), "--port", String(servicePort), "--native-port", String(nativePort)]
         var env = ProcessInfo.processInfo.environment
-        env["MODELDOCK_APP_NAME"] = appDisplayName
-        env["MODELDOCK_PORT"] = String(servicePort)
-        env["MODELDOCK_NATIVE_PORT"] = String(nativePort)
-        if dataSubdir != "ModelDock", let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            env["MODELDOCK_DATA_DIR"] = supportDir.appendingPathComponent(dataSubdir).path
+        env["MAKO_APP_NAME"] = appDisplayName
+        env["MAKO_PORT"] = String(servicePort)
+        env["MAKO_NATIVE_PORT"] = String(nativePort)
+        if dataSubdir != "Mako", let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            env["MAKO_DATA_DIR"] = supportDir.appendingPathComponent(dataSubdir).path
         }
         process.environment = env
         process.standardOutput = stdoutPipe
@@ -241,7 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         quit()
     }
     @objc func showWindow() { window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
-    @objc func about() { NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "\(appDisplayName) · 模型坞", .applicationVersion: "0.4.0", .credits: NSAttributedString(string: "个人模型入口。厂商、项目和模型，一处管理。\n凭证只保存在本机。")]) }
+    @objc func about() { NSApp.orderFrontStandardAboutPanel(options: [.applicationName: appDisplayName, .applicationVersion: "0.4.0", .credits: NSAttributedString(string: "原生 macOS 本地模型网关与 Metal 4 推理引擎。\n凭证只保存在本机。")]) }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

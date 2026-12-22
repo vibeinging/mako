@@ -22,7 +22,7 @@ import (
 const (
 	defaultNativeBaseURL    = "http://127.0.0.1:17322"
 	nativePresetID          = "native-metal"
-	nativeProviderName      = "ModelDock Native"
+	nativeProviderName      = "Mako Native"
 	nativeAccountName       = "本机 Metal 4"
 	nativeAccountSlug       = "local"
 	nativeLoadHeaderTimeout = 15 * time.Minute
@@ -641,7 +641,7 @@ func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNativeUnload(w http.ResponseWriter, r *http.Request) {
 	if !s.Native.isHealthy(r.Context()) {
-		jsonOut(w, 200, NativeEngineStatus{OK: true, Engine: "modeldock-native-metal", SpecMode: "none"})
+		jsonOut(w, 200, NativeEngineStatus{OK: true, Engine: "mako-native-metal", SpecMode: "none"})
 		return
 	}
 	s.forwardNativeControl(w, r, "/v1/engine/unload", map[string]any{}, 15*time.Second)

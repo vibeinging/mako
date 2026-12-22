@@ -4,7 +4,7 @@
 using namespace metal;
 
 // ============================================================================
-// ModelDock Native Metal Kernels for DFlash2 Block-Diffusion Drafter
+// Mako Native Metal Kernels for DFlash2 Block-Diffusion Drafter
 // Exact math matching llama.cpp dflash / dflash2 reference:
 //   - Feature fusion encoder (optional per-layer fc_norm -> fc -> enc.output_norm -> KV inject)
 //   - Full head_dim NeoX split-half RoPE (e.g. rope_dim=128)

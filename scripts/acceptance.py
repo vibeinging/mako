@@ -10,7 +10,7 @@ import time
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / 'build/ModelDock.app/Contents/MacOS/modeldock-service'
+CLI = ROOT / 'build/Mako.app/Contents/MacOS/mako-service'
 BASE = 'http://127.0.0.1:17321'
 
 def main():
@@ -46,7 +46,7 @@ def main():
     resolved = cli('resolve', '百炼', '项目1', 'deepseek')
     assert resolved.returncode == 0
     cfg = json.loads(resolved.stdout)
-    assert cfg['model'] == route['alias'] and cfg['api_key'] == 'modeldock-local'
+    assert cfg['model'] == route['alias'] and cfg['api_key'] == 'mako-local'
     duplicate = api('routes', {'account_id': account['id'], 'alias': 'bailian/project-1/deepseek-second',
                                'model': 'deepseek-second', 'name': 'Local ambiguity fixture', 'enabled': True})
     ambiguous = cli('resolve', '百炼', '项目1', 'deepseek')
@@ -57,10 +57,10 @@ def main():
     project.mkdir(mode=0o700)
     connected = cli('connect', '--route', route['alias'], '--dir', str(project))
     assert connected.returncode == 0, connected.stderr
-    assert 'local-test-only' not in (project / '.env.modeldock').read_text()
-    before = (project / '.env.modeldock').read_bytes()
+    assert 'local-test-only' not in (project / '.env.mako').read_text()
+    before = (project / '.env.mako').read_bytes()
     assert cli('connect', '--route', route['alias'], '--dir', str(project)).returncode != 0
-    assert before == (project / '.env.modeldock').read_bytes()
+    assert before == (project / '.env.mako').read_bytes()
 
     mcp_requests = [
         {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
@@ -118,7 +118,7 @@ def main():
         'concurrent_80_requests_seconds': round(concurrent_elapsed, 3),
         'concurrent_observed_rps': round(80/concurrent_elapsed, 1),
         'recorded_events': len(final['events']),
-        'logical_app_bytes': sum(p.stat().st_size for p in (ROOT / 'build/ModelDock.app').rglob('*') if p.is_file()),
+        'logical_app_bytes': sum(p.stat().st_size for p in (ROOT / 'build/Mako.app').rglob('*') if p.is_file()),
     }
     destination = ROOT / 'docs/reports/2026-10-27_local-acceptance.json'
     destination.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')

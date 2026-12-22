@@ -254,7 +254,7 @@
     if (el) handleAction(el);
   });
 
-  window.ModelDockNative = {
+  window.MakoNative = {
     fetchLite: fetchStatusLite,
     accept: next => {
       data = next;
@@ -263,7 +263,7 @@
     refresh: async () => {
       try {
         await fetchStatusLite();
-        if (window.ModelDockChat?.isMounted?.()) window.ModelDockChat.onStateUpdate();
+        if (window.MakoChat?.isMounted?.()) window.MakoChat.onStateUpdate();
       } catch { /* best-effort */ }
     },
     loadedModel: () => (data?.running ? (data?.status?.loaded_model || '') : ''),

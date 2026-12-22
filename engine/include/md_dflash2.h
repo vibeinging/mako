@@ -111,7 +111,7 @@ class DFlash2Drafter {
   Impl* impl_;
 };
 
-// Auto-discovers ~/Library/Caches/ModelDock/drafters/*DFlash2*.gguf if present
+// Auto-discovers ~/Library/Caches/Mako/drafters/*DFlash2*.gguf if present
 std::string find_default_dflash2_gguf();
 
 }  // namespace mdock

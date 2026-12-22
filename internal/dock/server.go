@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"modeldock/ui"
+	"mako/ui"
 )
 
 const Version = "0.4.0"
@@ -65,7 +65,7 @@ func jsonOut(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 func problem(w http.ResponseWriter, status int, msg string) {
-	jsonOut(w, status, map[string]any{"error": map[string]string{"message": msg, "type": "modeldock_error"}})
+	jsonOut(w, status, map[string]any{"error": map[string]string{"message": msg, "type": "mako_error"}})
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
@@ -93,7 +93,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Path == "/health" && r.Method == "GET" {
-			jsonOut(w, 200, map[string]any{"app": "modeldock", "version": Version, "base_url": s.BaseURL + "/v1"})
+			jsonOut(w, 200, map[string]any{"app": "mako", "version": Version, "base_url": s.BaseURL + "/v1"})
 			return
 		}
 		if r.URL.Path == "/v1/models" && r.Method == "GET" {
@@ -114,7 +114,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if subtle.ConstantTimeCompare([]byte(token), []byte(s.Token)) != 1 {
-			problem(w, 401, "请从 ModelDock App 打开管理界面")
+			problem(w, 401, "请从 Mako App 打开管理界面")
 			return
 		}
 		s.api(w, r)
@@ -155,9 +155,12 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		if s.Pricing != nil {
 			prices = s.Pricing.Snapshot()
 		}
-		appName := strings.TrimSpace(os.Getenv("MODELDOCK_APP_NAME"))
+		appName := strings.TrimSpace(os.Getenv("MAKO_APP_NAME"))
 		if appName == "" {
-			appName = "ModelDock"
+			appName = strings.TrimSpace(os.Getenv("MODELDOCK_APP_NAME"))
+		}
+		if appName == "" {
+			appName = "Mako"
 		}
 		jsonOut(w, 200, map[string]any{"config": s.Store.Snapshot(), "events": events, "warning": warning, "version": Version, "app_name": appName, "base_url": s.BaseURL, "started_at": s.Started, "providers": ui.ProviderPresets, "prices": prices, "pricing_warning": s.PricingWarning})
 		return
@@ -306,7 +309,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		u, _ := url.Parse(in.BaseURL)
 		own, _ := url.Parse(s.BaseURL)
 		if u != nil && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()) && u.Port() == own.Port() {
-			problem(w, 400, "上游地址不能指向 ModelDock 自己")
+			problem(w, 400, "上游地址不能指向 Mako 自己")
 			return
 		}
 		a, e := s.Store.SaveAccount(in.Account, in.Key)
@@ -333,7 +336,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "chats" && r.Method == "GET" {
 		if s.Chats == nil {
-			problem(w, 503, "聊天存储不可用，请重启 ModelDock")
+			problem(w, 503, "聊天存储不可用，请重启 Mako")
 			return
 		}
 		s.chatList(w)
@@ -341,7 +344,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "chats" && r.Method == "POST" {
 		if s.Chats == nil {
-			problem(w, 503, "聊天存储不可用，请重启 ModelDock")
+			problem(w, 503, "聊天存储不可用，请重启 Mako")
 			return
 		}
 		s.chatCreate(w, r)
@@ -349,7 +352,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "chat" && r.Method == "POST" {
 		if s.Chats == nil {
-			problem(w, 503, "聊天存储不可用，请重启 ModelDock")
+			problem(w, 503, "聊天存储不可用，请重启 Mako")
 			return
 		}
 		s.chatSend(w, r)
@@ -358,7 +361,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(path, "/")
 	if len(parts) == 2 && parts[0] == "chats" && r.Method == "PATCH" {
 		if s.Chats == nil {
-			problem(w, 503, "聊天存储不可用，请重启 ModelDock")
+			problem(w, 503, "聊天存储不可用，请重启 Mako")
 			return
 		}
 		s.chatUpdate(w, r, parts[1])
@@ -366,7 +369,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[0] == "chats" && r.Method == "DELETE" {
 		if s.Chats == nil {
-			problem(w, 503, "聊天存储不可用，请重启 ModelDock")
+			problem(w, 503, "聊天存储不可用，请重启 Mako")
 			return
 		}
 		s.chatDelete(w, parts[1])
@@ -374,7 +377,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 3 && parts[0] == "chats" && parts[2] == "messages" && r.Method == "GET" {
 		if s.Chats == nil {
-			problem(w, 503, "聊天存储不可用，请重启 ModelDock")
+			problem(w, 503, "聊天存储不可用，请重启 Mako")
 			return
 		}
 		s.chatMessages(w, parts[1])
@@ -436,7 +439,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var alias string
 	if json.Unmarshal(body["model"], &alias) != nil || alias == "" {
-		problem(w, 400, "请填写 ModelDock 模型别名")
+		problem(w, 400, "请填写 Mako 模型别名")
 		return
 	}
 	route, account, key, e := s.Store.Resolve(alias)

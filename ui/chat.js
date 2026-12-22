@@ -15,7 +15,7 @@
     paths.chat = '<path d="M21 12a8 8 0 0 1-8 8H5l-2 2v-6a8 8 0 1 1 18-4Z"/>';
   }
 
-  const SIDEBAR_KEY = 'modeldock-chat-sidebar';
+  const SIDEBAR_KEY = 'mako-chat-sidebar';
   const loadSidebarPref = () => {
     try { return typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(SIDEBAR_KEY) !== 'collapsed' : true; } catch { return true; }
   };
@@ -573,8 +573,8 @@
       select.disabled = Chat.streaming || !models.length;
     }
     const nativeSlot = $('chat-native-slot');
-    if (nativeSlot && window.ModelDockNative?.chatPillHtml) {
-      nativeSlot.innerHTML = window.ModelDockNative.chatPillHtml(Chat.streaming);
+    if (nativeSlot && window.MakoNative?.chatPillHtml) {
+      nativeSlot.innerHTML = window.MakoNative.chatPillHtml(Chat.streaming);
     }
     const toggle = document.querySelector('.chat-side-toggle');
     if (toggle) toggle.setAttribute('aria-expanded', String(Chat.sidebarOpen));
@@ -1041,7 +1041,7 @@
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: {
-          Authorization: 'Bearer ' + sessionStorage.getItem('modeldock-session'),
+          Authorization: 'Bearer ' + sessionStorage.getItem('mako-session'),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
@@ -1077,13 +1077,15 @@
             if (ev.error && ev.error.message) {
               throw new Error(ev.error.message);
             }
-            if (ev.x_modeldock_stage && typeof ev.x_modeldock_stage === 'object') {
-              assistant.stage = ev.x_modeldock_stage.phase || '';
-              assistant.stageTokens = Number(ev.x_modeldock_stage.prompt_tokens) || 0;
+            const stageEv = ev.x_mako_stage || ev.x_modeldock_stage;
+            if (stageEv && typeof stageEv === 'object') {
+              assistant.stage = stageEv.phase || '';
+              assistant.stageTokens = Number(stageEv.prompt_tokens) || 0;
               chatSchedulePaint();
             }
-            if (ev.x_modeldock_native && typeof ev.x_modeldock_native === 'object') {
-              assistant.nativeStats = ev.x_modeldock_native;
+            const nativeEv = ev.x_mako_native || ev.x_modeldock_native;
+            if (nativeEv && typeof nativeEv === 'object') {
+              assistant.nativeStats = nativeEv;
             }
             const choice = ev.choices && ev.choices[0] ? ev.choices[0] : {};
             const delta = choice.delta || {};
@@ -1095,8 +1097,9 @@
         }
       } else {
         const data = await res.json();
-        if (data.x_modeldock_native && typeof data.x_modeldock_native === 'object') {
-          assistant.nativeStats = data.x_modeldock_native;
+        const nativeData = data.x_mako_native || data.x_modeldock_native;
+        if (nativeData && typeof nativeData === 'object') {
+          assistant.nativeStats = nativeData;
         }
         const msg = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message : {};
         if (msg.reasoning_content) appendStream('reason', msg.reasoning_content);
@@ -1142,7 +1145,7 @@
       updateComposerActionDOM();
       chatScroll(false);
       chatRefreshListOnly();
-      if (window.ModelDockNative?.refresh) window.ModelDockNative.refresh();
+      if (window.MakoNative?.refresh) window.MakoNative.refresh();
     }
   }
 
@@ -1237,10 +1240,10 @@
   }
 
   // ---- Public Module Interface ----
-  window.ModelDockChat = {
+  window.MakoChat = {
     view() {
       if (!state) return '<div class="loading-state">正在连接本机模型服务…</div>';
-      queueMicrotask(() => window.ModelDockChat.mounted());
+      queueMicrotask(() => window.MakoChat.mounted());
       const models = ensureSelectedModel();
       if (!Chat.loaded) {
         Chat.loaded = true;
@@ -1266,7 +1269,7 @@
               <div class="chat-title-wrap" id="chat-title-wrap">${headerTitleHtml()}</div>
             </div>
             <div class="chat-head-right">
-              <div id="chat-native-slot">${window.ModelDockNative?.chatPillHtml ? window.ModelDockNative.chatPillHtml(Chat.streaming) : ''}</div>
+              <div id="chat-native-slot">${window.MakoNative?.chatPillHtml ? window.MakoNative.chatPillHtml(Chat.streaming) : ''}</div>
               <label class="chat-model" title="切换当前对话模型">
                 ${icon('layers')}
                 <select id="chat-model" aria-label="选择模型" ${Chat.streaming || !models.length ? 'disabled' : ''}>${modelOptionsHtml(models)}</select>
@@ -1473,7 +1476,7 @@
       chatSend();
       return;
     }
-    if (window.ModelDockChat.isMounted()) {
+    if (window.MakoChat.isMounted()) {
       if (e.key === 'Escape' && Chat.streaming && !document.querySelector('dialog[open]')) {
         e.preventDefault();
         chatStop();

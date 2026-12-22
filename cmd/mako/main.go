@@ -18,12 +18,19 @@ import (
 	"syscall"
 	"time"
 
-	"modeldock/internal/dock"
-	"modeldock/internal/vault"
+	"mako/internal/dock"
+	"mako/internal/vault"
 )
 
-func envPort(key string, fallback int) int {
-	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+func envStr(primary, legacy string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(legacy))
+}
+
+func envPort(primary, legacy string, fallback int) int {
+	if raw := envStr(primary, legacy); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 65535 {
 			return n
 		}
@@ -32,7 +39,7 @@ func envPort(key string, fallback int) int {
 }
 
 func defaultBase() string {
-	return fmt.Sprintf("http://127.0.0.1:%d", envPort("MODELDOCK_PORT", 17321))
+	return fmt.Sprintf("http://127.0.0.1:%d", envPort("MAKO_PORT", "MODELDOCK_PORT", 17321))
 }
 
 func main() {
@@ -41,19 +48,41 @@ func main() {
 		os.Exit(1)
 	}
 }
+func migrateLegacyDataDir(dst, legacy string) {
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(legacy, "config.json")); err != nil {
+		return
+	}
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return
+	}
+	for _, name := range []string{"config.json", "pricing.json", "statistics.json", "activity.jsonl", "chats.db"} {
+		srcPath := filepath.Join(legacy, name)
+		data, err := os.ReadFile(srcPath)
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(filepath.Join(dst, name), data, 0600)
+	}
+}
+
 func dataDir() string {
-	if d := os.Getenv("MODELDOCK_DATA_DIR"); d != "" {
+	if d := envStr("MAKO_DATA_DIR", "MODELDOCK_DATA_DIR"); d != "" {
 		return d
 	}
 	d, e := os.UserConfigDir()
 	if e != nil {
 		panic(e)
 	}
-	return filepath.Join(d, "ModelDock")
+	target := filepath.Join(d, "Mako")
+	migrateLegacyDataDir(target, filepath.Join(d, "ModelDock"))
+	return target
 }
 func run(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("ModelDock " + dock.Version + "\n\nserve          启动本机服务\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
+		fmt.Println("Mako " + dock.Version + "\n\nserve          启动本机服务\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
 		return nil
 	}
 	switch args[0] {
@@ -70,7 +99,7 @@ func run(args []string) error {
 		return output(v)
 	case "resolve":
 		if len(args) < 2 {
-			return errors.New("用法：modeldock resolve 百炼 项目1 deepseek")
+			return errors.New("用法：mako resolve 百炼 项目1 deepseek")
 		}
 		v, e := resolve(strings.Join(args[1:], " "))
 		if e != nil {
@@ -82,15 +111,15 @@ func run(args []string) error {
 	case "mcp":
 		return mcp()
 	default:
-		return errors.New("未知命令，运行 modeldock 查看用法")
+		return errors.New("未知命令，运行 mako 查看用法")
 	}
 }
 func output(v any) error { e := json.NewEncoder(os.Stdout); e.SetIndent("", "  "); return e.Encode(v) }
 func serve(args []string) error {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
 	parent := f.Int("parent", 0, "父进程 PID")
-	port := f.Int("port", envPort("MODELDOCK_PORT", 17321), "监听端口")
-	nativePort := f.Int("native-port", envPort("MODELDOCK_NATIVE_PORT", 17322), "原生 Metal 引擎端口")
+	port := f.Int("port", envPort("MAKO_PORT", "MODELDOCK_PORT", 17321), "监听端口")
+	nativePort := f.Int("native-port", envPort("MAKO_NATIVE_PORT", "MODELDOCK_NATIVE_PORT", 17322), "原生 Metal 引擎端口")
 	dirFlag := f.String("data-dir", "", "数据目录")
 	if e := f.Parse(args); e != nil {
 		return e
@@ -186,7 +215,7 @@ func models() ([]Model, error) {
 	client := http.Client{Timeout: 3 * time.Second}
 	resp, e := client.Get(defaultBase() + "/v1/models")
 	if e != nil {
-		return nil, errors.New("ModelDock 未运行，请先打开 App")
+		return nil, errors.New("Mako 未运行，请先打开 App")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -200,7 +229,7 @@ func models() ([]Model, error) {
 }
 func connection(m Model) map[string]any {
 	b := defaultBase()
-	return map[string]any{"base_url": b + "/v1", "api_key": "modeldock-local", "model": m.ID, "protocol": m.Protocol, "provider": m.Provider, "project": m.Project, "upstream_model": m.Upstream, "anthropic_base_url": b}
+	return map[string]any{"base_url": b + "/v1", "api_key": "mako-local", "model": m.ID, "protocol": m.Protocol, "provider": m.Provider, "project": m.Project, "upstream_model": m.Upstream, "anthropic_base_url": b}
 }
 func resolve(query string) (map[string]any, error) {
 	list, e := models()
@@ -242,7 +271,7 @@ func connect(args []string) error {
 		return e
 	}
 	if *route == "" || *dir == "" {
-		return errors.New("用法：modeldock connect --route <准确别名> --dir <项目目录>")
+		return errors.New("用法：mako connect --route <准确别名> --dir <项目目录>")
 	}
 	list, e := models()
 	if e != nil {
@@ -268,11 +297,11 @@ func connect(args []string) error {
 	config := connection(*selected)
 	blob, _ := json.MarshalIndent(config, "", "  ")
 	b := defaultBase()
-	env := "OPENAI_BASE_URL=" + b + "/v1\nOPENAI_API_KEY=modeldock-local\nOPENAI_MODEL=" + selected.ID + "\n"
+	env := "OPENAI_BASE_URL=" + b + "/v1\nOPENAI_API_KEY=mako-local\nOPENAI_MODEL=" + selected.ID + "\n"
 	if selected.Protocol == "anthropic" {
-		env = "ANTHROPIC_BASE_URL=" + b + "\nANTHROPIC_API_KEY=modeldock-local\nANTHROPIC_MODEL=" + selected.ID + "\n"
+		env = "ANTHROPIC_BASE_URL=" + b + "\nANTHROPIC_API_KEY=mako-local\nANTHROPIC_MODEL=" + selected.ID + "\n"
 	}
-	paths := []string{filepath.Join(path, ".env.modeldock"), filepath.Join(path, "modeldock.json")}
+	paths := []string{filepath.Join(path, ".env.mako"), filepath.Join(path, "mako.json")}
 	for _, p := range paths {
 		if _, e = os.Lstat(p); !os.IsNotExist(e) {
 			return fmt.Errorf("%s 已存在或不可访问，未修改项目", p)
@@ -304,7 +333,7 @@ func connect(args []string) error {
 		}
 		written = append(written, p)
 	}
-	return output(map[string]any{"files": paths, "connection": config, "next": "让 Agent 按项目自身的配置方式读取 .env.modeldock 或 modeldock.json；本命令不会覆盖现有配置。"})
+	return output(map[string]any{"files": paths, "connection": config, "next": "让 Agent 按项目自身的配置方式读取 .env.mako 或 mako.json；本命令不会覆盖现有配置。"})
 }
 func mcp() error {
 	sc := bufio.NewScanner(os.Stdin)
@@ -334,11 +363,11 @@ func mcp() error {
 		var callErr error
 		switch req.Method {
 		case "initialize":
-			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "modeldock", "version": dock.Version}, "instructions": "Personal local model catalog. Resolve provider/project/model to a unique route; never guess when multiple routes match. No real provider keys are exposed."}
+			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "mako", "version": dock.Version}, "instructions": "Personal local model catalog. Resolve provider/project/model to a unique route; never guess when multiple routes match. No real provider keys are exposed."}
 		case "ping":
 			result = map[string]any{}
 		case "tools/list":
-			result = map[string]any{"tools": []any{map[string]any{"name": "list_models", "description": "列出本机 ModelDock 已启用的厂商、项目、模型与准确别名。", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}}, map[string]any{"name": "resolve_model", "description": "用空格分隔厂商、项目、模型，返回唯一匹配的本地接入配置；不唯一时返回候选。", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string"}}, "required": []string{"query"}}}}}
+			result = map[string]any{"tools": []any{map[string]any{"name": "list_models", "description": "列出本机 Mako 已启用的厂商、项目、模型与准确别名。", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}}, map[string]any{"name": "resolve_model", "description": "用空格分隔厂商、项目、模型，返回唯一匹配的本地接入配置；不唯一时返回候选。", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string"}}, "required": []string{"query"}}}}}
 		case "tools/call":
 			var v any
 			if req.Params.Name == "list_models" {

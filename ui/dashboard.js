@@ -1,5 +1,5 @@
 'use strict';
-window.ModelDockDashboard=(()=>{
+window.MakoDashboard=(()=>{
   let data=null,days=7,connection='',model='',currency='CNY',chartMode=null,rankMode='model',saving=false,priceReturn='';
   const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const num=n=>new Intl.NumberFormat('zh-CN').format(n||0);

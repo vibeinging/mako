@@ -11,6 +11,7 @@
 *.db-wal
 .env
 .env.*
+mako.json
 modeldock.json
 *.log
 .DS_Store

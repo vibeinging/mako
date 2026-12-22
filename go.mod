@@ -1,4 +1,4 @@
-module modeldock
+module mako
 
 go 1.25.0
 

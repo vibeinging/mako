@@ -3,7 +3,7 @@
 using namespace metal;
 
 // ============================================================================
-// ModelDock Native Metal LLM Inference Kernels (Phase 2)
+// Mako Native Metal LLM Inference Kernels (Phase 2)
 // Supports: Llama 3 / Qwen 2 / Qwen 2.5 / Qwen 3 (with QK-Norm)
 // Weights : Lossless Repacked Swizzled Q4_32 (~230 GB/s), Zero-Copy Q4_K,
 //           Zero-Copy Q6_K, Zero-Copy Q8_0, F16, BF16, F32.

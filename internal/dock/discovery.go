@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode"
 
-	"modeldock/ui"
+	"mako/ui"
 )
 
 type ModelChoice struct {

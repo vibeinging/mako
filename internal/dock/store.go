@@ -100,7 +100,7 @@ func (s *Store) Snapshot() Config {
 	return c
 }
 func WritePrivate(path string, b []byte) error {
-	f, e := os.CreateTemp(filepath.Dir(path), ".modeldock-*")
+	f, e := os.CreateTemp(filepath.Dir(path), ".mako-*")
 	if e != nil {
 		return e
 	}

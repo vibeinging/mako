@@ -3,7 +3,7 @@
 using namespace metal;
 
 // ============================================================================
-// ModelDock Native Apple Silicon Metal Kernels (v0.2 — Microarchitecture Tuned)
+// Mako Native Apple Silicon Metal Kernels (v0.2 — Microarchitecture Tuned)
 // Target: Apple M4 Pro (16 GPU Cores, 32-wide SIMDgroup, 32KB TG SRAM, ~273 GB/s)
 //
 // Key Apple Silicon optimizations:

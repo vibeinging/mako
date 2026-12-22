@@ -4,12 +4,12 @@ const vm=require('node:vm');
 const fs=require('node:fs');
 const source=fs.readFileSync(new URL('../ui/appearance.js','file://'+__filename),'utf8');
 function page({saved=null,native,systemDark=false,blocked=false,bridge=false}={}){
- const values=new Map(saved==null?[]:[['modeldock-theme',saved]]),listeners={},mediaListeners={},requests=[];
+ const values=new Map(saved==null?[]:[['mako-theme',saved]]),listeners={},mediaListeners={},requests=[];
  const select={id:'theme-preference',value:''},root={dataset:{},classList:{add(){},remove(){}}},meta={setAttribute(_,value){this.content=value}};
  const media={matches:systemDark,addEventListener(type,handler){mediaListeners[type]=handler}};
- const window={ModelDockNativeTheme:native};if(bridge)window.webkit={messageHandlers:{native:{postMessage(body){return new Promise(resolve=>requests.push({body,resolve}))}}}};
+ const window={MakoNativeTheme:native};if(bridge)window.webkit={messageHandlers:{native:{postMessage(body){return new Promise(resolve=>requests.push({body,resolve}))}}}};
  vm.runInNewContext(source,{requestAnimationFrame:callback=>callback(),window,document:{documentElement:root,querySelector:()=>meta,getElementById:()=>select,addEventListener(type,handler){listeners[type]=handler}},matchMedia:()=>media,localStorage:{getItem:key=>{if(blocked)throw Error('blocked');return values.get(key)||null},setItem:(key,value)=>{if(blocked)throw Error('blocked');values.set(key,value)}},addEventListener(type,handler){listeners[type]=handler}});
- return {root,meta,requests,values,select,ready(){listeners.DOMContentLoaded()},choose(value){select.value=value;listeners.change({target:select})},system(dark){media.matches=dark;mediaListeners.change()},storage(value){listeners.storage({key:'modeldock-theme',newValue:value})}};
+ return {root,meta,requests,values,select,ready(){listeners.DOMContentLoaded()},choose(value){select.value=value;listeners.change({target:select})},system(dark){media.matches=dark;mediaListeners.change()},storage(value){listeners.storage({key:'mako-theme',newValue:value})}};
 }
 test('first paint follows saved theme and native startup preference',()=>{
  const p=page({saved:'dark'});assert.equal(p.root.dataset.colorMode,'dark');assert.equal(p.meta.content,'dark');p.ready();assert.equal(p.select.value,'dark');
@@ -17,7 +17,7 @@ test('first paint follows saved theme and native startup preference',()=>{
  assert.equal(page({saved:'invalid',systemDark:true}).root.dataset.themePreference,'system');
 });
 test('manual choice persists and is independent of system changes',()=>{
- const p=page();p.choose('dark');p.system(false);assert.equal(p.root.dataset.colorMode,'dark');assert.equal(p.values.get('modeldock-theme'),'dark');
+ const p=page();p.choose('dark');p.system(false);assert.equal(p.root.dataset.colorMode,'dark');assert.equal(p.values.get('mako-theme'),'dark');
  p.choose('light');p.system(true);assert.equal(p.root.dataset.colorMode,'light');
  p.choose('system');assert.equal(p.root.dataset.colorMode,'dark');p.system(false);assert.equal(p.root.dataset.colorMode,'light');
 });

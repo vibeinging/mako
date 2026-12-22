@@ -1,4 +1,4 @@
-# ModelDock
+# Mako
 
 - 开源 macOS 本地模型工作台与原生 Metal 推理引擎；本机配置、会话数据与模型 Key 绝不上传外部服务。
 - 保留其他改动；没有用户明确授权，不 commit、不 push。分支使用 feature/ 或 hotfix/。

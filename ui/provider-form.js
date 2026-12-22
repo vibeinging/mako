@@ -14,5 +14,5 @@
   }
   const api = {matchPreset, nextBaseURL, normalize};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else root.ModelDockProviders = api;
+  else root.MakoProviders = api;
 })(globalThis);

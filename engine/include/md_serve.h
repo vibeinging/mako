@@ -98,7 +98,7 @@ std::string resolve_executable_dir();
 std::string resolve_shader_dir(const std::string& explicit_dir = "");
 
 // Resolves and creates (0700) the Metal binary archive cache directory.
-// Defaults to $HOME/Library/Caches/ModelDock/metal.
+// Defaults to $HOME/Library/Caches/Mako/metal.
 std::string resolve_cache_dir(const std::string& explicit_dir = "");
 
 struct LastStats {
@@ -121,7 +121,7 @@ struct LastStats {
 
 struct EngineStatus {
   bool ok = true;
-  std::string engine = "modeldock-native-metal";
+  std::string engine = "mako-native-metal";
   std::string loaded_model;
   std::string arch;
   bool busy = false;

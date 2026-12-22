@@ -9,7 +9,7 @@ test('providers.json includes native-metal at the top of 本机服务', () => {
   assert.ok(localPresets.length >= 3);
   const first = localPresets[0];
   assert.equal(first.id, 'native-metal');
-  assert.equal(first.name, 'ModelDock Native');
+  assert.equal(first.name, 'Mako Native');
   assert.equal(first.url, 'http://127.0.0.1:17322/v1');
   assert.equal(first.protocol, 'openai');
   assert.equal(first.alias, 'native');

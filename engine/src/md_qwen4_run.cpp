@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
   }
   const auto& st0 = engine->stats();
   std::fprintf(stderr,
-               "[ModelDock Native Qwen4-35B-A3B] load=%.1f ms (shader=%.1f ms hit=%s, repack=%.1f ms, dflash=%s, mtp=%s)\n"
+               "[Mako Native Qwen4-35B-A3B] load=%.1f ms (shader=%.1f ms hit=%s, repack=%.1f ms, dflash=%s, mtp=%s)\n"
                "  GPU ZeroCopy=%.2f GiB | Repacked Q4_32=%.2f GiB | CPU PLE mmap=%.2f GiB (0 GPU RAM!) | State+KV=%.1f MiB\n",
                st0.load_ms, st0.shader_ms, st0.binary_archive_hit ? "yes" : "no", st0.repack_ms,
                st0.dflash_enabled ? "on" : "off", st0.mtp_enabled ? "on" : "off",
