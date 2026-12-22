@@ -8,6 +8,24 @@
 [![Engine](https://img.shields.io/badge/engine-Pure%20Metal%204%20%2F%20C%2B%2B20-0a66c2?style=flat-square)](#原生-metal-4-推理引擎核心突破)
 [![Gateway](https://img.shields.io/badge/gateway-Go%20%2B%20AppKit%2FWebKit-00add8?style=flat-square)](#个人-ai-agent-统一本机网关)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v0.4.0-111111?style=flat-square)](https://github.com/vibeinging/modeldock/releases/tag/v0.4.0)
+
+---
+
+## 界面预览
+
+> 以下截图均基于本地合成演示数据渲染（不涉及任何真实用户密钥或对话记录），展示内置流式对话（`<think>` 折叠、原生 Metal 驻留状态与速度遥测）以及浅色 / 深色双主题总览看板。
+
+![ModelDock 原生 Metal 4 对话工作台](docs/assets/chat-native.png)
+
+<details open>
+<summary>总览看板（浅色 / 深色主题随 macOS 自动切换）</summary>
+
+| 浅色主题（Light） | 深色主题（Dark） |
+| :---: | :---: |
+| ![总览看板浅色主题](docs/assets/overview-light.png) | ![总览看板深色主题](docs/assets/overview-dark.png) |
+
+</details>
 
 ---
 
@@ -149,10 +167,25 @@ flowchart LR
 ### 环境要求
 
 - **macOS 13+**，**Apple Silicon（M1 / M2 / M3 / M4 系列）**
-- **Xcode Command Line Tools**（提供 `clang++`、`swiftc`、`iconutil`、`codesign`）
-- **Go 1.25.0+**（需要 `CGO_ENABLED=1` 编译本地 SQLite 支持）
+- 如需从源码自行构建：额外需要 **Xcode Command Line Tools** 与 **Go 1.25.0+**（`CGO_ENABLED=1`）
 
-### 1. 从源码构建并安装
+### 方式一：直接下载预编译安装包（推荐）
+
+前往 [GitHub Releases (`v0.4.0`)](https://github.com/vibeinging/modeldock/releases/tag/v0.4.0) 下载 `ModelDock-0.4.0-macos-arm64.zip` 与 `ModelDock-0.4.0-macos-arm64.zip.sha256`：
+
+```bash
+# 1. 校验压缩包 SHA-256
+shasum -a 256 -c ModelDock-0.4.0-macos-arm64.zip.sha256
+
+# 2. 解压并安装到 /Applications
+unzip -q ModelDock-0.4.0-macos-arm64.zip -d /Applications/
+
+# 3. 开源构建采用本机 Ad-hoc 签名（暂未经过 Apple Developer 公证），首次打开前移除隔离属性：
+xattr -dr com.apple.quarantine /Applications/ModelDock.app
+open /Applications/ModelDock.app
+```
+
+### 方式二：从源码构建并安装
 
 ```bash
 git clone https://github.com/vibeinging/modeldock.git
