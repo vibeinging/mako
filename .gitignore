@@ -1,0 +1,16 @@
+/build/
+/dist/
+/.local/
+*.app/
+*.gguf
+*.binarchive
+*.ple
+*.plecache
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+modeldock.json
+*.log
+.DS_Store

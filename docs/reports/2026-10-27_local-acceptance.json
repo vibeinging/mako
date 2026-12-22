@@ -1,0 +1,23 @@
+{
+  "date": "2026-10-27",
+  "scope": "Local mock provider only; no real provider requests",
+  "checks": [
+    "Native UI project/model creation",
+    "macOS Keychain encrypt/decrypt",
+    "No plaintext credential in config/API",
+    "CLI catalog and Chinese project matching",
+    "Ambiguous match rejection",
+    "Project config creation and overwrite protection",
+    "MCP initialize/list/call",
+    "SSE stream",
+    "Concurrent requests",
+    "No prompt content in activity journal"
+  ],
+  "direct_p50_ms": 0.246,
+  "proxy_p50_ms": 0.293,
+  "proxy_p95_ms": 0.428,
+  "concurrent_80_requests_seconds": 0.019,
+  "concurrent_observed_rps": 4297.8,
+  "recorded_events": 272,
+  "logical_app_bytes": 7134509
+}

@@ -1,0 +1,1007 @@
+package dock
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type mockNativeEngine struct {
+	mu           sync.Mutex
+	server       *httptest.Server
+	loadedModel  string
+	loadedArch   string
+	mtpEnabled   bool
+	lastAuth     []string
+	lastHeaders  []http.Header
+	lastPayloads []map[string]any
+	chatHandler  func(w http.ResponseWriter, r *http.Request)
+}
+
+func newMockNativeEngine(t *testing.T) *mockNativeEngine {
+	t.Helper()
+	m := &mockNativeEngine{
+		loadedModel: "qwen3.5-35b-a3b",
+		loadedArch:  "qwen4exp",
+		mtpEnabled:  true,
+	}
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case (r.URL.Path == "/health" || r.URL.Path == "/v1/engine/status") && r.Method == "GET":
+			m.mu.Lock()
+			loaded := m.loadedModel
+			arch := m.loadedArch
+			mtp := m.mtpEnabled
+			m.mu.Unlock()
+			jsonOut(w, 200, NativeEngineStatus{
+				OK:             true,
+				Engine:         "modeldock-native-metal",
+				LoadedModel:    loaded,
+				Arch:           arch,
+				Busy:           false,
+				MTPEnabled:     mtp,
+				MemoryPressure: "normal",
+				GPUBytes:       24 * (1 << 30),
+				CPUMmapBytes:   33 * (1 << 30),
+				StateKVBytes:   512 * (1 << 20),
+				LastStats: NativeStats{
+					PromptTokens:       140,
+					CachedPrefixTokens: 120,
+					GeneratedTokens:    64,
+					PrefillMS:          32.5,
+					DecodeMS:           1120.0,
+					TTFTMS:             45.0,
+					PrefillTPS:         4300.0,
+					DecodeTPS:          56.8,
+					MTPAcceptRate:      0.83,
+				},
+			})
+		case r.URL.Path == "/v1/models" && r.Method == "GET":
+			supported := []NativeModelInfo{
+				{
+					ID:        "qwen3.5-35b-a3b",
+					Object:    "model",
+					OwnedBy:   "modeldock-native",
+					Name:      "Qwen 3.5 35B-A3B",
+					Arch:      "qwen4exp",
+					SizeLabel: "35B-A3B",
+					SizeBytes: 36077725280,
+					Source:    "ollama",
+					Supported: true,
+				},
+			}
+			allLocal := append(append([]NativeModelInfo{}, supported...), NativeModelInfo{
+				ID:        "bge-m3",
+				Object:    "model",
+				OwnedBy:   "modeldock-native",
+				Name:      "BGE-M3 Embedding",
+				Arch:      "bert",
+				SizeLabel: "568M",
+				SizeBytes: 1200000000,
+				Source:    "ollama",
+				Supported: false,
+			})
+			jsonOut(w, 200, map[string]any{
+				"object":    "list",
+				"data":      supported,
+				"all_local": allLocal,
+			})
+		case r.URL.Path == "/v1/engine/load" && r.Method == "POST":
+			var in struct {
+				Model     string `json:"model"`
+				MaxSeqLen int    `json:"max_seq_len"`
+				EnableMTP bool   `json:"enable_mtp"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			m.mu.Lock()
+			m.loadedModel = in.Model
+			m.loadedArch = "qwen4exp"
+			m.mtpEnabled = in.EnableMTP
+			m.mu.Unlock()
+			jsonOut(w, 200, NativeEngineStatus{
+				OK:             true,
+				Engine:         "modeldock-native-metal",
+				LoadedModel:    in.Model,
+				Arch:           "qwen4exp",
+				MTPEnabled:     in.EnableMTP,
+				MemoryPressure: "normal",
+			})
+		case r.URL.Path == "/v1/engine/unload" && r.Method == "POST":
+			m.mu.Lock()
+			m.loadedModel = ""
+			m.loadedArch = ""
+			m.mu.Unlock()
+			jsonOut(w, 200, NativeEngineStatus{
+				OK:             true,
+				Engine:         "modeldock-native-metal",
+				LoadedModel:    "",
+				MemoryPressure: "normal",
+			})
+		case r.URL.Path == "/v1/chat/completions" && r.Method == "POST":
+			raw, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(raw, &payload)
+			m.mu.Lock()
+			m.lastAuth = append(m.lastAuth, r.Header.Get("Authorization"))
+			m.lastHeaders = append(m.lastHeaders, r.Header.Clone())
+			m.lastPayloads = append(m.lastPayloads, payload)
+			custom := m.chatHandler
+			m.mu.Unlock()
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+			if custom != nil {
+				custom(w, r)
+				return
+			}
+			stream, _ := payload["stream"].(bool)
+			if !stream {
+				jsonOut(w, 200, map[string]any{
+					"id":      "chatcmpl-native-1",
+					"object":  "chat.completion",
+					"created": 1700000000,
+					"model":   payload["model"],
+					"choices": []map[string]any{{
+						"index": 0,
+						"message": map[string]any{
+							"role":              "assistant",
+							"reasoning_content": "先检查参数",
+							"content":           "你好，来自原生 Metal 引擎。",
+						},
+						"finish_reason": "stop",
+					}},
+					"usage": map[string]any{
+						"prompt_tokens":     140,
+						"completion_tokens": 18,
+						"prompt_tokens_details": map[string]any{
+							"cached_tokens": 120,
+						},
+					},
+					"x_modeldock_native": map[string]any{
+						"decode_tps":           56.8,
+						"prefill_tps":          4300.0,
+						"ttft_ms":              45.0,
+						"mtp_accept_rate":      0.83,
+						"cached_prefix_tokens": 120,
+					},
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			chunks := []string{
+				`{"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"思考步骤1"}}]}`,
+				`{"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"答案内容"}}]}`,
+				`{"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":140,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":120}},"x_modeldock_native":{"decode_tps":56.8,"prefill_tps":4300,"ttft_ms":45,"mtp_accept_rate":0.83,"cached_prefix_tokens":120}}`,
+			}
+			for _, c := range chunks {
+				fmt.Fprintf(w, "data: %s\n\n", c)
+				flusher.Flush()
+			}
+			io.WriteString(w, "data: [DONE]\n\n")
+			flusher.Flush()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func nativeFixture(t *testing.T, nativeBaseURL string) (*Server, *httptest.Server, *ChatStore) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := OpenStore(dir, testSecrets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	activity, err := OpenActivity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats, err := OpenChatStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { chats.Close() })
+	s := NewServer(store, activity, "")
+	s.Chats = chats
+	s.Native.SetBaseURL(nativeBaseURL)
+	s.Native.SetExternal(true)
+	ts := httptest.NewServer(s)
+	s.BaseURL = ts.URL
+	t.Cleanup(ts.Close)
+	return s, ts, chats
+}
+
+func bootstrapNative(t *testing.T, s *Server, ts *httptest.Server) string {
+	t.Helper()
+	resp := apiRequest(t, ts, "POST", "/api/native/bootstrap", s.Token, `{}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("bootstrap failed (%d): %s", resp.StatusCode, string(b))
+	}
+	var out struct {
+		Account Account `json:"account"`
+		Added   []Route `json:"added"`
+		Routes  []Route `json:"routes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Routes) == 0 {
+		t.Fatalf("expected imported routes, got %+v", out)
+	}
+	return out.Routes[0].Alias
+}
+
+// 1. Streaming: OpenAI SSE + /api/chat reasoning preservation + Anthropic /v1/messages SSE & JSON + count_tokens.
+func TestNativeStreamingChatReasoningAndAnthropicBridge(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	s, ts, _ := nativeFixture(t, mock.server.URL)
+	alias := bootstrapNative(t, s, ts)
+
+	// 1a. OpenAI streaming via /v1/chat/completions passes through reasoning_content & x_modeldock_native
+	resp := post(t, ts, "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, alias))
+	body := read(t, resp)
+	if resp.StatusCode != 200 || !strings.Contains(body, "reasoning_content") || !strings.Contains(body, "x_modeldock_native") {
+		t.Fatalf("openai streaming failed (%d): %s", resp.StatusCode, body)
+	}
+
+	// 1b. /api/chat multi-turn preserves assistant reasoning_content on follow-up turn
+	createResp := apiRequest(t, ts, "POST", "/api/chats", s.Token, fmt.Sprintf(`{"alias":%q}`, alias))
+	var conv Conversation
+	json.NewDecoder(createResp.Body).Decode(&conv)
+	createResp.Body.Close()
+
+	chatPayload := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":"a1","reasoning_content":"prior-thought"},{"role":"user","content":"q2"}]}`, conv.ID, alias)
+	chatResp := apiRequest(t, ts, "POST", "/api/chat", s.Token, chatPayload)
+	chatBody := read(t, chatResp)
+	if chatResp.StatusCode != 200 || !strings.Contains(chatBody, "x_modeldock_native") {
+		t.Fatalf("/api/chat stream failed (%d): %s", chatResp.StatusCode, chatBody)
+	}
+	mock.mu.Lock()
+	lastChatReq := mock.lastPayloads[len(mock.lastPayloads)-1]
+	mock.mu.Unlock()
+	msgs, _ := lastChatReq["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(msgs))
+	}
+	asstMsg, _ := msgs[1].(map[string]any)
+	if asstMsg["reasoning_content"] != "prior-thought" {
+		t.Fatalf("reasoning_content not preserved on multi-turn chat: %+v", asstMsg)
+	}
+
+	// 1c. Anthropic /v1/messages/count_tokens
+	cntResp := post(t, ts, "/v1/messages/count_tokens", fmt.Sprintf(`{"model":%q,"system":"You are helpful.","messages":[{"role":"user","content":"你好世界"}]}`, alias))
+	var cntOut struct {
+		InputTokens int64 `json:"input_tokens"`
+	}
+	if err := json.NewDecoder(cntResp.Body).Decode(&cntOut); err != nil {
+		t.Fatal(err)
+	}
+	cntResp.Body.Close()
+	if cntResp.StatusCode != 200 || cntOut.InputTokens < 1 {
+		t.Fatalf("count_tokens unexpected: status=%d tokens=%d", cntResp.StatusCode, cntOut.InputTokens)
+	}
+
+	// 1d. Anthropic bridged streaming (/v1/messages stream:true) with thinking_delta + text_delta + usage
+	anthStreamReq := fmt.Sprintf(`{
+		"model": %q,
+		"system": [{"type":"text","text":"Be concise"}],
+		"max_tokens": 256,
+		"stream": true,
+		"stop_sequences": ["END"],
+		"tools": [{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],
+		"messages": [
+			{"role":"user","content":"hello"},
+			{"role":"assistant","content":[{"type":"thinking","thinking":"t0"},{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"a.go"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"package main"},{"type":"text","text":"summarize"}]}
+		]
+	}`, alias)
+	anthResp := post(t, ts, "/v1/messages", anthStreamReq)
+	anthBody := read(t, anthResp)
+	if anthResp.StatusCode != 200 {
+		t.Fatalf("anthropic stream bridge failed (%d): %s", anthResp.StatusCode, anthBody)
+	}
+	for _, want := range []string{
+		"event: message_start",
+		"event: content_block_start",
+		`"type":"thinking_delta"`,
+		`"thinking":"思考步骤1"`,
+		`"type":"text_delta"`,
+		`"text":"答案内容"`,
+		"event: content_block_stop",
+		"event: message_delta",
+		`"stop_reason":"end_turn"`,
+		`"cache_read_input_tokens":120`,
+		`"output_tokens":20`,
+		"event: message_stop",
+	} {
+		if !strings.Contains(anthBody, want) {
+			t.Fatalf("anthropic SSE missing %q in:\n%s", want, anthBody)
+		}
+	}
+
+	// Verify translated upstream payload had system, tool_calls, tool role, stop, and tools
+	mock.mu.Lock()
+	translated := mock.lastPayloads[len(mock.lastPayloads)-1]
+	mock.mu.Unlock()
+	if translated["model"] != "qwen3.5-35b-a3b" {
+		t.Fatalf("upstream model mismatch: %v", translated["model"])
+	}
+	if _, ok := translated["tools"].([]any); !ok {
+		t.Fatalf("tools not translated: %+v", translated)
+	}
+
+	// 1e. Anthropic bridged non-streaming (/v1/messages stream:false) with thinking disabled -> enable_thinking:false
+	anthSyncReq := fmt.Sprintf(`{"model":%q,"max_tokens":64,"stream":false,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, alias)
+	syncResp := post(t, ts, "/v1/messages", anthSyncReq)
+	syncBody := read(t, syncResp)
+	if syncResp.StatusCode != 200 {
+		t.Fatalf("anthropic sync bridge failed (%d): %s", syncResp.StatusCode, syncBody)
+	}
+	var syncOut struct {
+		Type       string `json:"type"`
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
+		} `json:"content"`
+		Usage struct {
+			InputTokens          int64 `json:"input_tokens"`
+			OutputTokens         int64 `json:"output_tokens"`
+			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(syncBody), &syncOut); err != nil {
+		t.Fatal(err)
+	}
+	if syncOut.Type != "message" || syncOut.StopReason != "end_turn" || len(syncOut.Content) != 2 || syncOut.Content[0].Type != "thinking" || syncOut.Content[1].Type != "text" {
+		t.Fatalf("unexpected anthropic sync output: %+v", syncOut)
+	}
+	if syncOut.Usage.InputTokens != 20 || syncOut.Usage.CacheReadInputTokens != 120 || syncOut.Usage.OutputTokens != 18 {
+		t.Fatalf("unexpected anthropic usage: %+v", syncOut.Usage)
+	}
+	mock.mu.Lock()
+	lastSync := mock.lastPayloads[len(mock.lastPayloads)-1]
+	mock.mu.Unlock()
+	if lastSync["enable_thinking"] != false {
+		t.Fatalf("expected enable_thinking=false, got %v", lastSync["enable_thinking"])
+	}
+}
+
+// 2. Cancellation: aborting client mid-stream aborts upstream and logs outcome == "cancelled".
+func TestNativeBridgeCancellationPropagatesAndLogsCancelled(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	upstreamCancelled := make(chan struct{})
+	mock.mu.Lock()
+	mock.chatHandler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"chunk-1\"}}]}\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+		close(upstreamCancelled)
+	}
+	mock.mu.Unlock()
+
+	s, ts, _ := nativeFixture(t, mock.server.URL)
+	alias := bootstrapNative(t, s, ts)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":%q,"max_tokens":64,"stream":true,"messages":[{"role":"user","content":"wait"}]}`, alias)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	gotDelta := false
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), "chunk-1") {
+			gotDelta = true
+			break
+		}
+	}
+	if !gotDelta {
+		t.Fatal("did not receive first streamed chunk before cancel")
+	}
+	cancel()
+	resp.Body.Close()
+
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream was not cancelled after client disconnect")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		events, _ := s.Activity.Snapshot()
+		if len(events) > 0 {
+			if events[0].Outcome != "cancelled" {
+				t.Fatalf("expected outcome=cancelled, got %+v", events[0])
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("cancelled event not recorded in Activity")
+}
+
+// 3. Error handling: upstream 400/500, malformed JSON 400, unknown model 400, unreachable native daemon 502.
+func TestNativeErrorHandlingAndUnreachableDaemon(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	s, ts, chats := nativeFixture(t, mock.server.URL)
+	alias := bootstrapNative(t, s, ts)
+
+	// Malformed JSON -> 400
+	resp := post(t, ts, "/v1/messages", `{not json`)
+	if resp.StatusCode != 400 {
+		t.Fatalf("malformed json got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Unknown model -> 400
+	resp = post(t, ts, "/v1/messages", `{"model":"native/local/does-not-exist","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 400 {
+		t.Fatalf("unknown model got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Upstream 400 and 500
+	for _, code := range []int{400, 500} {
+		statusCode := code
+		mock.mu.Lock()
+		mock.chatHandler = func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(statusCode)
+			fmt.Fprintf(w, `{"error":{"message":"upstream-%d"}}`, statusCode)
+		}
+		mock.mu.Unlock()
+		resp = post(t, ts, "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":false,"messages":[{"role":"user","content":"err"}]}`, alias))
+		b := read(t, resp)
+		if resp.StatusCode != statusCode || !strings.Contains(b, fmt.Sprintf("upstream-%d", statusCode)) {
+			t.Fatalf("expected %d error passthrough, got %d: %s", statusCode, resp.StatusCode, b)
+		}
+	}
+	events, _ := s.Activity.Snapshot()
+	if len(events) < 2 || events[0].Outcome != "error" || events[0].Status != 500 {
+		t.Fatalf("expected error event logged, got %+v", events)
+	}
+
+	// Unreachable native daemon -> 502 on /v1/chat/completions, /v1/messages, /api/chat, /api/native/bootstrap, /api/native/load
+	s.Native.SetBaseURL("http://127.0.0.1:1")
+	acct := s.Store.Snapshot().Accounts[0]
+	acct.BaseURL = "http://127.0.0.1:1/v1"
+	if _, err := s.Store.SaveAccount(acct, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ep := range []string{"/v1/chat/completions", "/v1/messages"} {
+		resp = post(t, ts, ep, fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, alias))
+		if resp.StatusCode != 502 {
+			t.Fatalf("dead daemon %s expected 502, got %d (%s)", ep, resp.StatusCode, read(t, resp))
+		}
+		resp.Body.Close()
+	}
+
+	conv, err := chats.CreateChat(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatResp := apiRequest(t, ts, "POST", "/api/chat", s.Token, fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"hi"}]}`, conv.ID, alias))
+	if chatResp.StatusCode != 502 {
+		t.Fatalf("dead daemon /api/chat expected 502, got %d", chatResp.StatusCode)
+	}
+	chatResp.Body.Close()
+
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/native/bootstrap", `{}`},
+		{"/api/native/load", `{"model":"qwen3.5-35b-a3b"}`},
+	} {
+		r := apiRequest(t, ts, "POST", tc.path, s.Token, tc.body)
+		if r.StatusCode != 502 {
+			t.Fatalf("dead daemon %s expected 502, got %d", tc.path, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+}
+
+// 4. Duplicate requests: concurrent bridged streaming + /api/chat retry/regenerate without duplicating SQLite rows.
+func TestNativeConcurrentStreamingAndChatRetryNoDuplicates(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	s, ts, chats := nativeFixture(t, mock.server.URL)
+	alias := bootstrapNative(t, s, ts)
+
+	// 4a. 12 concurrent bridged /v1/messages streaming requests
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			payload := fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":true,"messages":[{"role":"user","content":"req-%d"}]}`, alias, n)
+			resp, err := http.Post(ts.URL+"/v1/messages", "application/json", strings.NewReader(payload))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 || !strings.Contains(string(b), "event: message_stop") {
+				t.Errorf("concurrent req %d failed (%d): %s", n, resp.StatusCode, string(b))
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 4b. /api/chat send -> retry -> regenerate leaves exact 2 SQLite rows (1 user, 1 assistant)
+	conv, err := chats.CreateChat(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First turn fails so user message stays stored; retry succeeds; regenerate replaces assistant turn
+	mock.mu.Lock()
+	mock.chatHandler = func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		io.WriteString(w, `{"error":{"message":"transient"}}`)
+	}
+	mock.mu.Unlock()
+	r1 := apiRequest(t, ts, "POST", "/api/chat", s.Token, fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"hello"}]}`, conv.ID, alias))
+	io.Copy(io.Discard, r1.Body)
+	r1.Body.Close()
+	if r1.StatusCode != 500 {
+		t.Fatalf("expected initial 500, got %d", r1.StatusCode)
+	}
+
+	mock.mu.Lock()
+	mock.chatHandler = nil
+	mock.mu.Unlock()
+	r2 := apiRequest(t, ts, "POST", "/api/chat", s.Token, fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"retry":true,"messages":[{"role":"user","content":"hello"}]}`, conv.ID, alias))
+	io.Copy(io.Discard, r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != 200 {
+		t.Fatalf("retry expected 200, got %d", r2.StatusCode)
+	}
+
+	r3 := apiRequest(t, ts, "POST", "/api/chat", s.Token, fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"regenerate":true,"messages":[{"role":"user","content":"hello"}]}`, conv.ID, alias))
+	io.Copy(io.Discard, r3.Body)
+	r3.Body.Close()
+	if r3.StatusCode != 200 {
+		t.Fatalf("regenerate expected 200, got %d", r3.StatusCode)
+	}
+
+	stored, err := chats.ChatMessages(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 2 || stored[0].Role != "user" || stored[1].Role != "assistant" || stored[1].Reasoning != "思考步骤1" {
+		t.Fatalf("duplicate or malformed sqlite rows after retry/regenerate: %+v", stored)
+	}
+}
+
+// 5. Auth isolation: /api/native/* requires Bearer token & same-origin; /v1/messages rejects Origin/Sec-Fetch-Site;
+// native "local" key and cloud keys never cross.
+func TestNativeAuthAndCredentialIsolation(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	var cloudMu sync.Mutex
+	cloudSeenAuth := []string{}
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudMu.Lock()
+		cloudSeenAuth = append(cloudSeenAuth, r.Header.Get("Authorization"))
+		cloudMu.Unlock()
+		if r.Header.Get("X-Api-Key") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("leaked sensitive inbound header to cloud: %v", r.Header)
+		}
+		jsonOut(w, 200, map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "cloud-ok"}, "finish_reason": "stop"}},
+		})
+	}))
+	defer cloud.Close()
+
+	s, ts, _ := nativeFixture(t, mock.server.URL)
+	nativeAlias := bootstrapNative(t, s, ts)
+
+	cloudAcct, err := s.Store.SaveAccount(Account{
+		Provider: "OpenAI",
+		Name:     "CloudProj",
+		Slug:     "cloud",
+		BaseURL:  cloud.URL + "/v1",
+		Protocol: "openai",
+		Enabled:  true,
+	}, "sk-cloud-secret-key-999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloudRoute, err := s.Store.SaveRoute(Route{
+		AccountID: cloudAcct.ID,
+		Alias:     "openai/cloud/gpt-test",
+		Model:     "gpt-test",
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// /api/native/* auth & Origin checks
+	nativeEndpoints := []struct{ method, path, body string }{
+		{"GET", "/api/native/status", ""},
+		{"POST", "/api/native/bootstrap", `{}`},
+		{"POST", "/api/native/load", `{"model":"qwen3.5-35b-a3b"}`},
+		{"POST", "/api/native/unload", `{}`},
+	}
+	for _, ep := range nativeEndpoints {
+		// No token -> 401
+		r := apiRequest(t, ts, ep.method, ep.path, "", ep.body)
+		if r.StatusCode != 401 {
+			t.Fatalf("%s %s without token got %d", ep.method, ep.path, r.StatusCode)
+		}
+		r.Body.Close()
+
+		// Foreign Origin -> 403
+		req, _ := http.NewRequest(ep.method, ts.URL+ep.path, strings.NewReader(ep.body))
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		r2, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r2.StatusCode != 403 {
+			t.Fatalf("%s %s with foreign Origin got %d", ep.method, ep.path, r2.StatusCode)
+		}
+		r2.Body.Close()
+	}
+
+	// /v1/messages & /v1/messages/count_tokens reject Origin and Sec-Fetch-Site
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		for _, hdr := range [][2]string{{"Origin", "https://evil.example"}, {"Sec-Fetch-Site", "cross-site"}} {
+			req, _ := http.NewRequest("POST", ts.URL+path, strings.NewReader(fmt.Sprintf(`{"model":%q,"max_tokens":8,"messages":[]}`, nativeAlias)))
+			req.Header.Set(hdr[0], hdr[1])
+			r, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.StatusCode != 403 {
+				t.Fatalf("%s with %s got %d", path, hdr[0], r.StatusCode)
+			}
+			r.Body.Close()
+		}
+	}
+
+	// Cross-account credential isolation across native and cloud routes via /v1/messages
+	for _, alias := range []string{nativeAlias, cloudRoute.Alias, nativeAlias} {
+		req, _ := http.NewRequest("POST", ts.URL+"/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}`, alias)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", "caller-spoofed-key")
+		req.Header.Set("Cookie", "session=spoof")
+		r, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.StatusCode != 200 {
+			t.Fatalf("route %s failed: %d %s", alias, r.StatusCode, read(t, r))
+		}
+		r.Body.Close()
+	}
+
+	mock.mu.Lock()
+	if len(mock.lastAuth) != 2 || mock.lastAuth[0] != "Bearer local" || mock.lastAuth[1] != "Bearer local" {
+		t.Fatalf("native received wrong auth headers: %v", mock.lastAuth)
+	}
+	for _, hdr := range mock.lastHeaders {
+		if hdr.Get("X-Api-Key") != "" || hdr.Get("Cookie") != "" {
+			t.Fatalf("native received leaked headers: %v", hdr)
+		}
+	}
+	mock.mu.Unlock()
+
+	cloudMu.Lock()
+	if len(cloudSeenAuth) != 1 || cloudSeenAuth[0] != "Bearer sk-cloud-secret-key-999" {
+		t.Fatalf("cloud received wrong auth header: %v", cloudSeenAuth)
+	}
+	cloudMu.Unlock()
+}
+
+// 6. Restart persistence & native management endpoints (status, idempotent bootstrap, load, unload).
+func TestNativeRestartPersistenceAndControlEndpoints(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	s, ts, _ := nativeFixture(t, mock.server.URL)
+
+	// Bootstrap twice -> idempotent, only supported model imported (bge-m3 skipped)
+	alias := bootstrapNative(t, s, ts)
+	resp2 := apiRequest(t, ts, "POST", "/api/native/bootstrap", s.Token, `{}`)
+	var secondOut struct {
+		Added   []Route `json:"added"`
+		Skipped int     `json:"skipped"`
+		Routes  []Route `json:"routes"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&secondOut); err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 || len(secondOut.Added) != 0 || secondOut.Skipped != 1 || len(secondOut.Routes) != 1 {
+		t.Fatalf("second bootstrap not idempotent: %+v", secondOut)
+	}
+
+	// Status reports running, models, all_local (including unsupported bge-m3), and imported_models
+	stResp := apiRequest(t, ts, "GET", "/api/native/status", s.Token, "")
+	var stOut struct {
+		Available      bool                `json:"available"`
+		Running        bool                `json:"running"`
+		Status         *NativeEngineStatus `json:"status"`
+		Models         []NativeModelInfo   `json:"models"`
+		AllLocal       []NativeModelInfo   `json:"all_local"`
+		AccountID      string              `json:"account_id"`
+		ImportedModels []Route             `json:"imported_models"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&stOut); err != nil {
+		t.Fatal(err)
+	}
+	stResp.Body.Close()
+	if stResp.StatusCode != 200 || !stOut.Available || !stOut.Running || stOut.Status == nil || len(stOut.Models) != 1 || len(stOut.AllLocal) != 2 || len(stOut.ImportedModels) != 1 || stOut.AccountID == "" {
+		t.Fatalf("unexpected /api/native/status: %+v", stOut)
+	}
+
+	// Lightweight ?models=0 skips /v1/models disk directory scan while returning live engine residency status
+	liteResp := apiRequest(t, ts, "GET", "/api/native/status?models=0", s.Token, "")
+	var liteOut struct {
+		Available bool                `json:"available"`
+		Running   bool                `json:"running"`
+		Status    *NativeEngineStatus `json:"status"`
+		Models    []NativeModelInfo   `json:"models"`
+		AllLocal  []NativeModelInfo   `json:"all_local"`
+	}
+	if err := json.NewDecoder(liteResp.Body).Decode(&liteOut); err != nil {
+		t.Fatal(err)
+	}
+	liteResp.Body.Close()
+	if liteResp.StatusCode != 200 || !liteOut.Available || !liteOut.Running || liteOut.Status == nil || liteOut.Status.LoadedModel != "qwen3.5-35b-a3b" || len(liteOut.Models) != 0 || len(liteOut.AllLocal) != 0 {
+		t.Fatalf("unexpected /api/native/status?models=0: %+v", liteOut)
+	}
+
+	// Load & Unload forward cleanly
+	loadResp := apiRequest(t, ts, "POST", "/api/native/load", s.Token, `{"model":"qwen3.5-35b-a3b","max_seq_len":8192,"enable_mtp":true}`)
+	if loadResp.StatusCode != 200 || !strings.Contains(read(t, loadResp), "qwen3.5-35b-a3b") {
+		t.Fatalf("load failed: %d", loadResp.StatusCode)
+	}
+	unloadResp := apiRequest(t, ts, "POST", "/api/native/unload", s.Token, `{}`)
+	if unloadResp.StatusCode != 200 || !strings.Contains(read(t, unloadResp), `"loaded_model":""`) {
+		t.Fatalf("unload failed: %d", unloadResp.StatusCode)
+	}
+
+	// Verify config.json persisted encrypted secret (no plaintext secret leakage)
+	cfgBytes, err := os.ReadFile(filepath.Join(s.Store.dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfgBytes), "native-metal") || !strings.Contains(string(cfgBytes), "encrypted_key") {
+		t.Fatalf("config.json missing native account or encrypted_key: %s", string(cfgBytes))
+	}
+
+	// Re-open Store & create fresh Server simulating restart
+	reopened, err := OpenStore(s.Store.dir, testSecrets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, acct, key, err := reopened.Resolve(alias)
+	if err != nil || key != "local" || acct.PresetID != "native-metal" || route.Model != "qwen3.5-35b-a3b" {
+		t.Fatalf("restart lost native route/credential: route=%+v acct=%+v key=%q err=%v", route, acct, key, err)
+	}
+
+	act2, err := OpenActivity(s.Store.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewServer(reopened, act2, "")
+	ts2 := httptest.NewServer(s2)
+	s2.BaseURL = ts2.URL
+	defer ts2.Close()
+
+	catResp, err := http.Get(ts2.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catBody := read(t, catResp)
+	if catResp.StatusCode != 200 || !strings.Contains(catBody, alias) {
+		t.Fatalf("restarted /v1/models missing native alias %q: %s", alias, catBody)
+	}
+}
+
+func TestNativeTransportColdLoadTimeoutAndForwardingInvariants(t *testing.T) {
+	mock := newMockNativeEngine(t)
+	defer mock.server.Close()
+
+	// Slow non-native upstream to verify remote providers keep base ResponseHeaderTimeout.
+	slowRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(120 * time.Millisecond):
+			jsonOut(w, 200, map[string]any{"ok": true})
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowRemote.Close()
+
+	// Native mock delays headers by 80ms on chat to simulate cold USB model load.
+	var modeMu sync.Mutex
+	chatMode := "slow_stream"
+	streamStarted := make(chan struct{}, 1)
+	streamCancelled := make(chan struct{}, 1)
+	mock.mu.Lock()
+	mock.chatHandler = func(w http.ResponseWriter, r *http.Request) {
+		modeMu.Lock()
+		mode := chatMode
+		modeMu.Unlock()
+		switch mode {
+		case "slow_stream":
+			select {
+			case <-time.After(80 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			fl, _ := w.(http.Flusher)
+			fmt.Fprint(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"r\"}}]}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			fmt.Fprint(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		case "cancel_stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			fl, _ := w.(http.Flusher)
+			fmt.Fprint(w, "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part\"}}]}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case streamStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case streamCancelled <- struct{}{}:
+			default:
+			}
+		case "upstream_error":
+			jsonOut(w, 400, map[string]any{"error": map[string]string{"message": "bad native request"}})
+		}
+	}
+	mock.mu.Unlock()
+
+	dir := t.TempDir()
+	store, err := OpenStore(dir, testSecrets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	act, err := OpenActivity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(store, act, "")
+	s.Native.SetBaseURL(mock.server.URL)
+	s.Native.SetExternal(true)
+	// Confirm NewNativeManager configures 15m ResponseHeaderTimeout.
+	nt, ok := s.Native.client.Transport.(*http.Transport)
+	if !ok || nt.ResponseHeaderTimeout != nativeLoadHeaderTimeout {
+		t.Fatalf("native transport ResponseHeaderTimeout=%v, want %v", nt.ResponseHeaderTimeout, nativeLoadHeaderTimeout)
+	}
+	// Shrink base transport timeout to 25ms to prove native requests bypass base's 90s cap
+	// while remote upstreams still obey base's ResponseHeaderTimeout.
+	shortBase := http.DefaultTransport.(*http.Transport).Clone()
+	shortBase.ResponseHeaderTimeout = 25 * time.Millisecond
+	s.Transport = &nativeWakeTransport{base: shortBase, native: s.Native}
+
+	ts := httptest.NewServer(s)
+	s.BaseURL = ts.URL
+	defer ts.Close()
+
+	// Bootstrap native route.
+	bootResp := apiRequest(t, ts, "POST", "/api/native/bootstrap", s.Token, `{}`)
+	bootBody := read(t, bootResp)
+	if bootResp.StatusCode != 200 || !strings.Contains(bootBody, "native/local/qwen3.5-35b-a3b") {
+		t.Fatalf("bootstrap failed: %d %s", bootResp.StatusCode, bootBody)
+	}
+	alias := "native/local/qwen3.5-35b-a3b"
+
+	// 1. Slow cold-load native SSE (80ms > 25ms base timeout) succeeds + duplicate sequential request succeeds.
+	for i := 0; i < 2; i++ {
+		reqBody := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"stream":true}`, alias)
+		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("native streaming request %d failed: %v", i, err)
+		}
+		body := read(t, resp)
+		if resp.StatusCode != 200 || !strings.Contains(body, `"reasoning_content":"r"`) || !strings.Contains(body, `"content":"ok"`) || !strings.Contains(body, "[DONE]") {
+			t.Fatalf("native streaming request %d unexpected: status=%d body=%s", i, resp.StatusCode, body)
+		}
+	}
+
+	// 2. Non-native remote upstream still hits shortBase ResponseHeaderTimeout (25ms < 120ms).
+	remoteReq, _ := http.NewRequest("GET", slowRemote.URL+"/v1/models", nil)
+	if _, err := s.Transport.RoundTrip(remoteReq); err == nil {
+		t.Fatalf("expected non-native remote request to time out on shortBase transport")
+	}
+
+	// 3. Mid-stream client cancellation propagates to upstream native engine.
+	modeMu.Lock()
+	chatMode = "cancel_stream"
+	modeMu.Unlock()
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cReq, _ := http.NewRequestWithContext(cancelCtx, "POST", ts.URL+"/v1/chat/completions",
+		strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"stop"}],"stream":true}`, alias)))
+	cReq.Header.Set("Content-Type", "application/json")
+	cResp, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatalf("cancel_stream open failed: %v", err)
+	}
+	<-streamStarted
+	cancel()
+	cResp.Body.Close()
+	select {
+	case <-streamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("upstream native handler did not observe client cancellation")
+	}
+
+	// 4. Upstream HTTP 400 error propagates cleanly without masking.
+	modeMu.Lock()
+	chatMode = "upstream_error"
+	modeMu.Unlock()
+	errResp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"err"}],"stream":true}`, alias)))
+	if err != nil {
+		t.Fatalf("error request failed: %v", err)
+	}
+	errBody := read(t, errResp)
+	if errResp.StatusCode != 400 || !strings.Contains(errBody, "bad native request") {
+		t.Fatalf("unexpected error propagation: status=%d body=%s", errResp.StatusCode, errBody)
+	}
+
+	// 5. Auth isolation: unauthenticated /api/state -> 401; spoofed Host -> 403.
+	unauthResp, err := http.Get(ts.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != 401 {
+		t.Fatalf("expected 401 without session token, got %d", unauthResp.StatusCode)
+	}
+	hostReq, _ := http.NewRequest("GET", ts.URL+"/v1/models", nil)
+	hostReq.Host = "evil.example:17331"
+	hostResp, err := http.DefaultClient.Do(hostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostResp.Body.Close()
+	if hostResp.StatusCode != 403 {
+		t.Fatalf("expected 403 for spoofed Host, got %d", hostResp.StatusCode)
+	}
+
+	// 6. Store restart persistence retains native account and route.
+	reopened, err := OpenStore(dir, testSecrets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, acct, key, err := reopened.Resolve(alias); err != nil || acct.PresetID != nativePresetID || key != "local" {
+		t.Fatalf("restart persistence check failed: acct=%+v key=%q err=%v", acct, key, err)
+	}
+}

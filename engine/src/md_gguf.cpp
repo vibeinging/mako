@@ -1,0 +1,782 @@
+#include "md_gguf.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <unordered_set>
+
+namespace mdock {
+
+const char* ggml_type_name(GgmlType t) {
+  switch (t) {
+    case GgmlType::F32: return "F32";
+    case GgmlType::F16: return "F16";
+    case GgmlType::BF16: return "BF16";
+    case GgmlType::Q4_0: return "Q4_0";
+    case GgmlType::Q4_1: return "Q4_1";
+    case GgmlType::Q5_0: return "Q5_0";
+    case GgmlType::Q5_1: return "Q5_1";
+    case GgmlType::Q8_0: return "Q8_0";
+    case GgmlType::Q8_1: return "Q8_1";
+    case GgmlType::Q2_K: return "Q2_K";
+    case GgmlType::Q3_K: return "Q3_K";
+    case GgmlType::Q4_K: return "Q4_K";
+    case GgmlType::Q5_K: return "Q5_K";
+    case GgmlType::Q6_K: return "Q6_K";
+    case GgmlType::Q8_K: return "Q8_K";
+    case GgmlType::IQ2_XXS: return "IQ2_XXS";
+    case GgmlType::IQ2_XS: return "IQ2_XS";
+    case GgmlType::IQ3_XXS: return "IQ3_XXS";
+    case GgmlType::IQ1_S: return "IQ1_S";
+    case GgmlType::IQ4_NL: return "IQ4_NL";
+    case GgmlType::IQ3_S: return "IQ3_S";
+    case GgmlType::IQ2_S: return "IQ2_S";
+    case GgmlType::IQ4_XS: return "IQ4_XS";
+    case GgmlType::IQ1_M: return "IQ1_M";
+    case GgmlType::MXFP4: return "MXFP4";
+    default: return "OTHER";
+  }
+}
+
+size_t ggml_type_block_size(GgmlType t) {
+  switch (t) {
+    case GgmlType::F32:
+    case GgmlType::F16:
+    case GgmlType::BF16:
+    case GgmlType::I8:
+    case GgmlType::I16:
+    case GgmlType::I32:
+    case GgmlType::I64:
+    case GgmlType::F64: return 1;
+    case GgmlType::Q4_0:
+    case GgmlType::Q4_1:
+    case GgmlType::Q5_0:
+    case GgmlType::Q5_1:
+    case GgmlType::Q8_0:
+    case GgmlType::Q8_1:
+    case GgmlType::IQ4_NL:
+    case GgmlType::MXFP4: return 32;
+    default: return 256; // K-quants & IQ 256-superblocks
+  }
+}
+
+size_t ggml_type_byte_size(GgmlType t) {
+  switch (t) {
+    case GgmlType::F32: return 4;
+    case GgmlType::F16:
+    case GgmlType::BF16: return 2;
+    case GgmlType::Q4_0: return 18;
+    case GgmlType::Q4_1: return 20;
+    case GgmlType::Q5_0: return 22;
+    case GgmlType::Q5_1: return 24;
+    case GgmlType::Q8_0: return 34;
+    case GgmlType::Q8_1: return 36;
+    case GgmlType::Q2_K: return 84;
+    case GgmlType::Q3_K: return 110;
+    case GgmlType::Q4_K: return 144;
+    case GgmlType::Q5_K: return 176;
+    case GgmlType::Q6_K: return 210;
+    case GgmlType::Q8_K: return 292;
+    case GgmlType::IQ4_NL: return 18;
+    case GgmlType::IQ4_XS: return 136;
+    case GgmlType::MXFP4: return 17;
+    case GgmlType::I8: return 1;
+    case GgmlType::I16: return 2;
+    case GgmlType::I32: return 4;
+    case GgmlType::I64:
+    case GgmlType::F64: return 8;
+    default: return 0;
+  }
+}
+
+namespace {
+
+struct Cursor {
+  const uint8_t* base;
+  uint64_t size;
+  uint64_t pos = 0;
+
+  bool has(uint64_t n) const { return n <= size && pos <= size - n; }
+
+  template <typename T>
+  bool read(T& out) {
+    if (!has(sizeof(T))) return false;
+    std::memcpy(&out, base + pos, sizeof(T));
+    pos += sizeof(T);
+    return true;
+  }
+
+  bool read_str(std::string& out) {
+    uint64_t len = 0;
+    if (!read(len) || len > (64ULL << 20) || !has(len)) return false;
+    out.assign(reinterpret_cast<const char*>(base + pos), static_cast<size_t>(len));
+    pos += len;
+    return true;
+  }
+
+  bool skip_str() {
+    uint64_t len = 0;
+    if (!read(len) || !has(len)) return false;
+    pos += len;
+    return true;
+  }
+
+  bool skip_value(uint32_t vtype, int depth = 0) {
+    if (depth > 8) return false;
+    switch (vtype) {
+      case 0: case 1: case 7: return has(1) && ((pos += 1), true);
+      case 2: case 3: return has(2) && ((pos += 2), true);
+      case 4: case 5: case 6: return has(4) && ((pos += 4), true);
+      case 10: case 11: case 12: return has(8) && ((pos += 8), true);
+      case 8: return skip_str();
+      case 9: {
+        uint32_t et = 0;
+        uint64_t cnt = 0;
+        if (!read(et) || !read(cnt)) return false;
+        if (et == 8 || et == 9) {
+          if (cnt > (1ULL << 24)) return false;
+          for (uint64_t i = 0; i < cnt; ++i) {
+            if (!skip_value(et, depth + 1)) return false;
+          }
+          return true;
+        }
+        uint64_t elem_sz = 0;
+        if (et == 0 || et == 1 || et == 7) elem_sz = 1;
+        else if (et == 2 || et == 3) elem_sz = 2;
+        else if (et == 4 || et == 5 || et == 6) elem_sz = 4;
+        else if (et == 10 || et == 11 || et == 12) elem_sz = 8;
+        else return false;
+        if (cnt > (size - pos) / elem_sz) return false;
+        pos += cnt * elem_sz;
+        return true;
+      }
+      default: return false;
+    }
+  }
+
+  bool read_value(uint32_t vtype, GgufValue& out) {
+    switch (vtype) {
+      case 0: { uint8_t v; if (!read(v)) return false; out.kind = GgufValue::UINT; out.u64 = v; return true; }
+      case 1: { int8_t v; if (!read(v)) return false; out.kind = GgufValue::INT; out.i64 = v; return true; }
+      case 2: { uint16_t v; if (!read(v)) return false; out.kind = GgufValue::UINT; out.u64 = v; return true; }
+      case 3: { int16_t v; if (!read(v)) return false; out.kind = GgufValue::INT; out.i64 = v; return true; }
+      case 4: { uint32_t v; if (!read(v)) return false; out.kind = GgufValue::UINT; out.u64 = v; return true; }
+      case 5: { int32_t v; if (!read(v)) return false; out.kind = GgufValue::INT; out.i64 = v; return true; }
+      case 6: { float v; if (!read(v)) return false; out.kind = GgufValue::FLOAT; out.f64 = v; return true; }
+      case 7: { uint8_t v; if (!read(v)) return false; out.kind = GgufValue::BOOL; out.b = (v != 0); return true; }
+      case 8: { out.kind = GgufValue::STRING; return read_str(out.str); }
+      case 10: { uint64_t v; if (!read(v)) return false; out.kind = GgufValue::UINT; out.u64 = v; return true; }
+      case 11: { int64_t v; if (!read(v)) return false; out.kind = GgufValue::INT; out.i64 = v; return true; }
+      case 12: { double v; if (!read(v)) return false; out.kind = GgufValue::FLOAT; out.f64 = v; return true; }
+      case 9: {
+        uint32_t et = 0;
+        uint64_t cnt = 0;
+        if (!read(et) || !read(cnt)) return false;
+        out.kind = GgufValue::ARRAY_SUMMARY;
+        out.array_elem_type = et;
+        out.array_len = cnt;
+        out.array_data_offset = pos;
+        // Skip array payload fast (avoid allocating huge vocab arrays during inspection)
+        if (et == 8 || et == 9) {
+          if (cnt > (1ULL << 24)) return false;
+          for (uint64_t i = 0; i < cnt; ++i) {
+            if (!skip_value(et, 1)) return false;
+          }
+          return true;
+        }
+        uint64_t elem_sz = 0;
+        if (et == 0 || et == 1 || et == 7) elem_sz = 1;
+        else if (et == 2 || et == 3) elem_sz = 2;
+        else if (et == 4 || et == 5 || et == 6) elem_sz = 4;
+        else if (et == 10 || et == 11 || et == 12) elem_sz = 8;
+        else return false;
+        if (cnt > (size - pos) / elem_sz) return false;
+        pos += cnt * elem_sz;
+        return true;
+      }
+      default: return false;
+    }
+  }
+};
+
+}  // namespace
+
+GgufFile::~GgufFile() { close(); }
+
+void GgufFile::close() {
+  if (base_) {
+    munmap(const_cast<uint8_t*>(base_), static_cast<size_t>(file_size_));
+    base_ = nullptr;
+  }
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+  file_size_ = 0;
+  kv_.clear();
+  tensors_.clear();
+  tensor_index_.clear();
+}
+
+bool GgufFile::open(const std::string& path, std::string& err) {
+  close();
+  fd_ = ::open(path.c_str(), O_RDONLY);
+  if (fd_ < 0) {
+    err = "Cannot open GGUF file: " + path;
+    return false;
+  }
+  struct stat st {};
+  if (fstat(fd_, &st) != 0 || st.st_size < 24) {
+    err = "Invalid GGUF file size: " + path;
+    close();
+    return false;
+  }
+  file_size_ = static_cast<uint64_t>(st.st_size);
+  void* ptr = mmap(nullptr, static_cast<size_t>(file_size_), PROT_READ, MAP_SHARED, fd_, 0);
+  if (ptr == MAP_FAILED) {
+    err = "mmap failed for: " + path;
+    close();
+    return false;
+  }
+  base_ = static_cast<const uint8_t*>(ptr);
+  path_ = path;
+
+  Cursor c{base_, file_size_, 0};
+  uint32_t magic = 0;
+  uint64_t tensor_count = 0, kv_count = 0;
+  if (!c.read(magic) || magic != 0x46554747u /* 'GGUF' */) {
+    err = "Not a GGUF file (bad magic): " + path;
+    close();
+    return false;
+  }
+  if (!c.read(version_) || version_ < 2 || version_ > 3) {
+    err = "Unsupported GGUF version: " + std::to_string(version_);
+    close();
+    return false;
+  }
+  if (!c.read(tensor_count) || !c.read(kv_count)) {
+    err = "Truncated GGUF header";
+    close();
+    return false;
+  }
+  if (tensor_count > 1000000ULL || kv_count > 1000000ULL) {
+    err = "GGUF header counts exceed safety bounds";
+    close();
+    return false;
+  }
+
+  kv_.reserve(static_cast<size_t>(kv_count));
+  for (uint64_t i = 0; i < kv_count; ++i) {
+    std::string key;
+    uint32_t vtype = 0;
+    GgufValue val;
+    if (!c.read_str(key) || !c.read(vtype) || !c.read_value(vtype, val)) {
+      err = "Failed parsing GGUF KV #" + std::to_string(i);
+      close();
+      return false;
+    }
+    kv_[std::move(key)] = std::move(val);
+  }
+
+  alignment_ = get_u64("general.alignment", 32);
+  if (alignment_ == 0 || (alignment_ & (alignment_ - 1)) != 0 || alignment_ > (1ULL << 20)) {
+    alignment_ = 32;
+  }
+
+  tensors_.resize(static_cast<size_t>(tensor_count));
+  tensor_index_.reserve(static_cast<size_t>(tensor_count));
+  for (uint64_t i = 0; i < tensor_count; ++i) {
+    auto& t = tensors_[static_cast<size_t>(i)];
+    uint32_t type_raw = 0;
+    if (!c.read_str(t.name) || !c.read(t.n_dims) || t.n_dims == 0 || t.n_dims > 4) {
+      err = "Failed parsing tensor header #" + std::to_string(i);
+      close();
+      return false;
+    }
+    t.n_elements = 1;
+    for (uint32_t d = 0; d < t.n_dims; ++d) {
+      if (!c.read(t.dims[d]) || t.dims[d] == 0) {
+        err = "Invalid tensor dims";
+        close();
+        return false;
+      }
+      if (t.n_elements > UINT64_MAX / t.dims[d]) {
+        err = "Tensor element count overflow";
+        close();
+        return false;
+      }
+      t.n_elements *= t.dims[d];
+    }
+    if (!c.read(type_raw) || !c.read(t.rel_offset)) {
+      err = "Truncated tensor type/offset";
+      close();
+      return false;
+    }
+    t.type = static_cast<GgmlType>(type_raw);
+    size_t bs = ggml_type_block_size(t.type);
+    size_t bsz = ggml_type_byte_size(t.type);
+    if (bs > 0 && bsz > 0) {
+      uint64_t n_blocks = (t.n_elements + bs - 1) / bs;
+      if (n_blocks > UINT64_MAX / bsz) {
+        err = "Tensor byte size overflow";
+        close();
+        return false;
+      }
+      t.n_bytes = n_blocks * bsz;
+    } else {
+      t.n_bytes = 0;
+    }
+    tensor_index_[t.name] = static_cast<size_t>(i);
+  }
+
+  if (c.pos > file_size_ || c.pos > UINT64_MAX - alignment_) {
+    err = "Invalid GGUF data offset";
+    close();
+    return false;
+  }
+  data_offset_ = (c.pos + alignment_ - 1) / alignment_ * alignment_;
+  if (data_offset_ > file_size_) {
+    err = "GGUF data offset exceeds file size";
+    close();
+    return false;
+  }
+  for (auto& t : tensors_) {
+    if (t.rel_offset > file_size_ - data_offset_) {
+      err = "Tensor offset out of bounds: " + t.name;
+      close();
+      return false;
+    }
+    t.file_offset = data_offset_ + t.rel_offset;
+    if (t.n_bytes > file_size_ - t.file_offset) {
+      err = "Tensor payload exceeds file size: " + t.name;
+      close();
+      return false;
+    }
+  }
+  return true;
+}
+
+const GgufTensorInfo* GgufFile::find_tensor(const std::string& name) const {
+  auto it = tensor_index_.find(name);
+  if (it == tensor_index_.end()) return nullptr;
+  return &tensors_[it->second];
+}
+
+std::string GgufFile::get_string(const std::string& key, const std::string& fallback) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end() || it->second.kind != GgufValue::STRING) return fallback;
+  return it->second.str;
+}
+
+uint64_t GgufFile::get_u64(const std::string& key, uint64_t fallback) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end()) return fallback;
+  if (it->second.kind == GgufValue::UINT) return it->second.u64;
+  if (it->second.kind == GgufValue::INT && it->second.i64 >= 0) return static_cast<uint64_t>(it->second.i64);
+  return fallback;
+}
+
+double GgufFile::get_f64(const std::string& key, double fallback) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end()) return fallback;
+  if (it->second.kind == GgufValue::FLOAT) return it->second.f64;
+  if (it->second.kind == GgufValue::UINT) return static_cast<double>(it->second.u64);
+  if (it->second.kind == GgufValue::INT) return static_cast<double>(it->second.i64);
+  return fallback;
+}
+
+bool GgufFile::get_bool(const std::string& key, bool fallback) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end() || it->second.kind != GgufValue::BOOL) return fallback;
+  return it->second.b;
+}
+
+bool GgufFile::get_string_array(const std::string& key, std::vector<std::string>& out) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end() || it->second.kind != GgufValue::ARRAY_SUMMARY || it->second.array_elem_type != 8u || !base_) {
+    return false;
+  }
+  const uint64_t cnt = it->second.array_len;
+  if (cnt > (1ULL << 24)) return false;
+  Cursor c{base_, file_size_, it->second.array_data_offset};
+  out.clear();
+  out.reserve(static_cast<size_t>(cnt));
+  for (uint64_t i = 0; i < cnt; ++i) {
+    std::string s;
+    if (!c.read_str(s)) {
+      out.clear();
+      return false;
+    }
+    out.push_back(std::move(s));
+  }
+  return true;
+}
+
+bool GgufFile::get_i32_array(const std::string& key, std::vector<int32_t>& out) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end() || it->second.kind != GgufValue::ARRAY_SUMMARY || !base_) {
+    return false;
+  }
+  const uint32_t et = it->second.array_elem_type;
+  if (et != 4u && et != 5u) return false; // UINT32 or INT32
+  const uint64_t cnt = it->second.array_len;
+  if (cnt > (1ULL << 24)) return false;
+  Cursor c{base_, file_size_, it->second.array_data_offset};
+  out.clear();
+  out.reserve(static_cast<size_t>(cnt));
+  for (uint64_t i = 0; i < cnt; ++i) {
+    int32_t v = 0;
+    if (!c.read(v)) {
+      out.clear();
+      return false;
+    }
+    out.push_back(v);
+  }
+  return true;
+}
+
+bool GgufFile::get_u64_array(const std::string& key, std::vector<uint64_t>& out) const {
+  auto it = kv_.find(key);
+  if (it == kv_.end() || it->second.kind != GgufValue::ARRAY_SUMMARY || !base_) {
+    return false;
+  }
+  const uint32_t et = it->second.array_elem_type;
+  const uint64_t cnt = it->second.array_len;
+  if (cnt > (1ULL << 24)) return false;
+  Cursor c{base_, file_size_, it->second.array_data_offset};
+  out.clear();
+  out.reserve(static_cast<size_t>(cnt));
+  for (uint64_t i = 0; i < cnt; ++i) {
+    if (et == 10u || et == 11u) {
+      uint64_t v = 0;
+      if (!c.read(v)) { out.clear(); return false; }
+      out.push_back(v);
+    } else if (et == 4u || et == 5u) {
+      uint32_t v = 0;
+      if (!c.read(v)) { out.clear(); return false; }
+      out.push_back(v);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool parse_ollama_manifest_file(const std::string& manifest_path,
+                                       const std::string& blobs_dir,
+                                       std::vector<std::string>& out_paths) {
+  FILE* f = std::fopen(manifest_path.c_str(), "rb");
+  if (!f) return false;
+  std::string json;
+  char buf[4096];
+  size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+    if (json.size() + n > (1U << 20)) break;
+    json.append(buf, n);
+  }
+  std::fclose(f);
+
+  // Extract digests for model & projector layers directly without needing ollama daemon
+  const char* targets[] = {
+      "application/vnd.ollama.image.model",
+      "application/vnd.ollama.image.projector",
+  };
+  struct stat st {};
+  for (const char* media : targets) {
+    size_t pos = 0;
+    while ((pos = json.find(media, pos)) != std::string::npos) {
+      size_t obj_end = json.find('}', pos);
+      size_t dig_pos = json.find("\"digest\"", pos);
+      if (dig_pos != std::string::npos && (obj_end == std::string::npos || dig_pos < obj_end)) {
+        size_t q1 = json.find('"', dig_pos + 8);
+        size_t q2 = (q1 != std::string::npos) ? json.find('"', q1 + 1) : std::string::npos;
+        if (q1 != std::string::npos && q2 != std::string::npos) {
+          std::string digest = json.substr(q1 + 1, q2 - q1 - 1);
+          if (digest.rfind("sha256:", 0) == 0) {
+            std::string blob = blobs_dir + "/sha256-" + digest.substr(7);
+            if (stat(blob.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+              out_paths.push_back(blob);
+            }
+          }
+        }
+      }
+      pos += std::strlen(media);
+    }
+  }
+  return !out_paths.empty();
+}
+
+static std::string find_ollama_binary() {
+  static const char* kCandidates[] = {
+      "/opt/homebrew/bin/ollama",
+      "/usr/local/bin/ollama",
+      "/Applications/Ollama.app/Contents/Resources/ollama",
+  };
+  for (const char* p : kCandidates) {
+    if (access(p, X_OK) == 0) return std::string(p);
+  }
+  return "ollama";
+}
+
+bool resolve_ollama_model_blobs(const std::string& model_or_path,
+                                std::vector<std::string>& out_paths,
+                                std::string& err) {
+  out_paths.clear();
+  struct stat st {};
+  if (stat(model_or_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    out_paths.push_back(model_or_path);
+    return true;
+  }
+  // Safe validation: Ollama model name characters only
+  for (char ch : model_or_path) {
+    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' ||
+              ch == '_' || ch == '.' || ch == '/';
+    if (!ok) {
+      err = "Invalid model name: " + model_or_path;
+      return false;
+    }
+  }
+
+  // 1. Direct filesystem manifest lookup (supports both manifests and Ollama 0.14+ manifests-v2 offline!)
+  std::string repo = model_or_path;
+  std::string tag = "latest";
+  size_t colon = model_or_path.rfind(':');
+  if (colon != std::string::npos) {
+    repo = model_or_path.substr(0, colon);
+    tag = model_or_path.substr(colon + 1);
+  }
+  std::string sub_path = (repo.find('/') == std::string::npos) ? ("library/" + repo + "/" + tag) : (repo + "/" + tag);
+  const char* kManifestBases[] = {
+      "manifests/registry.ollama.ai/",
+      "manifests-v2/ollama.com/",
+      "manifests-v2/registry.ollama.ai/",
+  };
+  std::vector<std::string> roots;
+  if (const char* env_dir = std::getenv("OLLAMA_MODELS"); env_dir && *env_dir) {
+    roots.emplace_back(env_dir);
+  }
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    roots.push_back(std::string(home) + "/.ollama/models");
+  }
+  for (const auto& root : roots) {
+    for (const char* base : kManifestBases) {
+      if (parse_ollama_manifest_file(root + "/" + base + sub_path, root + "/blobs", out_paths)) {
+        return true;
+      }
+    }
+  }
+
+  // 2. Fallback to `ollama show --modelfile` when user stores models on a custom volume outside OLLAMA_MODELS
+  std::string ollama_bin = find_ollama_binary();
+  std::string cmd = "'" + ollama_bin + "' show --modelfile '" + model_or_path + "' 2>/dev/null";
+  FILE* fp = popen(cmd.c_str(), "r");
+  if (!fp) {
+    err = "Failed to resolve model blobs (set OLLAMA_MODELS or pass direct .gguf path)";
+    return false;
+  }
+  char line[2048];
+  while (fgets(line, sizeof(line), fp)) {
+    if (std::strncmp(line, "FROM ", 5) == 0) {
+      std::string p(line + 5);
+      while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
+      if (!p.empty() && p[0] == '/') {
+        if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+          out_paths.push_back(p);
+        }
+      }
+    }
+  }
+  pclose(fp);
+  if (out_paths.empty()) {
+    err = "Could not resolve any local GGUF blobs for: " + model_or_path;
+    return false;
+  }
+  return true;
+}
+
+bool peek_gguf_arch(const std::string& model_or_path,
+                    std::string& out_arch,
+                    std::string& out_blob_path,
+                    std::string& err) {
+  out_arch.clear();
+  out_blob_path.clear();
+  std::vector<std::string> blobs;
+  if (!resolve_ollama_model_blobs(model_or_path, blobs, err)) return false;
+  if (blobs.empty()) {
+    err = "No GGUF blobs found for: " + model_or_path;
+    return false;
+  }
+  GgufFile g;
+  if (!g.open(blobs[0], err)) return false;
+  out_arch = g.get_string("general.architecture", "");
+  out_blob_path = blobs[0];
+  return true;
+}
+
+static bool is_supported_arch(const std::string& arch) {
+  return arch == "qwen4exp" || arch == "llama" || arch == "qwen2" || arch == "qwen3";
+}
+
+static bool has_gguf_extension(const std::filesystem::path& p) {
+  std::string ext = p.extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return ext == ".gguf";
+}
+
+std::vector<LocalModelInfo> list_local_gguf_models() {
+  namespace fs = std::filesystem;
+  std::vector<LocalModelInfo> results;
+  std::unordered_set<std::string> seen_ids;
+  std::unordered_set<std::string> seen_blobs;
+
+  auto add_candidate = [&](const std::string& id, const std::string& blob_path, const std::string& source) {
+    if (id.empty() || blob_path.empty()) return;
+    if (seen_ids.count(id)) return;
+
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(fs::path(blob_path), ec);
+    std::string blob_key = ec ? blob_path : canon.string();
+    if (seen_blobs.count(blob_key)) return;
+
+    struct stat st {};
+    if (stat(blob_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+
+    GgufFile g;
+    std::string err;
+    if (!g.open(blob_path, err)) return;
+
+    LocalModelInfo info;
+    info.id = id;
+    info.arch = g.get_string("general.architecture", "");
+    info.name = g.get_string("general.name", "");
+    if (info.name.empty()) info.name = id;
+    info.size_label = g.get_string("general.size_label", "");
+    info.blob_path = blob_path;
+    info.source = source;
+    info.size_bytes = static_cast<uint64_t>(st.st_size);
+    info.supported = is_supported_arch(info.arch);
+
+    seen_ids.insert(id);
+    seen_blobs.insert(blob_key);
+    results.push_back(std::move(info));
+  };
+
+  // 1. Scan Ollama roots: $OLLAMA_MODELS and ~/.ollama/models (manifests + manifests-v2)
+  std::vector<std::string> ollama_roots;
+  if (const char* env_dir = std::getenv("OLLAMA_MODELS"); env_dir && *env_dir) {
+    ollama_roots.emplace_back(env_dir);
+  }
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    ollama_roots.push_back(std::string(home) + "/.ollama/models");
+  }
+
+  const char* kRegRelPaths[] = {
+      "manifests/registry.ollama.ai",
+      "manifests-v2/ollama.com",
+      "manifests-v2/registry.ollama.ai",
+  };
+  for (const auto& root : ollama_roots) {
+    for (const char* rel_reg : kRegRelPaths) {
+      std::error_code ec;
+      fs::path reg_dir = fs::path(root) / rel_reg;
+      if (!fs::is_directory(reg_dir, ec)) continue;
+
+      fs::recursive_directory_iterator it(reg_dir, fs::directory_options::skip_permission_denied, ec);
+      fs::recursive_directory_iterator end;
+      for (; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        std::string fname = it->path().filename().string();
+        if (fname.empty() || fname[0] == '.') continue;
+
+        fs::path rel = fs::relative(it->path(), reg_dir, fec);
+        if (fec) continue;
+        std::vector<std::string> parts;
+        for (const auto& comp : rel) {
+          parts.push_back(comp.string());
+        }
+        if (parts.size() < 2) continue;
+
+        const std::string& tag = parts.back();
+        size_t start_idx = (parts[0] == "library" && parts.size() >= 3) ? 1u : 0u;
+        std::string repo;
+        for (size_t i = start_idx; i + 1 < parts.size(); ++i) {
+          if (!repo.empty()) repo.push_back('/');
+          repo += parts[i];
+        }
+        if (repo.empty()) continue;
+        std::string id = repo + ":" + tag;
+
+        std::vector<std::string> blobs;
+        if (parse_ollama_manifest_file(it->path().string(), root + "/blobs", blobs) && !blobs.empty()) {
+          add_candidate(id, blobs[0], "ollama");
+        }
+      }
+    }
+  }
+
+  // 1b. Discover models managed by local Ollama daemon on custom external volumes (GUI PATH-safe)
+  {
+    std::string ollama_bin = find_ollama_binary();
+    std::string cmd = "'" + ollama_bin + "' list 2>/dev/null";
+    if (FILE* fp = popen(cmd.c_str(), "r")) {
+      char line[1024];
+      bool first = true;
+      while (fgets(line, sizeof(line), fp)) {
+        if (first) { first = false; continue; } // skip "NAME ID SIZE MODIFIED"
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        char* q = p;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') ++q;
+        if (q > p) {
+          std::string id(p, static_cast<size_t>(q - p));
+          if (!seen_ids.count(id)) {
+            std::vector<std::string> blobs;
+            std::string err;
+            if (resolve_ollama_model_blobs(id, blobs, err) && !blobs.empty()) {
+              add_candidate(id, blobs[0], "ollama");
+            }
+          }
+        }
+      }
+      pclose(fp);
+    }
+  }
+
+  // 2. Scan LM Studio models recursively under ~/.lmstudio/models
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    std::error_code ec;
+    fs::path lms_dir = fs::path(home) / ".lmstudio" / "models";
+    if (fs::is_directory(lms_dir, ec)) {
+      fs::recursive_directory_iterator it(lms_dir, fs::directory_options::skip_permission_denied, ec);
+      fs::recursive_directory_iterator end;
+      for (; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        if (!has_gguf_extension(it->path())) continue;
+        fs::path rel = fs::relative(it->path(), lms_dir, fec);
+        if (fec) continue;
+        std::string id = "lmstudio/" + rel.generic_string();
+        add_candidate(id, it->path().string(), "lmstudio");
+      }
+    }
+  }
+
+  std::sort(results.begin(), results.end(), [](const LocalModelInfo& a, const LocalModelInfo& b) {
+    if (a.supported != b.supported) return a.supported > b.supported;
+    return a.id < b.id;
+  });
+  return results;
+}
+
+}  // namespace mdock

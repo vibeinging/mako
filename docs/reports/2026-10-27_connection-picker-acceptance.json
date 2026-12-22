@@ -1,0 +1,17 @@
+{
+  "version": "0.1.1",
+  "scope": "Local fixture only; no real provider listing or inference requests",
+  "upstream_models": 3,
+  "selected_local_models": 2,
+  "automatic_prefix": "passed",
+  "password_show_hide_native_ui": "passed with fixture credential",
+  "create_connection_discover_select_import_native_ui": "passed",
+  "repeat_selection_no_duplicates": "passed",
+  "cli_resolves_imported_model": "passed",
+  "inference_events_after_discovery": 0,
+  "plaintext_key_absent": "passed",
+  "final_restart_retained_user_connection": true,
+  "native_picker_search_and_manual_fallback": "passed",
+  "app_bytes": 7167453,
+  "zip_bytes": 3137129
+}

@@ -1,0 +1,2937 @@
+#import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <pthread/qos.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "md_gguf.h"
+#include "md_llm.h"
+#include "md_qwen4.h"
+#include "md_serve.h"
+#include "md_tokenizer.h"
+
+namespace mdock {
+
+// ============================================================================
+// 1. Dependency-Free JSON Parser & Writer (mdock::json)
+// ============================================================================
+namespace json {
+
+Value Value::null() {
+  return Value{};
+}
+
+Value Value::boolean(bool v) {
+  Value out;
+  out.type = Type::Bool;
+  out.b = v;
+  return out;
+}
+
+Value Value::integer(int64_t v) {
+  Value out;
+  out.type = Type::Int;
+  out.i = v;
+  return out;
+}
+
+Value Value::number(double v) {
+  Value out;
+  out.type = Type::Double;
+  out.d = std::isfinite(v) ? (v == 0.0 ? 0.0 : v) : 0.0;
+  return out;
+}
+
+Value Value::string(std::string v) {
+  Value out;
+  out.type = Type::String;
+  out.s = std::move(v);
+  return out;
+}
+
+Value Value::array() {
+  Value out;
+  out.type = Type::Array;
+  return out;
+}
+
+Value Value::object() {
+  Value out;
+  out.type = Type::Object;
+  return out;
+}
+
+bool Value::as_bool(bool fallback) const {
+  return type == Type::Bool ? b : fallback;
+}
+
+int64_t Value::as_int(int64_t fallback) const {
+  if (type == Type::Int) return i;
+  if (type == Type::Double && std::isfinite(d)) return static_cast<int64_t>(d);
+  return fallback;
+}
+
+double Value::as_double(double fallback) const {
+  if (type == Type::Double) return d;
+  if (type == Type::Int) return static_cast<double>(i);
+  return fallback;
+}
+
+std::string Value::as_string(const std::string& fallback) const {
+  return type == Type::String ? s : fallback;
+}
+
+const Value* Value::get(std::string_view key) const {
+  if (type != Type::Object) return nullptr;
+  for (const auto& kv : obj) {
+    if (kv.first == key) return &kv.second;
+  }
+  return nullptr;
+}
+
+Value* Value::get_mut(std::string_view key) {
+  if (type != Type::Object) return nullptr;
+  for (auto& kv : obj) {
+    if (kv.first == key) return &kv.second;
+  }
+  return nullptr;
+}
+
+void Value::set(std::string key, Value val) {
+  if (type != Type::Object) {
+    type = Type::Object;
+    obj.clear();
+  }
+  for (auto& kv : obj) {
+    if (kv.first == key) {
+      kv.second = std::move(val);
+      return;
+    }
+  }
+  obj.emplace_back(std::move(key), std::move(val));
+}
+
+namespace {
+
+constexpr int kMaxJsonDepth = 128;
+
+void append_utf8(std::string& out, uint32_t cp) {
+  if (cp <= 0x7Fu) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFu) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp <= 0xFFFFu) {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp <= 0x10FFFFu) {
+    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+class Parser {
+ public:
+  explicit Parser(std::string_view src) : src_(src) {}
+
+  bool parse_root(Value& out, std::string& err) {
+    skip_ws();
+    if (!parse_value(out, 0, err)) return false;
+    skip_ws();
+    if (pos_ != src_.size()) {
+      err = "unexpected trailing characters at byte " + std::to_string(pos_);
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  void skip_ws() {
+    while (pos_ < src_.size()) {
+      char c = src_[pos_];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        ++pos_;
+      } else {
+        break;
+      }
+    }
+  }
+
+  bool parse_value(Value& out, int depth, std::string& err) {
+    if (depth > kMaxJsonDepth) {
+      err = "JSON nesting depth exceeded";
+      return false;
+    }
+    skip_ws();
+    if (pos_ >= src_.size()) {
+      err = "unexpected end of JSON input";
+      return false;
+    }
+    char c = src_[pos_];
+    if (c == '{') return parse_object(out, depth + 1, err);
+    if (c == '[') return parse_array(out, depth + 1, err);
+    if (c == '"') {
+      std::string s;
+      if (!parse_string(s, err)) return false;
+      out = Value::string(std::move(s));
+      return true;
+    }
+    if (c == 't') {
+      if (src_.substr(pos_, 4) == "true") {
+        pos_ += 4;
+        out = Value::boolean(true);
+        return true;
+      }
+      err = "invalid token at byte " + std::to_string(pos_);
+      return false;
+    }
+    if (c == 'f') {
+      if (src_.substr(pos_, 5) == "false") {
+        pos_ += 5;
+        out = Value::boolean(false);
+        return true;
+      }
+      err = "invalid token at byte " + std::to_string(pos_);
+      return false;
+    }
+    if (c == 'n') {
+      if (src_.substr(pos_, 4) == "null") {
+        pos_ += 4;
+        out = Value::null();
+        return true;
+      }
+      err = "invalid token at byte " + std::to_string(pos_);
+      return false;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+      return parse_number(out, err);
+    }
+    err = "unexpected character at byte " + std::to_string(pos_);
+    return false;
+  }
+
+  bool parse_hex4(uint32_t& out, std::string& err) {
+    if (pos_ + 4 > src_.size()) {
+      err = "truncated \\uXXXX escape";
+      return false;
+    }
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+      char c = src_[pos_++];
+      v <<= 4;
+      if (c >= '0' && c <= '9') {
+        v |= static_cast<uint32_t>(c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        v |= static_cast<uint32_t>(10 + (c - 'a'));
+      } else if (c >= 'A' && c <= 'F') {
+        v |= static_cast<uint32_t>(10 + (c - 'A'));
+      } else {
+        err = "invalid hex digit in \\uXXXX escape";
+        return false;
+      }
+    }
+    out = v;
+    return true;
+  }
+
+  bool parse_string(std::string& out, std::string& err) {
+    if (pos_ >= src_.size() || src_[pos_] != '"') {
+      err = "expected '\"' at byte " + std::to_string(pos_);
+      return false;
+    }
+    ++pos_;
+    out.clear();
+    while (pos_ < src_.size()) {
+      unsigned char uc = static_cast<unsigned char>(src_[pos_++]);
+      if (uc == '"') {
+        return true;
+      }
+      if (uc < 0x20u) {
+        err = "unescaped control character in JSON string";
+        return false;
+      }
+      if (uc != '\\') {
+        out.push_back(static_cast<char>(uc));
+        continue;
+      }
+      if (pos_ >= src_.size()) {
+        err = "unterminated escape sequence";
+        return false;
+      }
+      char esc = src_[pos_++];
+      switch (esc) {
+        case '"':  out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/':  out.push_back('/'); break;
+        case 'b':  out.push_back('\b'); break;
+        case 'f':  out.push_back('\f'); break;
+        case 'n':  out.push_back('\n'); break;
+        case 'r':  out.push_back('\r'); break;
+        case 't':  out.push_back('\t'); break;
+        case 'u': {
+          uint32_t cp = 0;
+          if (!parse_hex4(cp, err)) return false;
+          if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            // High surrogate: must be followed by \uXXXX low surrogate.
+            if (pos_ + 2 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') {
+              err = "unpaired UTF-16 high surrogate";
+              return false;
+            }
+            pos_ += 2;
+            uint32_t lo = 0;
+            if (!parse_hex4(lo, err)) return false;
+            if (lo < 0xDC00u || lo > 0xDFFFu) {
+              err = "invalid UTF-16 low surrogate";
+              return false;
+            }
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+          } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            err = "unexpected lone UTF-16 low surrogate";
+            return false;
+          }
+          append_utf8(out, cp);
+          break;
+        }
+        default:
+          err = "invalid escape character in JSON string";
+          return false;
+      }
+    }
+    err = "unterminated JSON string";
+    return false;
+  }
+
+  bool parse_number(Value& out, std::string& err) {
+    size_t start = pos_;
+    bool is_float = false;
+    if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
+    if (pos_ >= src_.size()) {
+      err = "invalid number";
+      return false;
+    }
+    if (src_[pos_] == '0') {
+      ++pos_;
+      if (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+        err = "leading zero in JSON number";
+        return false;
+      }
+    } else if (src_[pos_] >= '1' && src_[pos_] <= '9') {
+      while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+    } else {
+      err = "invalid number at byte " + std::to_string(start);
+      return false;
+    }
+    if (pos_ < src_.size() && src_[pos_] == '.') {
+      is_float = true;
+      ++pos_;
+      if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') {
+        err = "expected digit after decimal point";
+        return false;
+      }
+      while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+    }
+    if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+      is_float = true;
+      ++pos_;
+      if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
+      if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') {
+        err = "expected digit in exponent";
+        return false;
+      }
+      while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+    }
+    std::string num_str(src_.substr(start, pos_ - start));
+    if (!is_float) {
+      errno = 0;
+      char* endp = nullptr;
+      long long iv = std::strtoll(num_str.c_str(), &endp, 10);
+      if (errno == 0 && endp == num_str.c_str() + num_str.size()) {
+        out = Value::integer(static_cast<int64_t>(iv));
+        return true;
+      }
+    }
+    errno = 0;
+    char* endp = nullptr;
+    double dv = std::strtod(num_str.c_str(), &endp);
+    if (errno == ERANGE || endp != num_str.c_str() + num_str.size() || !std::isfinite(dv)) {
+      err = "number out of range";
+      return false;
+    }
+    out = Value::number(dv);
+    return true;
+  }
+
+  bool parse_array(Value& out, int depth, std::string& err) {
+    ++pos_;  // '['
+    out = Value::array();
+    skip_ws();
+    if (pos_ < src_.size() && src_[pos_] == ']') {
+      ++pos_;
+      return true;
+    }
+    while (true) {
+      Value elem;
+      if (!parse_value(elem, depth, err)) return false;
+      out.arr.push_back(std::move(elem));
+      skip_ws();
+      if (pos_ >= src_.size()) {
+        err = "unterminated JSON array";
+        return false;
+      }
+      if (src_[pos_] == ']') {
+        ++pos_;
+        return true;
+      }
+      if (src_[pos_] != ',') {
+        err = "expected ',' or ']' in JSON array at byte " + std::to_string(pos_);
+        return false;
+      }
+      ++pos_;
+    }
+  }
+
+  bool parse_object(Value& out, int depth, std::string& err) {
+    ++pos_;  // '{'
+    out = Value::object();
+    skip_ws();
+    if (pos_ < src_.size() && src_[pos_] == '}') {
+      ++pos_;
+      return true;
+    }
+    while (true) {
+      skip_ws();
+      std::string key;
+      if (!parse_string(key, err)) return false;
+      skip_ws();
+      if (pos_ >= src_.size() || src_[pos_] != ':') {
+        err = "expected ':' after object key at byte " + std::to_string(pos_);
+        return false;
+      }
+      ++pos_;
+      Value val;
+      if (!parse_value(val, depth, err)) return false;
+      out.set(std::move(key), std::move(val));
+      skip_ws();
+      if (pos_ >= src_.size()) {
+        err = "unterminated JSON object";
+        return false;
+      }
+      if (src_[pos_] == '}') {
+        ++pos_;
+        return true;
+      }
+      if (src_[pos_] != ',') {
+        err = "expected ',' or '}' in JSON object at byte " + std::to_string(pos_);
+        return false;
+      }
+      ++pos_;
+    }
+  }
+
+  std::string_view src_;
+  size_t pos_ = 0;
+};
+
+void write_escaped(std::string_view s, std::string& out) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  out.reserve(out.size() + s.size());
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':  out.append("\\\""); break;
+      case '\\': out.append("\\\\"); break;
+      case '\b': out.append("\\b"); break;
+      case '\f': out.append("\\f"); break;
+      case '\n': out.append("\\n"); break;
+      case '\r': out.append("\\r"); break;
+      case '\t': out.append("\\t"); break;
+      default:
+        if (c < 0x20u) {
+          out.append("\\u00");
+          out.push_back(kHex[(c >> 4) & 0xFu]);
+          out.push_back(kHex[c & 0xFu]);
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+}
+
+void write_value(const Value& v, std::string& out) {
+  switch (v.type) {
+    case Value::Type::Null:
+      out.append("null");
+      break;
+    case Value::Type::Bool:
+      out.append(v.b ? "true" : "false");
+      break;
+    case Value::Type::Int:
+      out.append(std::to_string(v.i));
+      break;
+    case Value::Type::Double: {
+      double d = std::isfinite(v.d) ? (v.d == 0.0 ? 0.0 : v.d) : 0.0;
+      char buf[64];
+      int n = std::snprintf(buf, sizeof(buf), "%.15g", d);
+      if (n > 0) out.append(buf, static_cast<size_t>(n));
+      break;
+    }
+    case Value::Type::String:
+      out.push_back('"');
+      write_escaped(v.s, out);
+      out.push_back('"');
+      break;
+    case Value::Type::Array:
+      out.push_back('[');
+      for (size_t i = 0; i < v.arr.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        write_value(v.arr[i], out);
+      }
+      out.push_back(']');
+      break;
+    case Value::Type::Object:
+      out.push_back('{');
+      for (size_t i = 0; i < v.obj.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.push_back('"');
+        write_escaped(v.obj[i].first, out);
+        out.append("\":");
+        write_value(v.obj[i].second, out);
+      }
+      out.push_back('}');
+      break;
+  }
+}
+
+}  // namespace
+
+bool parse(std::string_view input, Value& out, std::string& err) {
+  Parser p(input);
+  return p.parse_root(out, err);
+}
+
+std::string escape_string(std::string_view s) {
+  std::string out;
+  write_escaped(s, out);
+  return out;
+}
+
+std::string quote_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  write_escaped(s, out);
+  out.push_back('"');
+  return out;
+}
+
+std::string stringify(const Value& v) {
+  std::string out;
+  write_value(v, out);
+  return out;
+}
+
+}  // namespace json
+
+// ============================================================================
+// 2. Streaming <think>...</think> State-Machine Splitter
+// ============================================================================
+namespace {
+
+constexpr std::string_view kOpenThinkTag = "<think>";
+constexpr std::string_view kCloseThinkTag = "</think>";
+
+}  // namespace
+
+ThinkStreamSplitter::ThinkStreamSplitter(bool prompt_starts_in_think)
+    : state_(prompt_starts_in_think ? State::InThink : State::PreThink) {}
+
+void ThinkStreamSplitter::process_after_think(const std::string& chunk, SplitDelta& out) {
+  size_t i = 0;
+  while (i < chunk.size() && (chunk[i] == '\n' || chunk[i] == '\r')) {
+    ++i;
+  }
+  if (i < chunk.size()) {
+    state_ = State::InContent;
+    out.content.append(chunk, i, std::string::npos);
+  }
+}
+
+void ThinkStreamSplitter::process_in_think(const std::string& chunk, SplitDelta& out) {
+  buf_.append(chunk);
+  size_t pos = buf_.find(kCloseThinkTag);
+  if (pos != std::string::npos) {
+    if (pos > 0) {
+      out.reasoning.append(buf_, 0, pos);
+    }
+    std::string rem = buf_.substr(pos + kCloseThinkTag.size());
+    buf_.clear();
+    state_ = State::AfterThinkTrim;
+    if (!rem.empty()) {
+      process_after_think(rem, out);
+    }
+    return;
+  }
+
+  // Buffer any trailing suffix that matches a prefix of "</think>".
+  size_t keep = 0;
+  const size_t max_len = std::min(buf_.size(), kCloseThinkTag.size() - 1);
+  for (size_t len = max_len; len >= 1; --len) {
+    if (buf_.compare(buf_.size() - len, len, kCloseThinkTag.data(), len) == 0) {
+      keep = len;
+      break;
+    }
+  }
+  const size_t emit_len = buf_.size() - keep;
+  if (emit_len > 0) {
+    out.reasoning.append(buf_, 0, emit_len);
+    buf_.erase(0, emit_len);
+  }
+}
+
+SplitDelta ThinkStreamSplitter::feed(const std::string& piece) {
+  SplitDelta out;
+  if (piece.empty()) return out;
+
+  switch (state_) {
+    case State::PreThink: {
+      buf_.append(piece);
+      if (buf_.size() < kOpenThinkTag.size()) {
+        if (kOpenThinkTag.compare(0, buf_.size(), buf_) == 0) {
+          // Still a valid prefix of "<think>"; keep buffering.
+          return out;
+        }
+        state_ = State::InContent;
+        out.content.append(buf_);
+        buf_.clear();
+        return out;
+      }
+      if (buf_.compare(0, kOpenThinkTag.size(), kOpenThinkTag.data(), kOpenThinkTag.size()) == 0) {
+        std::string rem = buf_.substr(kOpenThinkTag.size());
+        buf_.clear();
+        state_ = State::InThink;
+        if (!rem.empty()) {
+          process_in_think(rem, out);
+        }
+      } else {
+        state_ = State::InContent;
+        out.content.append(buf_);
+        buf_.clear();
+      }
+      return out;
+    }
+
+    case State::InThink:
+      process_in_think(piece, out);
+      return out;
+
+    case State::AfterThinkTrim:
+      process_after_think(piece, out);
+      return out;
+
+    case State::InContent:
+      out.content.append(piece);
+      return out;
+  }
+  return out;
+}
+
+SplitDelta ThinkStreamSplitter::flush() {
+  SplitDelta out;
+  if (!buf_.empty()) {
+    if (state_ == State::PreThink) {
+      out.content.append(buf_);
+      state_ = State::InContent;
+    } else if (state_ == State::InThink) {
+      out.reasoning.append(buf_);
+    }
+    buf_.clear();
+  }
+  return out;
+}
+
+// ============================================================================
+// 3. Bundle-Safe Shader & BinaryArchive Path Resolution
+// ============================================================================
+namespace {
+
+bool has_qwen4_shader(const std::filesystem::path& dir) {
+  std::error_code ec;
+  return std::filesystem::is_regular_file(dir / "md_qwen4_kernels.metal", ec);
+}
+
+bool mkdir_recursive_0700(const std::filesystem::path& dir) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(dir, ec)) {
+    ::chmod(dir.c_str(), 0700);
+    return true;
+  }
+  std::vector<std::filesystem::path> missing;
+  std::filesystem::path cur = dir;
+  while (!cur.empty() && cur != cur.root_path()) {
+    if (std::filesystem::exists(cur, ec)) break;
+    missing.push_back(cur);
+    cur = cur.parent_path();
+  }
+  for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+    if (::mkdir(it->c_str(), 0700) != 0 && errno != EEXIST) {
+      return false;
+    }
+  }
+  ::chmod(dir.c_str(), 0700);
+  return true;
+}
+
+}  // namespace
+
+std::string resolve_executable_dir() {
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (size == 0) return ".";
+  std::string buf(size, '\0');
+  if (_NSGetExecutablePath(buf.data(), &size) != 0) {
+    return ".";
+  }
+  // Trim trailing NULs
+  size_t nul = buf.find('\0');
+  if (nul != std::string::npos) buf.resize(nul);
+
+  char resolved[PATH_MAX];
+  std::filesystem::path exe_path =
+      (::realpath(buf.c_str(), resolved) != nullptr) ? std::filesystem::path(resolved)
+                                                     : std::filesystem::path(buf);
+  return exe_path.parent_path().string();
+}
+
+std::string resolve_shader_dir(const std::string& explicit_dir) {
+  const std::filesystem::path exe_dir(resolve_executable_dir());
+
+  std::vector<std::filesystem::path> candidates;
+  if (!explicit_dir.empty()) {
+    candidates.emplace_back(explicit_dir);
+  }
+  candidates.push_back(exe_dir / ".." / "Resources" / "metal");
+  candidates.push_back(exe_dir / ".." / ".." / "engine" / "metal");
+  candidates.emplace_back("./engine/metal");
+
+  for (const auto& c : candidates) {
+    if (has_qwen4_shader(c)) {
+      std::error_code ec;
+      auto canon = std::filesystem::weakly_canonical(c, ec);
+      return ec ? c.lexically_normal().string() : canon.string();
+    }
+  }
+  return !explicit_dir.empty() ? explicit_dir : std::string("engine/metal");
+}
+
+std::string resolve_cache_dir(const std::string& explicit_dir) {
+  std::filesystem::path target;
+  if (!explicit_dir.empty()) {
+    target = explicit_dir;
+  } else {
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+      target = std::filesystem::path(home) / "Library" / "Caches" / "ModelDock" / "metal";
+    } else {
+      target = std::filesystem::path("/tmp") / "ModelDock" / "metal";
+    }
+  }
+  mkdir_recursive_0700(target);
+  return target.lexically_normal().string();
+}
+
+// ============================================================================
+// 4. Streaming Helpers (UTF-8 Boundary Buffer + Stop-Sequence Filter)
+// ============================================================================
+namespace {
+
+class Utf8StreamBuffer {
+ public:
+  std::string push(const std::string& piece) {
+    if (piece.empty()) return {};
+    buf_.append(piece);
+    const size_t n = buf_.size();
+    size_t hold = 0;
+
+    // Count up to 3 trailing continuation bytes (10xxxxxx).
+    size_t cont = 0;
+    while (cont < 3 && cont < n &&
+           (static_cast<unsigned char>(buf_[n - 1 - cont]) & 0xC0u) == 0x80u) {
+      ++cont;
+    }
+    if (cont < n) {
+      unsigned char lead = static_cast<unsigned char>(buf_[n - 1 - cont]);
+      size_t expected = 1;
+      if ((lead & 0x80u) == 0x00u) {
+        expected = 1;
+      } else if ((lead & 0xE0u) == 0xC0u) {
+        expected = 2;
+      } else if ((lead & 0xF0u) == 0xE0u) {
+        expected = 3;
+      } else if ((lead & 0xF8u) == 0xF0u) {
+        expected = 4;
+      }
+      const size_t avail = cont + 1;
+      if (expected > 1 && avail < expected) {
+        hold = avail;
+      }
+    }
+    const size_t emit_len = n - hold;
+    if (emit_len == 0) return {};
+    std::string out(buf_, 0, emit_len);
+    buf_.erase(0, emit_len);
+    return out;
+  }
+
+  std::string flush() {
+    std::string out = std::move(buf_);
+    buf_.clear();
+    return out;
+  }
+
+ private:
+  std::string buf_;
+};
+
+class StopSequenceFilter {
+ public:
+  explicit StopSequenceFilter(const std::vector<std::string>& stops) {
+    for (const auto& s : stops) {
+      if (!s.empty()) stops_.push_back(s);
+    }
+  }
+
+  // Returns true if a stop sequence was matched (stream should terminate).
+  bool feed(const std::string& piece, std::string& out_emit) {
+    out_emit.clear();
+    if (piece.empty()) return false;
+    if (stops_.empty()) {
+      out_emit = piece;
+      return false;
+    }
+    buf_.append(piece);
+    size_t best_pos = std::string::npos;
+    for (const auto& st : stops_) {
+      size_t p = buf_.find(st);
+      if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+        best_pos = p;
+      }
+    }
+    if (best_pos != std::string::npos) {
+      out_emit.assign(buf_, 0, best_pos);
+      buf_.clear();
+      matched_ = true;
+      return true;
+    }
+    // Keep only the longest suffix of buf_ that is a strict prefix of any stop sequence.
+    size_t keep = 0;
+    for (const auto& st : stops_) {
+      const size_t max_len = std::min(buf_.size(), st.size() - 1);
+      for (size_t len = max_len; len > keep; --len) {
+        if (buf_.compare(buf_.size() - len, len, st.data(), len) == 0) {
+          keep = len;
+          break;
+        }
+      }
+    }
+    const size_t emit_len = buf_.size() - keep;
+    if (emit_len > 0) {
+      out_emit.assign(buf_, 0, emit_len);
+      buf_.erase(0, emit_len);
+    }
+    return false;
+  }
+
+  std::string flush() {
+    if (matched_) {
+      buf_.clear();
+      return {};
+    }
+    std::string out = std::move(buf_);
+    buf_.clear();
+    return out;
+  }
+
+  bool matched() const { return matched_; }
+
+ private:
+  std::vector<std::string> stops_;
+  std::string buf_;
+  bool matched_ = false;
+};
+
+// ============================================================================
+// 5. HTTP/1.1 Framing & Socket Helpers
+// ============================================================================
+constexpr size_t kMaxHttpHeaderBytes = 64 * 1024;
+constexpr size_t kMaxHttpBodyBytes = 16 * 1024 * 1024;
+
+struct HttpRequest {
+  std::string method;
+  std::string path;
+  std::string version;
+  std::vector<std::pair<std::string, std::string>> headers;  // lowercase keys
+  std::string body;
+
+  std::string header(std::string_view lower_key) const {
+    for (const auto& kv : headers) {
+      if (kv.first == lower_key) return kv.second;
+    }
+    return {};
+  }
+};
+
+std::string to_lower_ascii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return out;
+}
+
+std::string trim_ascii(std::string_view s) {
+  size_t b = 0;
+  while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+  size_t e = s.size();
+  while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+  return std::string(s.substr(b, e - b));
+}
+
+bool send_all(int fd, const void* data, size_t len) {
+  const char* p = static_cast<const char*>(data);
+  size_t rem = len;
+  while (rem > 0) {
+    ssize_t n = ::send(fd, p, rem, 0);
+    if (n > 0) {
+      p += n;
+      rem -= static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool send_str(int fd, std::string_view s) {
+  return send_all(fd, s.data(), s.size());
+}
+
+const char* http_reason(int status) {
+  switch (status) {
+    case 200: return "OK";
+    case 204: return "No Content";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
+    default:  return "Error";
+  }
+}
+
+bool send_json_response(int fd, int status, const std::string& body) {
+  std::string resp;
+  resp.reserve(160 + body.size());
+  resp.append("HTTP/1.1 ");
+  resp.append(std::to_string(status));
+  resp.push_back(' ');
+  resp.append(http_reason(status));
+  resp.append("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ");
+  resp.append(std::to_string(body.size()));
+  resp.append("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+  resp.append(body);
+  return send_str(fd, resp);
+}
+
+bool send_error_response(int fd, int status, const std::string& message,
+                         const std::string& type = "invalid_request_error") {
+  json::Value err_obj = json::Value::object();
+  err_obj.set("message", json::Value::string(message));
+  err_obj.set("type", json::Value::string(type));
+  json::Value root = json::Value::object();
+  root.set("error", std::move(err_obj));
+  return send_json_response(fd, status, json::stringify(root));
+}
+
+bool recv_more(int fd, std::string& buf, size_t max_add,
+               const std::atomic<bool>& stop_flag, int timeout_ms = 30000) {
+  char tmp[8192];
+  size_t to_read = std::min(sizeof(tmp), max_add);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!stop_flag.load(std::memory_order_acquire)) {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    int rem_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, std::min(rem_ms, 100));
+    if (pr == 0) continue;
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    ssize_t n = ::recv(fd, tmp, to_read, 0);
+    if (n > 0) {
+      buf.append(tmp, static_cast<size_t>(n));
+      return true;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return false;
+}
+
+bool read_chunked_body(int fd, std::string& raw, size_t offset, std::string& out_body,
+                       const std::atomic<bool>& stop_flag, int& err_status, std::string& err) {
+  out_body.clear();
+  size_t pos = offset;
+  while (true) {
+    // Ensure we have the chunk size line ending in \r\n.
+    size_t crlf = std::string::npos;
+    while ((crlf = raw.find("\r\n", pos)) == std::string::npos) {
+      if (raw.size() - pos > 1024) {
+        err_status = 400;
+        err = "chunk size line too long";
+        return false;
+      }
+      if (!recv_more(fd, raw, 4096, stop_flag)) {
+        err_status = 400;
+        err = "unexpected EOF in chunked request";
+        return false;
+      }
+    }
+    std::string size_line = raw.substr(pos, crlf - pos);
+    pos = crlf + 2;
+    size_t semi = size_line.find(';');
+    if (semi != std::string::npos) size_line.resize(semi);
+    size_line = trim_ascii(size_line);
+    if (size_line.empty()) {
+      err_status = 400;
+      err = "empty chunk size";
+      return false;
+    }
+    char* endp = nullptr;
+    errno = 0;
+    unsigned long long chunk_size = std::strtoull(size_line.c_str(), &endp, 16);
+    if (errno != 0 || endp != size_line.c_str() + size_line.size()) {
+      err_status = 400;
+      err = "invalid chunk size";
+      return false;
+    }
+    if (chunk_size == 0) {
+      // Read trailing headers / final \r\n (tolerant if client closes cleanly after 0\r\n\r\n).
+      while (raw.size() - pos < 2) {
+        if (!recv_more(fd, raw, 1024, stop_flag, 1000)) break;
+      }
+      return true;
+    }
+    if (chunk_size > kMaxHttpBodyBytes || out_body.size() + chunk_size > kMaxHttpBodyBytes) {
+      err_status = 413;
+      err = "request body exceeds 16 MiB limit";
+      return false;
+    }
+    const size_t need_total = static_cast<size_t>(chunk_size) + 2;  // chunk + \r\n
+    while (raw.size() - pos < need_total) {
+      const size_t missing = need_total - (raw.size() - pos);
+      if (!recv_more(fd, raw, std::max<size_t>(missing, 4096), stop_flag)) {
+        err_status = 400;
+        err = "unexpected EOF in chunk data";
+        return false;
+      }
+    }
+    out_body.append(raw, pos, static_cast<size_t>(chunk_size));
+    pos += static_cast<size_t>(chunk_size);
+    if (raw.compare(pos, 2, "\r\n") != 0) {
+      err_status = 400;
+      err = "missing CRLF after chunk payload";
+      return false;
+    }
+    pos += 2;
+    // Periodically compact raw buffer so memory stays bounded.
+    if (pos > 65536) {
+      raw.erase(0, pos);
+      pos = 0;
+    }
+  }
+}
+
+bool read_http_request(int fd, HttpRequest& req, const std::atomic<bool>& stop_flag,
+                       int& err_status, std::string& err) {
+  err_status = 400;
+  std::string raw;
+  raw.reserve(4096);
+
+  size_t hdr_end = std::string::npos;
+  while ((hdr_end = raw.find("\r\n\r\n")) == std::string::npos) {
+    if (raw.size() >= kMaxHttpHeaderBytes) {
+      err_status = 400;
+      err = "HTTP headers exceed 64 KiB limit";
+      return false;
+    }
+    if (!recv_more(fd, raw, kMaxHttpHeaderBytes - raw.size(), stop_flag)) {
+      err = "client closed before sending HTTP headers";
+      return false;
+    }
+  }
+
+  const size_t body_offset = hdr_end + 4;
+  std::string_view hdr_block(raw.data(), hdr_end);
+
+  size_t line_end = hdr_block.find("\r\n");
+  std::string_view req_line =
+      (line_end == std::string_view::npos) ? hdr_block : hdr_block.substr(0, line_end);
+
+  size_t sp1 = req_line.find(' ');
+  size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : req_line.find(' ', sp1 + 1);
+  if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
+    err = "malformed HTTP request line";
+    return false;
+  }
+  req.method = std::string(req_line.substr(0, sp1));
+  std::string target(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
+  req.version = std::string(req_line.substr(sp2 + 1));
+
+  size_t qpos = target.find('?');
+  req.path = (qpos == std::string::npos) ? target : target.substr(0, qpos);
+
+  if (line_end != std::string_view::npos) {
+    size_t pos = line_end + 2;
+    while (pos < hdr_block.size()) {
+      size_t next = hdr_block.find("\r\n", pos);
+      std::string_view line = (next == std::string_view::npos)
+                                  ? hdr_block.substr(pos)
+                                  : hdr_block.substr(pos, next - pos);
+      size_t colon = line.find(':');
+      if (colon != std::string_view::npos) {
+        std::string key = to_lower_ascii(trim_ascii(line.substr(0, colon)));
+        std::string val = trim_ascii(line.substr(colon + 1));
+        req.headers.emplace_back(std::move(key), std::move(val));
+      }
+      if (next == std::string_view::npos) break;
+      pos = next + 2;
+    }
+  }
+
+  std::string expect = to_lower_ascii(req.header("expect"));
+  if (expect == "100-continue") {
+    send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+  }
+
+  std::string te = to_lower_ascii(req.header("transfer-encoding"));
+  if (te.find("chunked") != std::string::npos) {
+    return read_chunked_body(fd, raw, body_offset, req.body, stop_flag, err_status, err);
+  }
+
+  std::string cl = req.header("content-length");
+  if (!cl.empty()) {
+    char* endp = nullptr;
+    errno = 0;
+    unsigned long long content_len = std::strtoull(cl.c_str(), &endp, 10);
+    if (errno != 0 || endp != cl.c_str() + cl.size()) {
+      err_status = 400;
+      err = "invalid Content-Length header";
+      return false;
+    }
+    if (content_len > kMaxHttpBodyBytes) {
+      err_status = 413;
+      err = "request body exceeds 16 MiB limit";
+      return false;
+    }
+    const size_t cl_sz = static_cast<size_t>(content_len);
+    const size_t have = raw.size() - body_offset;
+    req.body.reserve(cl_sz);
+    if (have >= cl_sz) {
+      req.body.assign(raw, body_offset, cl_sz);
+    } else {
+      req.body.assign(raw, body_offset, have);
+      while (req.body.size() < cl_sz) {
+        if (!recv_more(fd, req.body, cl_sz - req.body.size(), stop_flag)) {
+          err_status = 400;
+          err = "unexpected EOF while reading request body";
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+[[maybe_unused]] std::string compute_spec_mode(bool dflash_enabled, bool enable_ngram,
+                                               bool mtp_enabled) {
+  if (dflash_enabled) {
+    return enable_ngram ? "dflash2+ngram" : "dflash2";
+  }
+  if (mtp_enabled) {
+    return "mtp";
+  }
+  return "none";
+}
+
+json::Value status_to_json(const EngineStatus& st) {
+  json::Value ls = json::Value::object();
+  ls.set("prompt_tokens", json::Value::integer(st.last_stats.prompt_tokens));
+  ls.set("cached_prefix_tokens", json::Value::integer(st.last_stats.cached_prefix_tokens));
+  ls.set("generated_tokens", json::Value::integer(st.last_stats.generated_tokens));
+  ls.set("prefill_ms", json::Value::number(st.last_stats.prefill_ms));
+  ls.set("decode_ms", json::Value::number(st.last_stats.decode_ms));
+  ls.set("ttft_ms", json::Value::number(st.last_stats.ttft_ms));
+  ls.set("prefill_tps", json::Value::number(st.last_stats.prefill_tps));
+  ls.set("decode_tps", json::Value::number(st.last_stats.decode_tps));
+  ls.set("mtp_accept_rate", json::Value::number(st.last_stats.mtp_accept_rate));
+  ls.set("mean_accept_len", json::Value::number(st.last_stats.mean_accept_len));
+  ls.set("draft_accept_rate", json::Value::number(st.last_stats.draft_accept_rate));
+  ls.set("dflash_drafted", json::Value::integer(st.last_stats.dflash_drafted));
+  ls.set("dflash_accepted", json::Value::integer(st.last_stats.dflash_accepted));
+  ls.set("ngram_drafted", json::Value::integer(st.last_stats.ngram_drafted));
+  ls.set("ngram_accepted", json::Value::integer(st.last_stats.ngram_accepted));
+
+  json::Value root = json::Value::object();
+  root.set("ok", json::Value::boolean(st.ok));
+  root.set("engine", json::Value::string(st.engine));
+  root.set("loaded_model", json::Value::string(st.loaded_model));
+  root.set("arch", json::Value::string(st.arch));
+  root.set("busy", json::Value::boolean(st.busy));
+  root.set("warming", json::Value::boolean(st.warming));
+  root.set("mtp_enabled", json::Value::boolean(st.mtp_enabled));
+  root.set("dflash_enabled", json::Value::boolean(st.dflash_enabled));
+  root.set("spec_mode", json::Value::string(st.spec_mode.empty() ? "none" : st.spec_mode));
+  root.set("mean_accept_len", json::Value::number(st.mean_accept_len));
+  root.set("draft_accept_rate", json::Value::number(st.draft_accept_rate));
+  root.set("memory_pressure", json::Value::string(st.memory_pressure));
+  root.set("gpu_bytes", json::Value::integer(static_cast<int64_t>(st.gpu_bytes)));
+  root.set("cpu_mmap_bytes", json::Value::integer(static_cast<int64_t>(st.cpu_mmap_bytes)));
+  root.set("state_kv_bytes", json::Value::integer(static_cast<int64_t>(st.state_kv_bytes)));
+  root.set("last_stats", std::move(ls));
+  return root;
+}
+
+json::Value model_info_to_json(const LocalModelInfo& m) {
+  json::Value obj = json::Value::object();
+  obj.set("id", json::Value::string(m.id));
+  obj.set("object", json::Value::string("model"));
+  obj.set("owned_by", json::Value::string("modeldock-native"));
+  obj.set("name", json::Value::string(m.name));
+  obj.set("arch", json::Value::string(m.arch));
+  obj.set("size_label", json::Value::string(m.size_label));
+  obj.set("size_bytes", json::Value::integer(static_cast<int64_t>(m.size_bytes)));
+  obj.set("source", json::Value::string(m.source));
+  obj.set("supported", json::Value::boolean(m.supported));
+  return obj;
+}
+
+json::Value build_usage_json(const ChatCompletionStats& st) {
+  json::Value details = json::Value::object();
+  details.set("cached_tokens", json::Value::integer(st.cached_prefix_tokens));
+
+  json::Value u = json::Value::object();
+  u.set("prompt_tokens", json::Value::integer(st.prompt_tokens));
+  u.set("completion_tokens", json::Value::integer(st.generated_tokens));
+  u.set("total_tokens", json::Value::integer(st.prompt_tokens + st.generated_tokens));
+  u.set("prompt_tokens_details", std::move(details));
+  return u;
+}
+
+json::Value build_native_ext_json(const ChatCompletionStats& st) {
+  json::Value x = json::Value::object();
+  x.set("decode_tps", json::Value::number(st.decode_tps));
+  x.set("prefill_tps", json::Value::number(st.prefill_tps));
+  x.set("ttft_ms", json::Value::number(st.ttft_ms));
+  x.set("mtp_accept_rate", json::Value::number(st.mtp_accept_rate));
+  x.set("cached_prefix_tokens", json::Value::integer(st.cached_prefix_tokens));
+  x.set("dflash_enabled", json::Value::boolean(st.dflash_enabled));
+  x.set("spec_mode", json::Value::string(st.spec_mode.empty() ? "none" : st.spec_mode));
+  x.set("mean_accept_len", json::Value::number(st.mean_accept_len));
+  x.set("draft_accept_rate", json::Value::number(st.draft_accept_rate));
+  x.set("dflash_drafted", json::Value::integer(st.dflash_drafted));
+  x.set("dflash_accepted", json::Value::integer(st.dflash_accepted));
+  x.set("ngram_drafted", json::Value::integer(st.ngram_drafted));
+  x.set("ngram_accepted", json::Value::integer(st.ngram_accepted));
+  return x;
+}
+
+std::string build_sse_delta_chunk(const std::string& id, int64_t created, const std::string& model,
+                                  const char* delta_key, const std::string& delta_val) {
+  std::string out;
+  out.reserve(160 + id.size() + model.size() + delta_val.size());
+  out.append("data: {\"id\":");
+  out.append(json::quote_string(id));
+  out.append(",\"object\":\"chat.completion.chunk\",\"created\":");
+  out.append(std::to_string(created));
+  out.append(",\"model\":");
+  out.append(json::quote_string(model));
+  out.append(",\"choices\":[{\"index\":0,\"delta\":{\"");
+  out.append(delta_key);
+  out.append("\":");
+  out.append(json::quote_string(delta_val));
+  out.append("},\"finish_reason\":null}]}\n\n");
+  return out;
+}
+
+std::string build_sse_stage_chunk(const std::string& id, int64_t created, const std::string& model,
+                                  const char* phase, int64_t elapsed_ms, uint32_t prompt_tokens) {
+  std::string out;
+  out.reserve(220 + id.size() + model.size());
+  out.append("data: {\"id\":");
+  out.append(json::quote_string(id));
+  out.append(",\"object\":\"chat.completion.chunk\",\"created\":");
+  out.append(std::to_string(created));
+  out.append(",\"model\":");
+  out.append(json::quote_string(model));
+  out.append(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]");
+  out.append(",\"x_modeldock_stage\":{\"phase\":");
+  out.append(json::quote_string(phase));
+  out.append(",\"elapsed_ms\":");
+  out.append(std::to_string(elapsed_ms < 0 ? 0 : elapsed_ms));
+  if (prompt_tokens > 0u) {
+    out.append(",\"prompt_tokens\":");
+    out.append(std::to_string(prompt_tokens));
+  }
+  out.append("}}\n\n");
+  return out;
+}
+
+std::string build_sse_error_chunk(const std::string& message) {
+  return "data: {\"error\":{\"message\":" + json::quote_string(message) +
+         ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n";
+}
+
+bool has_headroom_for_full_ple_warm(uint64_t total_model_bytes) {
+  uint64_t memsize = 0;
+  size_t msz = sizeof(memsize);
+  if (::sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) != 0 || memsize < (48ULL << 30)) {
+    return false;
+  }
+  struct xsw_usage xsw {};
+  size_t xsz = sizeof(xsw);
+  if (::sysctlbyname("vm.swapusage", &xsw, &xsz, nullptr, 0) == 0 &&
+      xsw.xsu_used >= (2ULL << 30)) {
+    return false;
+  }
+  vm_statistics64_data_t vm_stat {};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (::host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vm_stat), &count) != KERN_SUCCESS) {
+    return false;
+  }
+  const uint64_t page_sz = static_cast<uint64_t>(getpagesize());
+  const uint64_t non_file_bytes =
+      (static_cast<uint64_t>(vm_stat.wire_count) +
+       static_cast<uint64_t>(vm_stat.compressor_page_count) +
+       static_cast<uint64_t>(vm_stat.internal_page_count)) *
+      page_sz;
+  const uint64_t avail_for_files = (memsize > non_file_bytes) ? (memsize - non_file_bytes) : 0ULL;
+  return avail_for_files >= total_model_bytes + (4ULL << 30);
+}
+
+std::string build_sse_final_chunk(const std::string& id, int64_t created, const std::string& model,
+                                  const std::string& finish_reason,
+                                  const ChatCompletionStats& st, bool include_usage) {
+  json::Value choice = json::Value::object();
+  choice.set("index", json::Value::integer(0));
+  choice.set("delta", json::Value::object());
+  choice.set("finish_reason", json::Value::string(finish_reason));
+
+  json::Value choices = json::Value::array();
+  choices.arr.push_back(std::move(choice));
+
+  json::Value root = json::Value::object();
+  root.set("id", json::Value::string(id));
+  root.set("object", json::Value::string("chat.completion.chunk"));
+  root.set("created", json::Value::integer(created));
+  root.set("model", json::Value::string(model));
+  root.set("choices", std::move(choices));
+  if (include_usage) {
+    root.set("usage", build_usage_json(st));
+  }
+  root.set("x_modeldock_native", build_native_ext_json(st));
+  return "data: " + json::stringify(root) + "\n\n";
+}
+
+bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& err) {
+  if (!body.is_object()) {
+    err = "request body must be a JSON object";
+    return false;
+  }
+  const json::Value* model_v = body.get("model");
+  if (!model_v || !model_v->is_string() || model_v->s.empty()) {
+    err = "missing required string field: model";
+    return false;
+  }
+  req.model = model_v->s;
+
+  const json::Value* msgs_v = body.get("messages");
+  if (!msgs_v || !msgs_v->is_array() || msgs_v->arr.empty()) {
+    err = "missing required non-empty array field: messages";
+    return false;
+  }
+  req.messages.clear();
+  req.messages.reserve(msgs_v->arr.size());
+  for (const auto& mv : msgs_v->arr) {
+    if (!mv.is_object()) {
+      err = "each entry in messages must be an object";
+      return false;
+    }
+    ChatTurn turn;
+    if (const auto* r = mv.get("role"); r && r->is_string() && !r->s.empty()) {
+      turn.role = r->s;
+    } else {
+      turn.role = "user";
+    }
+    if (const auto* c = mv.get("content")) {
+      if (c->is_string()) {
+        turn.content = c->s;
+      } else if (c->is_array()) {
+        for (const auto& part : c->arr) {
+          if (!part.is_object()) continue;
+          const auto* pt = part.get("type");
+          const auto* tx = part.get("text");
+          if (tx && tx->is_string() &&
+              (!pt || (pt->is_string() && (pt->s == "text" || pt->s == "input_text")))) {
+            turn.content.append(tx->s);
+          }
+        }
+      } else if (!c->is_null()) {
+        err = "message content must be a string, array of parts, or null";
+        return false;
+      }
+    }
+    if (const auto* rc = mv.get("reasoning_content"); rc && rc->is_string()) {
+      turn.reasoning_content = rc->s;
+    } else if (const auto* r2 = mv.get("reasoning"); r2 && r2->is_string()) {
+      turn.reasoning_content = r2->s;
+    }
+    req.messages.push_back(std::move(turn));
+  }
+
+  if (const auto* v = body.get("stream"); v && v->is_bool()) req.stream = v->b;
+
+  if (const auto* v = body.get("max_completion_tokens"); v && v->is_number()) {
+    int64_t n = v->as_int(1024);
+    req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(n, 131072)));
+  } else if (const auto* v2 = body.get("max_tokens"); v2 && v2->is_number()) {
+    int64_t n = v2->as_int(1024);
+    req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(n, 131072)));
+  }
+
+  if (const auto* v = body.get("temperature"); v && v->is_number()) {
+    req.temperature = static_cast<float>(std::max(0.0, v->as_double(0.0)));
+  }
+  if (const auto* v = body.get("top_p"); v && v->is_number()) {
+    req.top_p = static_cast<float>(std::clamp(v->as_double(0.95), 0.0, 1.0));
+  }
+  if (const auto* v = body.get("top_k"); v && v->is_number()) {
+    req.top_k = static_cast<uint32_t>(std::max<int64_t>(0, v->as_int(20)));
+  }
+  if (const auto* v = body.get("repeat_penalty"); v && v->is_number()) {
+    req.repeat_penalty = static_cast<float>(std::max(0.1, v->as_double(1.0)));
+  }
+  if (const auto* v = body.get("seed"); v && v->is_number()) {
+    req.seed = static_cast<uint32_t>(v->as_int(42));
+  }
+  if (const auto* v = body.get("stop")) {
+    if (v->is_string() && !v->s.empty()) {
+      req.stop.push_back(v->s);
+    } else if (v->is_array()) {
+      for (const auto& s : v->arr) {
+        if (s.is_string() && !s.s.empty()) req.stop.push_back(s.s);
+      }
+    }
+  }
+  if (const auto* v = body.get("reasoning_effort"); v && v->is_string()) {
+    req.reasoning_effort = v->s;
+  }
+  if (const auto* v = body.get("enable_thinking"); v && v->is_bool()) {
+    req.enable_thinking = v->b;
+  }
+  if (const auto* ctk = body.get("chat_template_kwargs"); ctk && ctk->is_object()) {
+    if (const auto* v = ctk->get("enable_thinking"); v && v->is_bool()) {
+      req.enable_thinking = v->b;
+    }
+  }
+  if (const auto* so = body.get("stream_options"); so && so->is_object()) {
+    if (const auto* iu = so->get("include_usage"); iu && iu->is_bool()) {
+      req.include_usage = iu->b;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+// ============================================================================
+// 6. ServeServer::Impl — Residency, Page Warmer, Memory Governor, HTTP Server
+// ============================================================================
+struct ServeServer::Impl {
+  explicit Impl(ServeConfig cfg) : config(std::move(cfg)) {
+    status.ok = true;
+    status.engine = "modeldock-native-metal";
+    status.memory_pressure = "normal";
+    status.mtp_enabled = config.default_enable_mtp;
+    status.dflash_enabled = false;
+    status.spec_mode = "none";
+    status.mean_accept_len = 0.0;
+    status.draft_accept_rate = 0.0;
+  }
+
+  ~Impl() { stop(); }
+
+  ServeConfig config;
+  std::string shader_dir;
+  std::string cache_dir;
+
+  // Synchronization: infer_mu_ guards engine ownership + inference; status_mu_ is fast & never blocked by inference.
+  std::mutex infer_mu;
+  mutable std::mutex status_mu;
+  EngineStatus status;
+
+  std::mutex cancel_mu;
+  std::shared_ptr<std::atomic<bool>> active_cancel;
+  std::atomic<bool> pending_critical_unload{false};
+
+#ifndef MD_SERVE_MOCK_ONLY
+  std::unique_ptr<Qwen4Engine> qwen4;
+  std::unique_ptr<NativeLlmEngine> llm;
+#endif
+  std::string active_model;
+  std::string active_arch;
+  std::string active_blob_path;
+  bool active_enable_ngram = true;
+
+  // Background page warmer
+  std::atomic<bool> stop_warmer_flag{false};
+  std::thread warmer_thread;
+
+  // macOS Memory Pressure GCD source
+  dispatch_queue_t mp_queue = nil;
+  dispatch_source_t mp_source = nil;
+
+  // Networking & threads
+  int listen_fd = -1;
+  int wake_pipe[2] = {-1, -1};
+  int bound_port = 0;
+  std::string bound_host;
+  std::atomic<bool> started{false};
+  std::atomic<bool> stop_requested{false};
+  std::mutex lifecycle_mu;
+  std::mutex wait_mu;
+  std::condition_variable wait_cv;
+  bool accept_exited = false;
+  std::thread accept_thread;
+  std::thread watchdog_thread;
+
+  std::mutex conn_mu;
+  std::condition_variable conn_cv;
+  int active_conns = 0;
+  static constexpr int kMaxConcurrentConns = 64;
+
+  std::atomic<uint64_t> req_seq{0};
+
+  void stop_warmer() {
+    stop_warmer_flag.store(true, std::memory_order_release);
+    if (warmer_thread.joinable()) {
+      warmer_thread.join();
+    }
+  }
+
+  void start_warmer(const std::string& blob_path,
+                    const uint8_t* map_base = nullptr, uint64_t map_size = 0,
+                    uint64_t defer_off = 0, uint64_t defer_len = 0) {
+    stop_warmer();
+    if (!config.enable_page_warmer || blob_path.empty()) return;
+    stop_warmer_flag.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.warming = true;
+    }
+    warmer_thread = std::thread([this, blob_path, map_base, map_size, defer_off, defer_len]() {
+      struct WarmGuard {
+        Impl* self;
+        ~WarmGuard() {
+          std::lock_guard<std::mutex> lk(self->status_mu);
+          self->status.warming = false;
+        }
+      } warm_guard{this};
+
+      pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+      int fd = ::open(blob_path.c_str(), O_RDONLY);
+      if (fd < 0) return;
+      ::fcntl(fd, F_RDAHEAD, 1);
+      struct stat st {};
+      if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return;
+      }
+      const uint64_t total = static_cast<uint64_t>(st.st_size);
+      const uint64_t page_sz = static_cast<uint64_t>(getpagesize());
+      constexpr uint64_t kChunkBytes = 4ULL * 1024 * 1024;
+      std::vector<uint8_t> buf(static_cast<size_t>(kChunkBytes));
+      std::vector<char> core_vec(static_cast<size_t>((kChunkBytes / page_sz) + 4u));
+      volatile uint8_t touch_sink = 0;
+
+      auto touch_resident_range = [&](uint64_t begin_off, uint64_t end_off) {
+        if (!map_base || map_size == 0 || begin_off >= end_off) return;
+        const uint64_t limit = std::min<uint64_t>(end_off, map_size);
+        for (uint64_t off = begin_off; off < limit; off += kChunkBytes) {
+          if (stop_warmer_flag.load(std::memory_order_acquire) ||
+              stop_requested.load(std::memory_order_acquire)) {
+            return;
+          }
+          {
+            std::lock_guard<std::mutex> lk(status_mu);
+            if (status.busy || status.memory_pressure != "normal") return;
+          }
+          const uint64_t aligned = (off / page_sz) * page_sz;
+          const uint64_t chunk_end = std::min<uint64_t>(off + kChunkBytes, limit);
+          const uint64_t span = ((chunk_end - aligned + page_sz - 1u) / page_sz) * page_sz;
+          const size_t n_pages = static_cast<size_t>(span / page_sz);
+          if (n_pages > core_vec.size()) core_vec.resize(n_pages);
+          if (::mincore(map_base + aligned, static_cast<size_t>(span), core_vec.data()) != 0) {
+            continue;
+          }
+          uint8_t acc = 0;
+          for (size_t p = 0; p < n_pages; ++p) {
+            if ((core_vec[p] & 1) != 0) {
+              const uint64_t byte_off = aligned + static_cast<uint64_t>(p) * page_sz;
+              if (byte_off < map_size) acc ^= map_base[byte_off];
+            }
+          }
+          touch_sink = static_cast<uint8_t>(touch_sink ^ acc);
+        }
+      };
+
+      auto warm_range = [&](uint64_t begin_off, uint64_t end_off, bool require_normal_pressure) {
+        if (begin_off >= end_off) return;
+        for (uint64_t off = begin_off; off < end_off; off += kChunkBytes) {
+          if (stop_warmer_flag.load(std::memory_order_acquire) ||
+              stop_requested.load(std::memory_order_acquire)) {
+            return;
+          }
+          // Pause warming while an inference request is active so decode keeps 100% disk/DRAM bandwidth.
+          while (!stop_warmer_flag.load(std::memory_order_acquire) &&
+                 !stop_requested.load(std::memory_order_acquire)) {
+            bool is_busy = false;
+            bool pressure_ok = true;
+            {
+              std::lock_guard<std::mutex> lk(status_mu);
+              is_busy = status.busy;
+              if (require_normal_pressure && status.memory_pressure != "normal") {
+                pressure_ok = false;
+              }
+            }
+            if (!pressure_ok) return;
+            if (!is_busy) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+          if (stop_warmer_flag.load(std::memory_order_acquire) ||
+              stop_requested.load(std::memory_order_acquire)) {
+            return;
+          }
+          const size_t len = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, end_off - off));
+          // Fast zero-I/O check: if every page in this 4 MiB chunk is already resident in RAM,
+          // touch 1 byte per page to refresh its XNU active bit and skip pread completely.
+          if (map_base && off + len <= map_size) {
+            const uint64_t aligned = (off / page_sz) * page_sz;
+            const uint64_t span = ((off + len - aligned + page_sz - 1u) / page_sz) * page_sz;
+            const size_t n_pages = static_cast<size_t>(span / page_sz);
+            if (n_pages > core_vec.size()) core_vec.resize(n_pages);
+            if (::mincore(map_base + aligned, static_cast<size_t>(span), core_vec.data()) == 0) {
+              bool all_resident = true;
+              for (size_t p = 0; p < n_pages; ++p) {
+                if ((core_vec[p] & 1) == 0) {
+                  all_resident = false;
+                  break;
+                }
+              }
+              if (all_resident) {
+                uint8_t acc = 0;
+                for (size_t p = 0; p < n_pages; ++p) {
+                  const uint64_t byte_off = aligned + static_cast<uint64_t>(p) * page_sz;
+                  if (byte_off < map_size) acc ^= map_base[byte_off];
+                }
+                touch_sink = static_cast<uint8_t>(touch_sink ^ acc);
+                continue;
+              }
+            }
+          }
+          ssize_t got = ::pread(fd, buf.data(), len, static_cast<off_t>(off));
+          if (got <= 0) return;
+        }
+      };
+
+      // Pass 1: Sequentially warm all hot GPU tensors first (skipping deferred CPU PLE range).
+      const uint64_t d_start = std::min<uint64_t>(defer_off, total);
+      const uint64_t d_end = std::min<uint64_t>(d_start + defer_len, total);
+      if (d_end > d_start) {
+        warm_range(0, d_start, false);
+        warm_range(d_end, total, false);
+        // Pass 2: ONLY warm the 13.11 GiB CPU PLE table when real-time Mach VM headroom
+        // comfortably fits the entire model + 4 GiB without swap pressure, so Pass 2 NEVER
+        // self-evicts hot GPU weights back to slow external USB storage.
+        if (has_headroom_for_full_ple_warm(total)) {
+          warm_range(d_start, d_end, true);
+        }
+      } else {
+        warm_range(0, total, false);
+      }
+      ::close(fd);
+      {
+        std::lock_guard<std::mutex> lk(status_mu);
+        status.warming = false;
+      }
+
+      // Idle zero-fault GPU residency refresher: every 20s while idle under normal memory pressure,
+      // refresh the Accessed bit on ALREADY-resident GPU weight pages via mincore() so XNU keeps
+      // them in the active queue instead of dropping them as inactive UBC victims (0 disk I/O, 0 wired RAM).
+      if (map_base && map_size > 0) {
+        while (!stop_warmer_flag.load(std::memory_order_acquire) &&
+               !stop_requested.load(std::memory_order_acquire)) {
+          for (int step = 0; step < 80; ++step) {
+            if (stop_warmer_flag.load(std::memory_order_acquire) ||
+                stop_requested.load(std::memory_order_acquire)) {
+              return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+          }
+          if (d_end > d_start) {
+            touch_resident_range(0, d_start);
+            touch_resident_range(d_end, total);
+          } else {
+            touch_resident_range(0, total);
+          }
+        }
+      }
+    });
+  }
+
+  void unload_locked() {
+    stop_warmer();
+#ifndef MD_SERVE_MOCK_ONLY
+    qwen4.reset();
+    llm.reset();
+#endif
+    active_model.clear();
+    active_arch.clear();
+    active_blob_path.clear();
+    active_enable_ngram = true;
+
+    std::lock_guard<std::mutex> lk(status_mu);
+    status.loaded_model.clear();
+    status.arch.clear();
+    status.mtp_enabled = config.default_enable_mtp;
+    status.dflash_enabled = false;
+    status.spec_mode = "none";
+    status.mean_accept_len = 0.0;
+    status.draft_accept_rate = 0.0;
+    status.gpu_bytes = 0;
+    status.cpu_mmap_bytes = 0;
+    status.state_kv_bytes = 0;
+  }
+
+  bool load_model_locked(const std::string& model, uint32_t max_seq_len, bool enable_mtp,
+                         int& out_http_status, std::string& err) {
+    out_http_status = 500;
+    if (model.empty()) {
+      out_http_status = 400;
+      err = "model name cannot be empty";
+      return false;
+    }
+
+#ifdef MD_SERVE_MOCK_ONLY
+    (void)max_seq_len;
+    (void)enable_mtp;
+    out_http_status = 500;
+    err = "native Metal engine disabled in MD_SERVE_MOCK_ONLY build";
+    return false;
+#else
+    std::string arch;
+    std::string blob_path;
+    std::string peek_err;
+    if (!peek_gguf_arch(model, arch, blob_path, peek_err)) {
+      out_http_status = 404;
+      err = peek_err.empty() ? ("model not found: " + model) : peek_err;
+      return false;
+    }
+
+    const bool is_qwen4 = (arch == "qwen4exp");
+    const bool is_std_llm = (arch == "llama" || arch == "qwen2" || arch == "qwen3");
+    if (!is_qwen4 && !is_std_llm) {
+      out_http_status = 400;
+      err = "unsupported GGUF architecture '" + arch + "' for model '" + model + "'";
+      return false;
+    }
+
+    // Always destroy the previous engine first to release Metal buffers before allocating new ones.
+    unload_locked();
+
+    const uint32_t seq_len = (max_seq_len > 0) ? max_seq_len : config.default_max_seq_len;
+
+    if (is_qwen4) {
+      auto eng = std::make_unique<Qwen4Engine>();
+      Qwen4LoadOptions opts;
+      opts.max_seq_len = seq_len;
+      opts.repack_q4k_dense = true;
+      opts.enable_mtp = enable_mtp;
+      opts.enable_dflash = true;
+      opts.enable_ngram = true;
+      if (const char* env = std::getenv("MODELDOCK_DISABLE_DFLASH");
+          env && std::strcmp(env, "1") == 0) {
+        opts.enable_dflash = false;
+      }
+      if (const char* env = std::getenv("MODELDOCK_DISABLE_NGRAM");
+          env && std::strcmp(env, "1") == 0) {
+        opts.enable_ngram = false;
+      }
+      if (const char* env = std::getenv("MODELDOCK_DFLASH_MAX_DRAFT"); env && env[0] != '\0') {
+        char* endp = nullptr;
+        long val = std::strtol(env, &endp, 10);
+        if (endp && *endp == '\0' && val >= 1 && val <= 7) {
+          opts.dflash_max_draft = static_cast<uint32_t>(val);
+        }
+      }
+      if (const char* env = std::getenv("MODELDOCK_DFLASH_PATH"); env && env[0] != '\0') {
+        opts.dflash_path = env;
+      }
+      opts.shader_path = shader_dir + "/md_qwen4_kernels.metal";
+      opts.cache_path = cache_dir + "/md_qwen4_kernels.binarchive";
+      opts.dflash_shader_path =
+          (std::filesystem::path(opts.shader_path).parent_path() / "md_dflash2_kernels.metal")
+              .string();
+      opts.dflash_cache_path =
+          (std::filesystem::path(opts.cache_path).parent_path() / "md_dflash2_kernels.binarchive")
+              .string();
+      if (!eng->load(blob_path, opts, err)) {
+        out_http_status = 500;
+        return false;
+      }
+      const auto& st = eng->stats();
+      qwen4 = std::move(eng);
+      active_model = model;
+      active_arch = arch;
+      active_blob_path = blob_path;
+      active_enable_ngram = opts.enable_ngram;
+      {
+        std::lock_guard<std::mutex> lk(status_mu);
+        status.loaded_model = model;
+        status.arch = arch;
+        status.mtp_enabled = st.mtp_enabled;
+        status.dflash_enabled = st.dflash_enabled;
+        status.spec_mode = compute_spec_mode(st.dflash_enabled, opts.enable_ngram, st.mtp_enabled);
+        status.mean_accept_len = 0.0;
+        status.draft_accept_rate = 0.0;
+        status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes;
+        status.cpu_mmap_bytes = st.cpu_ple_mmap_bytes;
+        status.state_kv_bytes = st.state_kv_bytes;
+      }
+      // Warm GPU tensors first, skipping already-resident pages via mincore(), and only warm
+      // the 13.11 GiB CPU PLE table when Mach VM headroom comfortably fits the full model.
+      start_warmer(blob_path, qwen4->mapped_base(), qwen4->mapped_size(),
+                   st.cpu_ple_file_offset, st.cpu_ple_mmap_bytes);
+      return true;
+    }
+
+    auto eng = std::make_unique<NativeLlmEngine>();
+    LlmLoadOptions opts;
+    opts.max_seq_len = seq_len;
+    opts.repack_q4k = true;
+    opts.shader_path = shader_dir + "/md_llm_kernels.metal";
+    opts.cache_path = cache_dir + "/md_llm_kernels.binarchive";
+    if (!eng->load(blob_path, opts, err)) {
+      out_http_status = 500;
+      return false;
+    }
+    const auto& st = eng->stats();
+    llm = std::move(eng);
+    active_model = model;
+    active_arch = arch;
+    active_blob_path = blob_path;
+    active_enable_ngram = false;
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.loaded_model = model;
+      status.arch = arch;
+      status.mtp_enabled = false;
+      status.dflash_enabled = false;
+      status.spec_mode = "none";
+      status.mean_accept_len = 0.0;
+      status.draft_accept_rate = 0.0;
+      status.gpu_bytes = st.zerocopy_bytes + st.repacked_bytes;
+      status.cpu_mmap_bytes = 0;
+      status.state_kv_bytes = st.kv_cache_bytes;
+    }
+    start_warmer(blob_path, llm->mapped_base(), llm->mapped_size());
+    return true;
+#endif
+  }
+
+  void install_memory_pressure_monitor() {
+    mp_queue = dispatch_queue_create("com.modeldock.serve.mempressure", DISPATCH_QUEUE_SERIAL);
+    mp_source = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
+            DISPATCH_MEMORYPRESSURE_CRITICAL,
+        mp_queue);
+    if (!mp_source) return;
+
+    Impl* self = this;
+    dispatch_source_set_event_handler(mp_source, ^{
+      if (self->stop_requested.load(std::memory_order_acquire)) return;
+      unsigned long flags = dispatch_source_get_data(self->mp_source);
+      if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) {
+        {
+          std::lock_guard<std::mutex> lk(self->status_mu);
+          self->status.memory_pressure = "critical";
+        }
+        if (self->config.unload_on_critical) {
+          std::unique_lock<std::mutex> lk(self->infer_mu, std::try_to_lock);
+          if (lk.owns_lock()) {
+            self->unload_locked();
+          } else {
+            self->pending_critical_unload.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> clk(self->cancel_mu);
+            if (self->active_cancel) {
+              self->active_cancel->store(true, std::memory_order_release);
+            }
+          }
+        }
+      } else if (flags & DISPATCH_MEMORYPRESSURE_WARN) {
+        {
+          std::lock_guard<std::mutex> lk(self->status_mu);
+          self->status.memory_pressure = "warn";
+        }
+#ifndef MD_SERVE_MOCK_ONLY
+        std::unique_lock<std::mutex> lk(self->infer_mu, std::try_to_lock);
+        if (lk.owns_lock() && self->qwen4) {
+          self->qwen4->clear_prefix_cache();
+        }
+#endif
+      } else if (flags & DISPATCH_MEMORYPRESSURE_NORMAL) {
+        std::lock_guard<std::mutex> lk(self->status_mu);
+        self->status.memory_pressure = "normal";
+      }
+    });
+    dispatch_resume(mp_source);
+  }
+
+  void teardown_memory_pressure_monitor() {
+    if (mp_source) {
+      dispatch_source_cancel(mp_source);
+      if (mp_queue) {
+        // Barrier ensures any in-flight event handler finishes before Impl is destroyed.
+        dispatch_sync(mp_queue, ^{});
+      }
+      mp_source = nil;
+    }
+    mp_queue = nil;
+  }
+
+  void wake_accept_loop() {
+    if (wake_pipe[1] >= 0) {
+      char b = 'q';
+      ssize_t ignored = ::write(wake_pipe[1], &b, 1);
+      (void)ignored;
+    }
+  }
+
+  bool start(std::string& err) {
+    if (started.load(std::memory_order_acquire)) {
+      err = "server already started";
+      return false;
+    }
+    ::signal(SIGPIPE, SIG_IGN);
+
+    shader_dir = resolve_shader_dir(config.shader_dir);
+    cache_dir = resolve_cache_dir(config.cache_dir);
+
+    if (::pipe(wake_pipe) != 0) {
+      err = std::string("pipe() failed: ") + std::strerror(errno);
+      return false;
+    }
+    ::fcntl(wake_pipe[0], F_SETFL, O_NONBLOCK);
+    ::fcntl(wake_pipe[1], F_SETFL, O_NONBLOCK);
+
+    struct addrinfo hints {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    std::string port_str = std::to_string(config.port);
+    struct addrinfo* res = nullptr;
+    int gai = ::getaddrinfo(config.host.empty() ? "127.0.0.1" : config.host.c_str(),
+                            port_str.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+      err = std::string("getaddrinfo failed: ") + ::gai_strerror(gai);
+      close_pipes();
+      return false;
+    }
+
+    int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+      err = std::string("socket() failed: ") + std::strerror(errno);
+      ::freeaddrinfo(res);
+      close_pipes();
+      return false;
+    }
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    if (::bind(fd, res->ai_addr, res->ai_addrlen) != 0) {
+      err = std::string("bind(") + config.host + ":" + port_str +
+            ") failed: " + std::strerror(errno);
+      ::close(fd);
+      ::freeaddrinfo(res);
+      close_pipes();
+      return false;
+    }
+    ::freeaddrinfo(res);
+
+    if (::listen(fd, 64) != 0) {
+      err = std::string("listen() failed: ") + std::strerror(errno);
+      ::close(fd);
+      close_pipes();
+      return false;
+    }
+
+    struct sockaddr_in bound_addr {};
+    socklen_t addr_len = sizeof(bound_addr);
+    if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&bound_addr), &addr_len) == 0) {
+      bound_port = ntohs(bound_addr.sin_port);
+      char ipbuf[INET_ADDRSTRLEN] = {};
+      if (::inet_ntop(AF_INET, &bound_addr.sin_addr, ipbuf, sizeof(ipbuf))) {
+        bound_host = ipbuf;
+      } else {
+        bound_host = config.host;
+      }
+    } else {
+      bound_port = config.port;
+      bound_host = config.host;
+    }
+
+    listen_fd = fd;
+    stop_requested.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> wlk(wait_mu);
+      accept_exited = false;
+    }
+    started.store(true, std::memory_order_release);
+
+    install_memory_pressure_monitor();
+
+    if (config.parent_pid > 0) {
+      int ppid = config.parent_pid;
+      watchdog_thread = std::thread([this, ppid]() {
+        int ticks = 0;
+        while (!stop_requested.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          if (++ticks >= 20) {  // check every 2 seconds
+            ticks = 0;
+            if (::kill(ppid, 0) != 0 && errno == ESRCH) {
+              stop_requested.store(true, std::memory_order_release);
+              cancel_active_generation();
+              wake_accept_loop();
+              break;
+            }
+          }
+        }
+      });
+    }
+
+    accept_thread = std::thread([this]() { accept_loop(); });
+    return true;
+  }
+
+  void wait() {
+    std::unique_lock<std::mutex> lk(wait_mu);
+    wait_cv.wait(lk, [this]() {
+      return accept_exited || !started.load(std::memory_order_acquire);
+    });
+  }
+
+  void cancel_active_generation() {
+    std::lock_guard<std::mutex> lk(cancel_mu);
+    if (active_cancel) {
+      active_cancel->store(true, std::memory_order_release);
+    }
+  }
+
+  void close_pipes() {
+    if (wake_pipe[0] >= 0) { ::close(wake_pipe[0]); wake_pipe[0] = -1; }
+    if (wake_pipe[1] >= 0) { ::close(wake_pipe[1]); wake_pipe[1] = -1; }
+  }
+
+  void stop() {
+    std::lock_guard<std::mutex> life_lk(lifecycle_mu);
+    bool was_started = started.exchange(false, std::memory_order_acq_rel);
+    stop_requested.store(true, std::memory_order_release);
+    cancel_active_generation();
+    wake_accept_loop();
+
+    if (accept_thread.joinable()) {
+      accept_thread.join();
+    }
+    {
+      std::lock_guard<std::mutex> wlk(wait_mu);
+      accept_exited = true;
+    }
+    wait_cv.notify_all();
+
+    if (watchdog_thread.joinable()) {
+      watchdog_thread.join();
+    }
+    if (listen_fd >= 0) {
+      ::close(listen_fd);
+      listen_fd = -1;
+    }
+    close_pipes();
+
+    // Wait for all active client connection handlers to exit cleanly.
+    {
+      std::unique_lock<std::mutex> lk(conn_mu);
+      conn_cv.wait(lk, [this]() { return active_conns == 0; });
+    }
+
+    teardown_memory_pressure_monitor();
+
+    if (was_started) {
+      std::lock_guard<std::mutex> lk(infer_mu);
+      unload_locked();
+    } else {
+      stop_warmer();
+    }
+  }
+
+  void accept_loop() {
+    struct ExitNotifier {
+      Impl* self;
+      ~ExitNotifier() {
+        {
+          std::lock_guard<std::mutex> wlk(self->wait_mu);
+          self->accept_exited = true;
+        }
+        self->wait_cv.notify_all();
+      }
+    } exit_notifier{this};
+
+    while (!stop_requested.load(std::memory_order_acquire)) {
+      struct pollfd pfds[2];
+      pfds[0].fd = listen_fd;
+      pfds[0].events = POLLIN;
+      pfds[0].revents = 0;
+      pfds[1].fd = wake_pipe[0];
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+
+      int pr = ::poll(pfds, 2, 500);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (pr == 0) continue;
+      if (pfds[1].revents & POLLIN) {
+        break;
+      }
+      if (!(pfds[0].revents & POLLIN)) continue;
+
+      struct sockaddr_storage peer {};
+      socklen_t peer_len = sizeof(peer);
+      int cfd = ::accept(listen_fd, reinterpret_cast<struct sockaddr*>(&peer), &peer_len);
+      if (cfd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        if (stop_requested.load(std::memory_order_acquire)) break;
+        continue;
+      }
+
+      int one = 1;
+      ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+      ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+      struct timeval tv {};
+      tv.tv_sec = 30;
+      tv.tv_usec = 0;
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+      {
+        std::lock_guard<std::mutex> lk(conn_mu);
+        if (active_conns >= kMaxConcurrentConns) {
+          send_error_response(cfd, 503, "too many concurrent connections", "server_error");
+          ::close(cfd);
+          continue;
+        }
+        ++active_conns;
+      }
+
+      std::thread([this, cfd]() {
+        @autoreleasepool {
+          handle_client(cfd);
+        }
+        ::close(cfd);
+        {
+          std::lock_guard<std::mutex> lk(conn_mu);
+          --active_conns;
+        }
+        conn_cv.notify_all();
+      }).detach();
+    }
+  }
+
+  void handle_client(int fd) {
+    HttpRequest req;
+    int err_status = 400;
+    std::string err;
+    if (!read_http_request(fd, req, stop_requested, err_status, err)) {
+      if (!stop_requested.load(std::memory_order_acquire)) {
+        send_error_response(fd, err_status, err, "invalid_request_error");
+      }
+      return;
+    }
+
+    if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/engine/status")) {
+      EngineStatus st;
+      {
+        std::lock_guard<std::mutex> lk(status_mu);
+        st = status;
+      }
+      send_json_response(fd, 200, json::stringify(status_to_json(st)));
+      return;
+    }
+
+    if (req.method == "GET" && req.path == "/v1/models") {
+      handle_list_models(fd);
+      return;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/engine/load") {
+      handle_engine_load(fd, req.body);
+      return;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/engine/unload") {
+      handle_engine_unload(fd);
+      return;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/chat/completions") {
+      handle_chat_completions(fd, req.body);
+      return;
+    }
+
+    if (req.method == "OPTIONS") {
+      send_str(fd,
+               "HTTP/1.1 204 No Content\r\n"
+               "Connection: close\r\n\r\n");
+      return;
+    }
+
+    send_error_response(fd, 404, "unknown endpoint: " + req.method + " " + req.path,
+                        "invalid_request_error");
+  }
+
+  void handle_list_models(int fd) {
+    std::vector<LocalModelInfo> models;
+    if (config.models_handler) {
+      models = config.models_handler();
+    } else {
+#ifndef MD_SERVE_MOCK_ONLY
+      models = list_local_gguf_models();
+#endif
+    }
+
+    json::Value supported = json::Value::array();
+    json::Value all_local = json::Value::array();
+    for (const auto& m : models) {
+      if (m.supported) {
+        supported.arr.push_back(model_info_to_json(m));
+      }
+      all_local.arr.push_back(model_info_to_json(m));
+    }
+
+    json::Value root = json::Value::object();
+    root.set("object", json::Value::string("list"));
+    root.set("data", std::move(supported));
+    root.set("all_local", std::move(all_local));
+    send_json_response(fd, 200, json::stringify(root));
+  }
+
+  void handle_engine_load(int fd, const std::string& body) {
+    json::Value parsed;
+    std::string err;
+    if (!json::parse(body, parsed, err) || !parsed.is_object()) {
+      send_error_response(fd, 400, "invalid JSON: " + err, "invalid_request_error");
+      return;
+    }
+    const auto* mv = parsed.get("model");
+    if (!mv || !mv->is_string() || mv->s.empty()) {
+      send_error_response(fd, 400, "missing required string field: model", "invalid_request_error");
+      return;
+    }
+    uint32_t max_seq_len = config.default_max_seq_len;
+    if (const auto* sv = parsed.get("max_seq_len"); sv && sv->is_number()) {
+      max_seq_len = static_cast<uint32_t>(std::max<int64_t>(256, sv->as_int(max_seq_len)));
+    }
+    bool enable_mtp = config.default_enable_mtp;
+    if (const auto* ev = parsed.get("enable_mtp"); ev && ev->is_bool()) {
+      enable_mtp = ev->b;
+    }
+
+    int http_status = 500;
+    std::string load_err;
+    {
+      std::lock_guard<std::mutex> lk(infer_mu);
+      {
+        std::lock_guard<std::mutex> slk(status_mu);
+        status.busy = true;
+      }
+      bool ok = load_model_locked(mv->s, max_seq_len, enable_mtp, http_status, load_err);
+      {
+        std::lock_guard<std::mutex> slk(status_mu);
+        status.busy = false;
+      }
+      if (!ok) {
+        send_error_response(fd, http_status, load_err,
+                            http_status == 500 ? "server_error" : "invalid_request_error");
+        return;
+      }
+    }
+
+    EngineStatus st;
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      st = status;
+    }
+    send_json_response(fd, 200, json::stringify(status_to_json(st)));
+  }
+
+  void handle_engine_unload(int fd) {
+    {
+      std::lock_guard<std::mutex> lk(infer_mu);
+      unload_locked();
+    }
+    EngineStatus st;
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      st = status;
+    }
+    send_json_response(fd, 200, json::stringify(status_to_json(st)));
+  }
+
+  void handle_chat_completions(int fd, const std::string& body) {
+    json::Value parsed;
+    std::string err;
+    if (!json::parse(body, parsed, err)) {
+      send_error_response(fd, 400, "invalid JSON: " + err, "invalid_request_error");
+      return;
+    }
+    ChatRequest req;
+    if (!parse_chat_request(parsed, req, err)) {
+      send_error_response(fd, 400, err, "invalid_request_error");
+      return;
+    }
+
+    // Clear socket read timeout during generation so disconnect watcher uses poll cleanly.
+    struct timeval no_to {};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_to, sizeof(no_to));
+
+    // Pre-validate model path & GGUF architecture before committing SSE 200 OK headers so
+    // missing models or unsupported architectures still return standard HTTP 404/400 JSON.
+#ifndef MD_SERVE_MOCK_ONLY
+    if (!config.chat_handler) {
+      bool need_check = false;
+      {
+        std::lock_guard<std::mutex> slk(status_mu);
+        need_check = (status.loaded_model != req.model);
+      }
+      if (need_check) {
+        std::string pre_arch, pre_blob, pre_err;
+        if (!peek_gguf_arch(req.model, pre_arch, pre_blob, pre_err)) {
+          send_error_response(fd, 404,
+                              pre_err.empty() ? ("model not found: " + req.model) : pre_err,
+                              "invalid_request_error");
+          return;
+        }
+        const bool is_qwen4 = (pre_arch == "qwen4exp");
+        const bool is_std_llm = (pre_arch == "llama" || pre_arch == "qwen2" || pre_arch == "qwen3");
+        if (!is_qwen4 && !is_std_llm) {
+          send_error_response(
+              fd, 400,
+              "unsupported GGUF architecture '" + pre_arch + "' for model '" + req.model + "'",
+              "invalid_request_error");
+          return;
+        }
+      }
+    }
+#endif
+
+    const int64_t created = static_cast<int64_t>(std::time(nullptr));
+    const uint64_t seq = req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string comp_id =
+        "chatcmpl-md-" + std::to_string(created) + "-" + std::to_string(seq);
+
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    std::mutex sse_mu;
+    auto send_safe = [&](std::string_view sv) -> bool {
+      std::lock_guard<std::mutex> lk(sse_mu);
+      return send_str(fd, sv);
+    };
+
+    // Instant <20ms client disconnect detection thread (active through queue, load, prefill & decode).
+    std::atomic<bool> watch_done{false};
+    std::thread watcher([this, fd, cancel_flag, &watch_done]() {
+      while (!watch_done.load(std::memory_order_acquire) &&
+             !cancel_flag->load(std::memory_order_acquire)) {
+        if (stop_requested.load(std::memory_order_acquire)) {
+          cancel_flag->store(true, std::memory_order_release);
+          break;
+        }
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        pfd.revents = 0;
+        int pr = ::poll(&pfd, 1, 15);
+        if (pr > 0) {
+          if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            cancel_flag->store(true, std::memory_order_release);
+            break;
+          }
+          if (pfd.revents & POLLIN) {
+            char peek_b = 0;
+            ssize_t r = ::recv(fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+              cancel_flag->store(true, std::memory_order_release);
+              break;
+            }
+          }
+        } else if (pr < 0 && errno != EINTR) {
+          cancel_flag->store(true, std::memory_order_release);
+          break;
+        }
+      }
+    });
+    struct WatcherGuard {
+      std::atomic<bool>& done;
+      std::thread& th;
+      ~WatcherGuard() {
+        done.store(true, std::memory_order_release);
+        if (th.joinable()) th.join();
+      }
+    } watcher_guard{watch_done, watcher};
+
+    struct StageHeartbeat {
+      std::atomic<bool> done{false};
+      std::thread th;
+      void start(bool enabled, std::function<bool(int64_t)> tick_fn) {
+        if (!enabled) return;
+        th = std::thread([this, fn = std::move(tick_fn)]() {
+          auto t0 = std::chrono::steady_clock::now();
+          while (!done.load(std::memory_order_acquire)) {
+            for (int i = 0; i < 20 && !done.load(std::memory_order_acquire); ++i) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (done.load(std::memory_order_acquire)) break;
+            int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+            if (!fn(ms)) break;
+          }
+        });
+      }
+      void stop() {
+        done.store(true, std::memory_order_release);
+        if (th.joinable()) th.join();
+      }
+      ~StageHeartbeat() { stop(); }
+    };
+
+    if (req.stream) {
+      static constexpr std::string_view kSseHeaders =
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Type: text/event-stream; charset=utf-8\r\n"
+          "Cache-Control: no-store\r\n"
+          "Connection: close\r\n\r\n";
+      if (!send_safe(kSseHeaders) ||
+          !send_safe(build_sse_delta_chunk(comp_id, created, req.model, "role", "assistant"))) {
+        cancel_flag->store(true, std::memory_order_release);
+        return;
+      }
+    }
+
+    std::unique_lock<std::mutex> infer_lk(infer_mu, std::try_to_lock);
+    if (!infer_lk.owns_lock()) {
+      if (req.stream) {
+        send_safe(build_sse_stage_chunk(comp_id, created, req.model, "queued", 0, 0));
+      }
+      infer_lk.lock();
+    }
+    if (cancel_flag->load(std::memory_order_acquire)) {
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> clk(cancel_mu);
+      active_cancel = cancel_flag;
+    }
+    struct CancelGuard {
+      Impl* self;
+      ~CancelGuard() {
+        std::lock_guard<std::mutex> clk(self->cancel_mu);
+        self->active_cancel.reset();
+      }
+    } cancel_guard{this};
+
+    // Auto-load model if using real engine and requested model is not resident.
+    if (!config.chat_handler) {
+      if (active_model != req.model) {
+        {
+          std::lock_guard<std::mutex> slk(status_mu);
+          status.busy = true;
+        }
+        StageHeartbeat load_hb;
+        if (req.stream) {
+          send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", 0, 0));
+          load_hb.start(true, [&](int64_t ms) -> bool {
+            if (cancel_flag->load(std::memory_order_acquire)) return false;
+            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", ms, 0));
+          });
+        }
+        int load_http_status = 500;
+        std::string load_err;
+        bool ok = load_model_locked(req.model, config.default_max_seq_len,
+                                    config.default_enable_mtp, load_http_status, load_err);
+        load_hb.stop();
+        if (!ok) {
+          {
+            std::lock_guard<std::mutex> slk(status_mu);
+            status.busy = false;
+          }
+          if (req.stream) {
+            send_safe(build_sse_error_chunk(load_err.empty() ? "model load failed" : load_err));
+          } else {
+            send_error_response(fd, load_http_status, load_err,
+                                load_http_status == 500 ? "server_error" : "invalid_request_error");
+          }
+          return;
+        }
+      }
+    }
+
+    // Mark engine busy with RAII restore + deferred critical memory unload check.
+    {
+      std::lock_guard<std::mutex> slk(status_mu);
+      status.busy = true;
+    }
+    struct BusyGuard {
+      Impl* self;
+      ~BusyGuard() {
+        if (self->pending_critical_unload.exchange(false, std::memory_order_acq_rel)) {
+          self->unload_locked();
+        }
+        std::lock_guard<std::mutex> slk(self->status_mu);
+        self->status.busy = false;
+      }
+    } busy_guard{this};
+
+    bool prompt_starts_in_think = false;
+    std::unique_ptr<ThinkStreamSplitter> splitter;
+    Utf8StreamBuffer utf8_reasoning;
+    Utf8StreamBuffer utf8_content;
+    StopSequenceFilter stop_filter(req.stop);
+    std::string full_reasoning;
+    std::string full_content;
+    bool hit_stop = false;
+
+    auto emit_reasoning = [&](const std::string& text) -> bool {
+      if (text.empty()) return true;
+      if (req.stream) {
+        if (!send_safe(build_sse_delta_chunk(comp_id, created, req.model,
+                                             "reasoning_content", text))) {
+          cancel_flag->store(true, std::memory_order_release);
+          return false;
+        }
+      } else {
+        full_reasoning.append(text);
+      }
+      return true;
+    };
+
+    auto emit_content = [&](const std::string& text) -> bool {
+      if (text.empty()) return true;
+      std::string safe_out;
+      bool matched = stop_filter.feed(text, safe_out);
+      if (!safe_out.empty()) {
+        if (req.stream) {
+          if (!send_safe(build_sse_delta_chunk(comp_id, created, req.model,
+                                               "content", safe_out))) {
+            cancel_flag->store(true, std::memory_order_release);
+            return false;
+          }
+        } else {
+          full_content.append(safe_out);
+        }
+      }
+      if (matched) {
+        hit_stop = true;
+        return false;
+      }
+      return true;
+    };
+
+    std::atomic<bool> first_piece_seen{false};
+    auto on_raw_piece = [&](const std::string& piece) -> bool {
+      first_piece_seen.store(true, std::memory_order_release);
+      if (cancel_flag->load(std::memory_order_acquire)) return false;
+      if (!splitter) {
+        splitter = std::make_unique<ThinkStreamSplitter>(prompt_starts_in_think);
+      }
+      SplitDelta delta = splitter->feed(piece);
+      if (!delta.reasoning.empty()) {
+        std::string r_u8 = utf8_reasoning.push(delta.reasoning);
+        if (!emit_reasoning(r_u8)) return false;
+      }
+      if (!delta.content.empty()) {
+        std::string c_u8 = utf8_content.push(delta.content);
+        if (!emit_content(c_u8)) return false;
+      }
+      return !cancel_flag->load(std::memory_order_acquire);
+    };
+
+    ChatCompletionStats stats;
+    std::string gen_err;
+    bool gen_ok = false;
+
+    if (config.chat_handler) {
+      gen_ok = config.chat_handler(req, *cancel_flag, prompt_starts_in_think, on_raw_piece,
+                                   stats, gen_err);
+    } else {
+#ifdef MD_SERVE_MOCK_ONLY
+      gen_err = "native Metal engine disabled in MD_SERVE_MOCK_ONLY build";
+      gen_ok = false;
+#else
+      ChatFormatOptions fmt_opts;
+      fmt_opts.arch = active_arch;
+      fmt_opts.reasoning_effort = req.reasoning_effort;
+      fmt_opts.enable_thinking = req.enable_thinking;
+      fmt_opts.add_generation_prompt = true;
+
+      if (qwen4) {
+        FormattedChatPrompt prompt = qwen4->tokenizer().encode_chat_messages(req.messages, fmt_opts);
+        prompt_starts_in_think = prompt.prompt_starts_in_think;
+
+        Qwen4GenerateParams gp;
+        gp.max_tokens = req.max_tokens;
+        gp.temperature = req.temperature;
+        gp.top_k = req.top_k;
+        gp.top_p = req.top_p;
+        gp.repeat_penalty = req.repeat_penalty;
+        gp.seed = req.seed;
+        gp.checkpoint_pos = prompt.prefix_checkpoint_pos;
+        gp.reuse_prefix_cache = true;
+        gp.cancel_flag = cancel_flag.get();
+
+        const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        StageHeartbeat prefill_hb;
+        if (req.stream) {
+          send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", 0, prompt_tok_cnt));
+          prefill_hb.start(true, [&](int64_t ms) -> bool {
+            if (first_piece_seen.load(std::memory_order_acquire) ||
+                cancel_flag->load(std::memory_order_acquire)) {
+              return false;
+            }
+            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt));
+          });
+        }
+
+        Qwen4Stats qst;
+        gen_ok = qwen4->generate(
+            prompt.token_ids, gp,
+            [&](int32_t /*token_id*/, const std::string& text) -> bool {
+              return on_raw_piece(text);
+            },
+            qst, gen_err);
+        prefill_hb.stop();
+
+        const bool dflash_on = qst.dflash_enabled || qwen4->stats().dflash_enabled;
+        const bool mtp_on = qst.mtp_enabled || qwen4->stats().mtp_enabled;
+        stats.prompt_tokens = qst.prompt_tokens;
+        stats.cached_prefix_tokens = qst.cached_prefix_tokens;
+        stats.generated_tokens = qst.generated_tokens;
+        stats.prefill_ms = qst.prefill_ms;
+        stats.decode_ms = qst.decode_ms;
+        stats.ttft_ms = qst.ttft_ms;
+        stats.prefill_tps = qst.prefill_tps();
+        stats.decode_tps = qst.decode_tps();
+        stats.mtp_accept_rate = qst.mtp_accept_rate();
+        stats.dflash_enabled = dflash_on;
+        stats.spec_mode = compute_spec_mode(dflash_on, active_enable_ngram, mtp_on);
+        stats.mean_accept_len = qst.mean_accept_len();
+        stats.draft_accept_rate = qst.draft_accept_rate();
+        stats.dflash_drafted = qst.dflash_drafted;
+        stats.dflash_accepted = qst.dflash_accepted;
+        stats.ngram_drafted = qst.ngram_drafted;
+        stats.ngram_accepted = qst.ngram_accepted;
+        stats.cancelled = qst.cancelled;
+        stats.hit_max_tokens = (!hit_stop && !qst.cancelled && qst.generated_tokens >= req.max_tokens);
+      } else if (llm) {
+        FormattedChatPrompt prompt = llm->tokenizer().encode_chat_messages(req.messages, fmt_opts);
+        prompt_starts_in_think = prompt.prompt_starts_in_think;
+
+        LlmGenerateParams gp;
+        gp.max_tokens = req.max_tokens;
+        gp.temperature = req.temperature;
+        gp.top_k = req.top_k;
+        gp.top_p = req.top_p;
+        gp.repeat_penalty = req.repeat_penalty;
+        gp.seed = req.seed;
+        gp.cancel_flag = cancel_flag.get();
+
+        const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        StageHeartbeat prefill_hb;
+        if (req.stream) {
+          send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", 0, prompt_tok_cnt));
+          prefill_hb.start(true, [&](int64_t ms) -> bool {
+            if (first_piece_seen.load(std::memory_order_acquire) ||
+                cancel_flag->load(std::memory_order_acquire)) {
+              return false;
+            }
+            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt));
+          });
+        }
+
+        LlmStats lst;
+        gen_ok = llm->generate(
+            prompt.token_ids, gp,
+            [&](int32_t /*token_id*/, const std::string& text) -> bool {
+              return on_raw_piece(text);
+            },
+            lst, gen_err);
+        prefill_hb.stop();
+
+        stats.prompt_tokens = lst.prompt_tokens;
+        stats.cached_prefix_tokens = lst.cached_prefix_tokens;
+        stats.generated_tokens = lst.generated_tokens;
+        stats.prefill_ms = lst.prefill_ms;
+        stats.decode_ms = lst.decode_ms;
+        stats.ttft_ms = lst.ttft_ms;
+        stats.prefill_tps = lst.prefill_tps();
+        stats.decode_tps = lst.decode_tps();
+        stats.mtp_accept_rate = 0.0;
+        stats.dflash_enabled = false;
+        stats.spec_mode = "none";
+        stats.mean_accept_len = 0.0;
+        stats.draft_accept_rate = 0.0;
+        stats.cancelled = lst.cancelled;
+        stats.hit_max_tokens = (!hit_stop && !lst.cancelled && lst.generated_tokens >= req.max_tokens);
+      } else {
+        gen_err = "no model loaded";
+        gen_ok = false;
+      }
+#endif
+    }
+
+    // Record latest engine stats even on partial/cancelled runs if any work happened.
+    if (stats.prompt_tokens > 0 || stats.generated_tokens > 0) {
+      std::lock_guard<std::mutex> slk(status_mu);
+      status.last_stats.prompt_tokens = stats.prompt_tokens;
+      status.last_stats.cached_prefix_tokens = stats.cached_prefix_tokens;
+      status.last_stats.generated_tokens = stats.generated_tokens;
+      status.last_stats.prefill_ms = stats.prefill_ms;
+      status.last_stats.decode_ms = stats.decode_ms;
+      status.last_stats.ttft_ms = stats.ttft_ms;
+      status.last_stats.prefill_tps = stats.prefill_tps;
+      status.last_stats.decode_tps = stats.decode_tps;
+      status.last_stats.mtp_accept_rate = stats.mtp_accept_rate;
+      status.last_stats.mean_accept_len = stats.mean_accept_len;
+      status.last_stats.draft_accept_rate = stats.draft_accept_rate;
+      status.last_stats.dflash_drafted = stats.dflash_drafted;
+      status.last_stats.dflash_accepted = stats.dflash_accepted;
+      status.last_stats.ngram_drafted = stats.ngram_drafted;
+      status.last_stats.ngram_accepted = stats.ngram_accepted;
+      status.mean_accept_len = stats.mean_accept_len;
+      status.draft_accept_rate = stats.draft_accept_rate;
+      if (!stats.spec_mode.empty()) {
+        status.dflash_enabled = stats.dflash_enabled;
+        status.spec_mode = stats.spec_mode;
+      }
+    }
+
+    if (cancel_flag->load(std::memory_order_acquire) || stats.cancelled) {
+      return;
+    }
+
+    if (!gen_ok && !hit_stop) {
+      if (!req.stream) {
+        send_error_response(fd, 500, gen_err.empty() ? "generation failed" : gen_err,
+                            "server_error");
+      } else {
+        send_safe(build_sse_error_chunk(gen_err.empty() ? "generation failed" : gen_err));
+      }
+      return;
+    }
+
+    // Flush buffered partial tags / UTF-8 / stop-sequence suffix.
+    if (splitter) {
+      SplitDelta tail = splitter->flush();
+      if (!tail.reasoning.empty()) {
+        std::string r_u8 = utf8_reasoning.push(tail.reasoning);
+        if (!emit_reasoning(r_u8)) return;
+      }
+      if (!tail.content.empty() && !hit_stop) {
+        std::string c_u8 = utf8_content.push(tail.content);
+        emit_content(c_u8);
+      }
+    }
+    if (!emit_reasoning(utf8_reasoning.flush())) return;
+    if (!hit_stop) {
+      std::string c_rem = utf8_content.flush();
+      if (!c_rem.empty()) {
+        emit_content(c_rem);
+      }
+      std::string stop_rem = stop_filter.flush();
+      if (!stop_rem.empty()) {
+        if (req.stream) {
+          if (!send_safe(build_sse_delta_chunk(comp_id, created, req.model,
+                                               "content", stop_rem))) {
+            return;
+          }
+        } else {
+          full_content.append(stop_rem);
+        }
+      }
+    }
+
+    const std::string finish_reason =
+        (!hit_stop && (stats.hit_max_tokens || stats.generated_tokens >= req.max_tokens))
+            ? "length"
+            : "stop";
+
+    if (req.stream) {
+      if (!send_safe(build_sse_final_chunk(comp_id, created, req.model, finish_reason, stats,
+                                           req.include_usage))) {
+        return;
+      }
+      send_safe("data: [DONE]\n\n");
+      return;
+    }
+
+    json::Value msg = json::Value::object();
+    msg.set("role", json::Value::string("assistant"));
+    msg.set("content", json::Value::string(full_content));
+    if (!full_reasoning.empty()) {
+      msg.set("reasoning_content", json::Value::string(full_reasoning));
+    }
+
+    json::Value choice = json::Value::object();
+    choice.set("index", json::Value::integer(0));
+    choice.set("message", std::move(msg));
+    choice.set("finish_reason", json::Value::string(finish_reason));
+
+    json::Value choices = json::Value::array();
+    choices.arr.push_back(std::move(choice));
+
+    json::Value resp = json::Value::object();
+    resp.set("id", json::Value::string(comp_id));
+    resp.set("object", json::Value::string("chat.completion"));
+    resp.set("created", json::Value::integer(created));
+    resp.set("model", json::Value::string(req.model));
+    resp.set("choices", std::move(choices));
+    resp.set("usage", build_usage_json(stats));
+    resp.set("x_modeldock_native", build_native_ext_json(stats));
+
+    send_json_response(fd, 200, json::stringify(resp));
+  }
+};
+
+// ============================================================================
+// 7. ServeServer Public Wrappers
+// ============================================================================
+ServeServer::ServeServer(ServeConfig config) : impl_(new Impl(std::move(config))) {}
+
+ServeServer::~ServeServer() {
+  delete impl_;
+}
+
+bool ServeServer::start(std::string& err) {
+  return impl_->start(err);
+}
+
+void ServeServer::wait() {
+  impl_->wait();
+}
+
+void ServeServer::stop() {
+  impl_->stop();
+}
+
+int ServeServer::bound_port() const {
+  return impl_->bound_port;
+}
+
+std::string ServeServer::bound_host() const {
+  return impl_->bound_host;
+}
+
+bool ServeServer::load_model(const std::string& model, uint32_t max_seq_len, bool enable_mtp,
+                             std::string& err) {
+  std::lock_guard<std::mutex> lk(impl_->infer_mu);
+  {
+    std::lock_guard<std::mutex> slk(impl_->status_mu);
+    impl_->status.busy = true;
+  }
+  int http_status = 500;
+  bool ok = impl_->load_model_locked(model, max_seq_len, enable_mtp, http_status, err);
+  {
+    std::lock_guard<std::mutex> slk(impl_->status_mu);
+    impl_->status.busy = false;
+  }
+  return ok;
+}
+
+void ServeServer::unload_model() {
+  std::lock_guard<std::mutex> lk(impl_->infer_mu);
+  impl_->unload_locked();
+}
+
+EngineStatus ServeServer::status() const {
+  std::lock_guard<std::mutex> lk(impl_->status_mu);
+  return impl_->status;
+}
+
+}  // namespace mdock

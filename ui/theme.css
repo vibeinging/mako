@@ -1,0 +1,145 @@
+/* Generated from theme.tokens.json. Shared neutral baseline, scoped Web mapping; teal-candidate is not an approved brand. */
+
+[data-ui-theme="product-starter"] {
+  color-scheme: light;
+  --ui-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --ui-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --ui-font-size-body: 0.875rem;
+  --ui-font-size-input: 1rem;
+  --ui-font-size-caption: 0.75rem;
+  --ui-line-height-body: 1.6;
+  --ui-space-1: 0.25rem;
+  --ui-space-2: 0.5rem;
+  --ui-space-3: 0.75rem;
+  --ui-space-4: 1rem;
+  --ui-space-6: 1.5rem;
+  --ui-space-8: 2rem;
+  --ui-radius-control: 0.5rem;
+  --ui-radius-panel: 0.75rem;
+  --ui-radius-overlay: 1rem;
+  --ui-duration-fast: 140ms;
+  --ui-duration-base: 180ms;
+  --ui-duration-panel: 220ms;
+  --ui-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ui-outline-width: 2px;
+  --ui-outline-offset: 2px;
+  --ui-surface-canvas: #F5F6F7;
+  --ui-surface-panel: #FFFFFF;
+  --ui-surface-raised: #FFFFFF;
+  --ui-surface-subtle: #EBEEF1;
+  --ui-text-primary: #18222D;
+  --ui-text-secondary: #435364;
+  --ui-text-muted: #566678;
+  --ui-text-inverse: #FFFFFF;
+  --ui-border-subtle: #D5DCE3;
+  --ui-border-strong: #7A8998;
+  --ui-action-primary: #34485D;
+  --ui-action-hover: #283B4F;
+  --ui-action-active: #1E3042;
+  --ui-action-on-primary: #FFFFFF;
+  --ui-action-subtle: #EBEEF1;
+  --ui-action-selected: #DCE5ED;
+  --ui-action-on-subtle: #243B53;
+  --ui-focus-ring: #285E8E;
+  --ui-control-disabled-background: #E5E9EE;
+  --ui-control-disabled-text: #687785;
+  --ui-status-success-text: #16623F;
+  --ui-status-success-background: #EAF7EF;
+  --ui-status-success-border: #31815B;
+  --ui-status-warning-text: #805100;
+  --ui-status-warning-background: #FFF6DE;
+  --ui-status-warning-border: #A36B0A;
+  --ui-status-danger-text: #A22531;
+  --ui-status-danger-background: #FFF0F1;
+  --ui-status-danger-border: #BF4150;
+  --ui-status-info-text: #245B8F;
+  --ui-status-info-background: #ECF5FE;
+  --ui-status-info-border: #4079AE;
+  --ui-size-control: 2.5rem;
+  --ui-size-target: 2.5rem;
+  --ui-space-control-inline: 0.875rem;
+}
+
+[data-ui-theme="product-starter"][data-color-mode="dark"] {
+  color-scheme: dark;
+  --ui-surface-canvas: #11171E;
+  --ui-surface-panel: #18222C;
+  --ui-surface-raised: #202D39;
+  --ui-surface-subtle: #263440;
+  --ui-text-primary: #EDF2F7;
+  --ui-text-secondary: #C0CBD7;
+  --ui-text-muted: #A3B2C2;
+  --ui-text-inverse: #142231;
+  --ui-border-subtle: #3C4C5C;
+  --ui-border-strong: #7A8D9F;
+  --ui-action-primary: #C2D2E2;
+  --ui-action-hover: #D5E1EC;
+  --ui-action-active: #E6EDF4;
+  --ui-action-on-primary: #142231;
+  --ui-action-subtle: #293B4C;
+  --ui-action-selected: #344C63;
+  --ui-action-on-subtle: #DEEBF8;
+  --ui-focus-ring: #81B9EC;
+  --ui-control-disabled-background: #2A3643;
+  --ui-control-disabled-text: #8B9BAB;
+  --ui-status-success-text: #8AD4AC;
+  --ui-status-success-background: #193C2B;
+  --ui-status-success-border: #59A17B;
+  --ui-status-warning-text: #F1CE7C;
+  --ui-status-warning-background: #40331A;
+  --ui-status-warning-border: #C3A04D;
+  --ui-status-danger-text: #FFACB4;
+  --ui-status-danger-background: #452730;
+  --ui-status-danger-border: #D8828D;
+  --ui-status-info-text: #A1CCF5;
+  --ui-status-info-background: #20394F;
+  --ui-status-info-border: #729FC8;
+}
+
+[data-ui-theme="product-starter"][data-ui-brand="teal-candidate"] {
+  --ui-action-primary: #116A73;
+  --ui-action-hover: #0B5963;
+  --ui-action-active: #08464F;
+  --ui-action-on-primary: #FFFFFF;
+  --ui-action-subtle: #E5F3F2;
+  --ui-action-selected: #C7E5E3;
+  --ui-action-on-subtle: #13525A;
+  --ui-focus-ring: #167783;
+}
+
+[data-ui-theme="product-starter"][data-ui-brand="teal-candidate"][data-color-mode="dark"] {
+  --ui-action-primary: #79D0CD;
+  --ui-action-hover: #98DEDA;
+  --ui-action-active: #B3E9E5;
+  --ui-action-on-primary: #0E3035;
+  --ui-action-subtle: #173F45;
+  --ui-action-selected: #20565D;
+  --ui-action-on-subtle: #B9ECE7;
+  --ui-focus-ring: #7ADBD4;
+}
+
+[data-ui-theme="product-starter"][data-ui-density="comfortable"] {
+  --ui-size-control: 2.5rem;
+  --ui-size-target: 2.5rem;
+  --ui-space-control-inline: 0.875rem;
+}
+
+[data-ui-theme="product-starter"][data-ui-density="compact"] {
+  --ui-size-control: 2rem;
+  --ui-size-target: 2rem;
+  --ui-space-control-inline: 0.625rem;
+}
+
+[data-ui-theme="product-starter"][data-ui-density="touch"] {
+  --ui-size-control: 2.75rem;
+  --ui-size-target: 2.75rem;
+  --ui-space-control-inline: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-ui-theme="product-starter"] {
+    --ui-duration-fast: 0ms;
+    --ui-duration-base: 0ms;
+    --ui-duration-panel: 0ms;
+  }
+}

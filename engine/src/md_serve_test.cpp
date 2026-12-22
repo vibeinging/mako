@@ -1,0 +1,671 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "md_serve.h"
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+#define CHECK(cond, msg)                                                                \
+  do {                                                                                  \
+    if (!(cond)) {                                                                      \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));            \
+      ++g_failed;                                                                       \
+      return;                                                                           \
+    }                                                                                   \
+  } while (0)
+
+#define RUN_TEST(fn)                                          \
+  do {                                                        \
+    int before = g_failed;                                    \
+    fn();                                                     \
+    if (g_failed == before) {                                 \
+      ++g_passed;                                             \
+      std::printf("PASS: %s\n", #fn);                         \
+    } else {                                                  \
+      std::printf("FAIL: %s\n", #fn);                         \
+    }                                                         \
+  } while (0)
+
+// Simple blocking TCP helper for loopback tests.
+int connect_loopback(int port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool send_raw(int fd, const std::string& data) {
+  size_t off = 0;
+  while (off < data.size()) {
+    ssize_t n = ::send(fd, data.data() + off, data.size() - off, 0);
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+std::string recv_all(int fd) {
+  std::string out;
+  char buf[4096];
+  while (true) {
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n > 0) {
+      out.append(buf, static_cast<size_t>(n));
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+struct HttpResp {
+  int status = 0;
+  std::string headers;
+  std::string body;
+};
+
+HttpResp http_roundtrip(int port, const std::string& raw_request) {
+  HttpResp r;
+  int fd = connect_loopback(port);
+  if (fd < 0) return r;
+  if (!send_raw(fd, raw_request)) {
+    ::close(fd);
+    return r;
+  }
+  std::string raw = recv_all(fd);
+  ::close(fd);
+  size_t sep = raw.find("\r\n\r\n");
+  if (sep == std::string::npos) return r;
+  r.headers = raw.substr(0, sep);
+  r.body = raw.substr(sep + 4);
+  size_t sp1 = r.headers.find(' ');
+  if (sp1 != std::string::npos) {
+    r.status = std::atoi(r.headers.c_str() + sp1 + 1);
+  }
+  return r;
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: Dependency-Free JSON Parser & Writer
+// ----------------------------------------------------------------------------
+void test_json_parser_and_writer() {
+  using namespace mdock::json;
+  std::string err;
+  Value v;
+
+  const std::string sample =
+      R"({"str":"hello \"world\"\n\t\\","cn":"苹果统一内存","u_bmp":"\u4e2d\u6587","emoji":"\uD83D\uDE80","int":-42,"big":9007199254740991,"flt":3.14159,"sci":1.5e-3,"t":true,"f":false,"n":null,"arr":[1,"two",{"nested":true}]})";
+
+  CHECK(parse(sample, v, err), ("parse failed: " + err).c_str());
+  CHECK(v.is_object(), "root is object");
+  CHECK(v.get("str")->as_string() == "hello \"world\"\n\t\\", "escaped string");
+  CHECK(v.get("cn")->as_string() == "苹果统一内存", "UTF-8 Chinese preserved");
+  CHECK(v.get("u_bmp")->as_string() == "中文", "\\uXXXX BMP decoded to UTF-8");
+  CHECK(v.get("emoji")->as_string() == "\xF0\x9F\x9A\x80", "UTF-16 surrogate pair decoded to UTF-8 🚀");
+  CHECK(v.get("int")->as_int() == -42, "negative int");
+  CHECK(v.get("big")->as_int() == 9007199254740991LL, "64-bit int");
+  CHECK(v.get("flt")->as_double() > 3.14 && v.get("flt")->as_double() < 3.15, "double");
+  CHECK(v.get("sci")->as_double() > 0.0014 && v.get("sci")->as_double() < 0.0016, "scientific");
+  CHECK(v.get("t")->as_bool() == true, "bool true");
+  CHECK(v.get("f")->as_bool() == false, "bool false");
+  CHECK(v.get("n")->is_null(), "null");
+  CHECK(v.get("arr")->is_array() && v.get("arr")->arr.size() == 3, "nested array");
+  CHECK(v.get("arr")->arr[2].get("nested")->as_bool() == true, "nested object inside array");
+
+  // Round-trip serialization
+  std::string dumped = stringify(v);
+  Value v2;
+  CHECK(parse(dumped, v2, err), ("round-trip parse failed: " + err).c_str());
+  CHECK(v2.get("cn")->as_string() == "苹果统一内存", "round-trip Chinese");
+  CHECK(v2.get("emoji")->as_string() == "\xF0\x9F\x9A\x80", "round-trip emoji");
+  CHECK(v2.get("str")->as_string() == "hello \"world\"\n\t\\", "round-trip escapes");
+
+  // Control char escaping
+  std::string ctrl;
+  ctrl.push_back('\x01');
+  ctrl.push_back('\x1f');
+  CHECK(escape_string(ctrl) == "\\u0001\\u001f", "control chars escaped");
+
+  // Malformed JSON rejection
+  const char* bad_inputs[] = {
+      "",
+      "{",
+      R"({"a":1,})",
+      R"({"a":01})",
+      R"({"a":"unterminated)",
+      R"({"a":"\uD83D"})",           // unpaired high surrogate
+      R"({"a":"\uDE80"})",           // lone low surrogate
+      R"({"a":"\uD83D\u0041"})",     // invalid low surrogate
+      "{\"a\":\"raw\nnewline\"}",    // unescaped control char
+      R"({"a":1} trailing)",         // trailing garbage
+      "[1, 2, ]",
+  };
+  for (const char* bad : bad_inputs) {
+    Value tmp;
+    std::string berr;
+    CHECK(!parse(bad, tmp, berr), (std::string("should reject malformed JSON: ") + bad).c_str());
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: ThinkStreamSplitter
+// ----------------------------------------------------------------------------
+void test_think_splitter_starts_in_think_byte_by_byte() {
+  mdock::ThinkStreamSplitter sp(/*prompt_starts_in_think=*/true);
+  const std::string raw = "Let me check a < b and </thx> first.</think>\n\nFinal answer: 42!";
+
+  std::string reasoning;
+  std::string content;
+  for (char c : raw) {
+    auto d = sp.feed(std::string(1, c));
+    // Verify partial tag never leaked into reasoning or content mid-stream.
+    CHECK(d.reasoning.find("</think>") == std::string::npos, "no close tag in reasoning delta");
+    CHECK(d.content.find("</think>") == std::string::npos, "no close tag in content delta");
+    reasoning.append(d.reasoning);
+    content.append(d.content);
+  }
+  auto tail = sp.flush();
+  reasoning.append(tail.reasoning);
+  content.append(tail.content);
+
+  CHECK(reasoning == "Let me check a < b and </thx> first.",
+        ("unexpected reasoning: " + reasoning).c_str());
+  CHECK(content == "Final answer: 42!", ("unexpected content: " + content).c_str());
+}
+
+void test_think_splitter_pre_think_random_chunks() {
+  const std::string raw = "<think>Step 1: analyze <tag>.\nStep 2: verify.</think>\nHello 世界!";
+  std::mt19937 rng(12345);
+
+  for (int trial = 0; trial < 50; ++trial) {
+    mdock::ThinkStreamSplitter sp(/*prompt_starts_in_think=*/false);
+    std::string reasoning;
+    std::string content;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+      size_t step = (trial == 0) ? 1 : (1 + (rng() % 3));
+      std::string piece = raw.substr(pos, std::min(step, raw.size() - pos));
+      pos += piece.size();
+      auto d = sp.feed(piece);
+      reasoning.append(d.reasoning);
+      content.append(d.content);
+    }
+    auto tail = sp.flush();
+    reasoning.append(tail.reasoning);
+    content.append(tail.content);
+
+    CHECK(reasoning == "Step 1: analyze <tag>.\nStep 2: verify.",
+          ("trial reasoning mismatch: " + reasoning).c_str());
+    CHECK(content == "Hello 世界!", ("trial content mismatch: " + content).c_str());
+  }
+}
+
+void test_think_splitter_plain_text_with_angle_brackets() {
+  const std::string raw = "if (a < b && c < d) { return a < c; }";
+  // Single-byte feeding
+  {
+    mdock::ThinkStreamSplitter sp(/*prompt_starts_in_think=*/false);
+    std::string reasoning, content;
+    for (char c : raw) {
+      auto d = sp.feed(std::string(1, c));
+      reasoning.append(d.reasoning);
+      content.append(d.content);
+    }
+    auto tail = sp.flush();
+    reasoning.append(tail.reasoning);
+    content.append(tail.content);
+    CHECK(reasoning.empty(), "plain text must not emit reasoning");
+    CHECK(content == raw, ("plain text altered: " + content).c_str());
+  }
+  // Starts with '<' that is NOT '<think>'
+  {
+    mdock::ThinkStreamSplitter sp(/*prompt_starts_in_think=*/false);
+    std::string reasoning, content;
+    for (const char* chunk : {"<", "t", "h", "i", "s", ">", " ok"}) {
+      auto d = sp.feed(chunk);
+      reasoning.append(d.reasoning);
+      content.append(d.content);
+    }
+    auto tail = sp.flush();
+    reasoning.append(tail.reasoning);
+    content.append(tail.content);
+    CHECK(reasoning.empty(), "non-think tag must not emit reasoning");
+    CHECK(content == "<this> ok", ("non-think tag swallowed: " + content).c_str());
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: Bundle-Safe Path Resolution
+// ----------------------------------------------------------------------------
+void test_path_resolution() {
+  namespace fs = std::filesystem;
+  const std::string tmp_root =
+      "/tmp/md_serve_path_test_" + std::to_string(static_cast<int>(::getpid()));
+  fs::remove_all(tmp_root);
+
+  // Explicit shader dir
+  const fs::path explicit_shader = fs::path(tmp_root) / "custom_metal";
+  fs::create_directories(explicit_shader);
+  {
+    std::ofstream ofs(explicit_shader / "md_qwen4_kernels.metal");
+    ofs << "// stub\n";
+  }
+  std::string resolved_shader = mdock::resolve_shader_dir(explicit_shader.string());
+  CHECK(fs::exists(fs::path(resolved_shader) / "md_qwen4_kernels.metal"),
+        ("explicit shader dir resolution failed: " + resolved_shader).c_str());
+
+  // Workspace relative shader dir (when run from repo root)
+  if (fs::exists("./engine/metal/md_qwen4_kernels.metal")) {
+    std::string auto_shader = mdock::resolve_shader_dir("");
+    CHECK(fs::exists(fs::path(auto_shader) / "md_qwen4_kernels.metal"),
+          ("auto shader dir resolution failed: " + auto_shader).c_str());
+  }
+
+  // Cache dir creation with 0700 permissions
+  const fs::path custom_cache = fs::path(tmp_root) / "cache_a" / "metal";
+  std::string resolved_cache = mdock::resolve_cache_dir(custom_cache.string());
+  CHECK(fs::is_directory(resolved_cache), "cache dir created");
+  struct stat st {};
+  CHECK(::stat(resolved_cache.c_str(), &st) == 0, "stat cache dir");
+  CHECK((st.st_mode & 0777) == 0700, "cache dir permissions must be 0700");
+
+  // Default cache dir under $HOME/Library/Caches/ModelDock/metal
+  const char* home = std::getenv("HOME");
+  if (home && home[0] != '\0') {
+    std::string def_cache = mdock::resolve_cache_dir("");
+    CHECK(def_cache.find("/Library/Caches/ModelDock/metal") != std::string::npos,
+          ("unexpected default cache dir: " + def_cache).c_str());
+  }
+
+  fs::remove_all(tmp_root);
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: Live Loopback HTTP/SSE Server + Disconnect Cancellation
+// ----------------------------------------------------------------------------
+void test_loopback_http_sse_and_cancel() {
+  std::atomic<bool> saw_cancel{false};
+  std::atomic<int64_t> cancel_observed_ms{0};
+  std::atomic<bool> cancel_stream_started{false};
+
+  mdock::ServeConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;  // ephemeral free port
+  cfg.enable_page_warmer = false;
+
+  cfg.models_handler = []() {
+    std::vector<mdock::LocalModelInfo> list;
+    mdock::LocalModelInfo m1;
+    m1.id = "qwen4:35b-a3b-q4_K_M";
+    m1.name = "Qwen4-35B-A3B";
+    m1.arch = "qwen4exp";
+    m1.size_label = "35B-A3B";
+    m1.source = "ollama";
+    m1.size_bytes = 21000000000ULL;
+    m1.supported = true;
+    list.push_back(m1);
+
+    mdock::LocalModelInfo m2;
+    m2.id = "unsupported:1b";
+    m2.name = "Unsupported-1B";
+    m2.arch = "gemma99";
+    m2.size_label = "1B";
+    m2.source = "lmstudio";
+    m2.size_bytes = 1000000000ULL;
+    m2.supported = false;
+    list.push_back(m2);
+    return list;
+  };
+
+  cfg.chat_handler = [&](const mdock::ChatRequest& req,
+                         const std::atomic<bool>& cancel_flag,
+                         bool& out_prompt_starts_in_think,
+                         const std::function<bool(const std::string& piece)>& on_piece,
+                         mdock::ChatCompletionStats& out_stats,
+                         std::string& /*err*/) -> bool {
+    out_stats.prompt_tokens = 24;
+    out_stats.cached_prefix_tokens = 12;
+    out_stats.prefill_ms = 50.0;
+    out_stats.decode_ms = 120.0;
+    out_stats.ttft_ms = 52.0;
+    out_stats.prefill_tps = 240.0;
+    out_stats.decode_tps = 95.5;
+    out_stats.mtp_accept_rate = 68.5;
+
+    if (req.model == "cancel-test-model") {
+      out_prompt_starts_in_think = false;
+      on_piece("first ");
+      on_piece("chunk ");
+      cancel_stream_started.store(true, std::memory_order_release);
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (cancel_flag.load(std::memory_order_acquire)) {
+          auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+          cancel_observed_ms.store(now_ms, std::memory_order_release);
+          saw_cancel.store(true, std::memory_order_release);
+          out_stats.cancelled = true;
+          return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      return true;
+    }
+
+    if (req.model == "qwen4:mock-think") {
+      out_prompt_starts_in_think = true;
+      // Split </think> byte-by-byte across pieces to verify live SSE zero-leakage.
+      const std::vector<std::string> pieces = {
+          "thinking ", "step 1", "<", "/", "t", "h", "i", "n", "k", ">", "\n",
+          "Hello ", "世界", " STOP_HERE ignored tail"};
+      uint32_t gen = 0;
+      for (const auto& p : pieces) {
+        if (cancel_flag.load(std::memory_order_acquire)) {
+          out_stats.cancelled = true;
+          return true;
+        }
+        ++gen;
+        if (!on_piece(p)) break;
+      }
+      out_stats.generated_tokens = gen;
+      return true;
+    }
+
+    out_prompt_starts_in_think = false;
+    on_piece("echo:" + (req.messages.empty() ? "" : req.messages.back().content));
+    out_stats.generated_tokens = 3;
+    return true;
+  };
+
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), ("server start failed: " + err).c_str());
+  const int port = server.bound_port();
+  CHECK(port > 0, "ephemeral bound port > 0");
+
+  // 4a. GET /health
+  {
+    auto r = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK(r.status == 200, "GET /health -> 200");
+    mdock::json::Value j;
+    CHECK(mdock::json::parse(r.body, j, err), "health valid JSON");
+    CHECK(j.get("ok")->as_bool() == true, "health ok == true");
+    CHECK(j.get("engine")->as_string() == "modeldock-native-metal", "engine name");
+    CHECK(j.get("memory_pressure")->as_string() == "normal", "memory_pressure normal");
+    CHECK(j.get("last_stats") && j.get("last_stats")->is_object(), "last_stats object present");
+  }
+
+  // 4b. GET /v1/models
+  {
+    auto r = http_roundtrip(port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK(r.status == 200, "GET /v1/models -> 200");
+    mdock::json::Value j;
+    CHECK(mdock::json::parse(r.body, j, err), "models valid JSON");
+    CHECK(j.get("object")->as_string() == "list", "object == list");
+    CHECK(j.get("data")->arr.size() == 1, "only supported model in data");
+    CHECK(j.get("all_local")->arr.size() == 2, "all models in all_local");
+    CHECK(j.get("data")->arr[0].get("owned_by")->as_string() == "modeldock-native", "owned_by");
+  }
+
+  // 4c. POST /v1/chat/completions streaming SSE (reasoning + content + usage + x_modeldock_native + [DONE])
+  {
+    const std::string body =
+        R"({"model":"qwen4:mock-think","stream":true,"stop":" STOP_HERE","messages":[{"role":"user","content":"hi"}]})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 200, "streaming chat -> 200");
+    CHECK(r.headers.find("text/event-stream") != std::string::npos, "SSE content-type");
+
+    // Parse all SSE data lines
+    std::string agg_reasoning;
+    std::string agg_content;
+    bool saw_role = false;
+    bool saw_usage = false;
+    bool saw_ext = false;
+    bool saw_done = false;
+    std::string finish_reason;
+
+    size_t pos = 0;
+    while (pos < r.body.size()) {
+      size_t nl = r.body.find('\n', pos);
+      std::string line = (nl == std::string::npos) ? r.body.substr(pos) : r.body.substr(pos, nl - pos);
+      pos = (nl == std::string::npos) ? r.body.size() : nl + 1;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.rfind("data: ", 0) != 0) continue;
+      std::string payload = line.substr(6);
+      if (payload == "[DONE]") {
+        saw_done = true;
+        continue;
+      }
+      mdock::json::Value chunk;
+      CHECK(mdock::json::parse(payload, chunk, err), ("SSE chunk invalid JSON: " + payload).c_str());
+      if (const auto* chs = chunk.get("choices"); chs && chs->is_array() && !chs->arr.empty()) {
+        const auto& c0 = chs->arr[0];
+        if (const auto* d = c0.get("delta"); d && d->is_object()) {
+          if (const auto* role = d->get("role"); role && role->as_string() == "assistant") {
+            saw_role = true;
+          }
+          if (const auto* rc = d->get("reasoning_content"); rc && rc->is_string()) {
+            agg_reasoning.append(rc->s);
+          }
+          if (const auto* ct = d->get("content"); ct && ct->is_string()) {
+            agg_content.append(ct->s);
+          }
+        }
+        if (const auto* fr = c0.get("finish_reason"); fr && fr->is_string()) {
+          finish_reason = fr->s;
+        }
+      }
+      if (const auto* u = chunk.get("usage"); u && u->is_object()) {
+        saw_usage = (u->get("prompt_tokens")->as_int() == 24 &&
+                     u->get("prompt_tokens_details")->get("cached_tokens")->as_int() == 12);
+      }
+      if (const auto* x = chunk.get("x_modeldock_native"); x && x->is_object()) {
+        saw_ext = (x->get("decode_tps")->as_double() > 95.0 &&
+                   x->get("mtp_accept_rate")->as_double() > 68.0);
+      }
+    }
+
+    CHECK(saw_role, "SSE emitted initial assistant role chunk");
+    CHECK(agg_reasoning == "thinking step 1", ("SSE reasoning mismatch: " + agg_reasoning).c_str());
+    CHECK(agg_content == "Hello 世界", ("SSE content/stop mismatch: " + agg_content).c_str());
+    CHECK(finish_reason == "stop", "SSE finish_reason == stop");
+    CHECK(saw_usage, "SSE final chunk includes usage + cached_tokens");
+    CHECK(saw_ext, "SSE final chunk includes x_modeldock_native");
+    CHECK(saw_done, "SSE ends with [DONE]");
+  }
+
+  // 4d. GET /v1/engine/status verifies last_stats updated
+  {
+    auto r = http_roundtrip(port, "GET /v1/engine/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK(r.status == 200, "GET /v1/engine/status -> 200");
+    mdock::json::Value j;
+    CHECK(mdock::json::parse(r.body, j, err), "status valid JSON");
+    CHECK(j.get("last_stats")->get("cached_prefix_tokens")->as_int() == 12, "last_stats updated");
+    CHECK(j.get("last_stats")->get("decode_tps")->as_double() > 95.0, "last_stats decode_tps");
+  }
+
+  // 4e. Non-streaming JSON with content parts array + chunked transfer-encoding
+  {
+    const std::string body =
+        R"({"model":"qwen4:mock-think","stream":false,"stop":[" STOP_HERE"],"messages":[{"role":"user","content":[{"type":"text","text":"part1 "},{"type":"text","text":"part2"}]}]})";
+    // Send body using Transfer-Encoding: chunked split into 2 chunks
+    const size_t mid = body.size() / 2;
+    char h1[32], h2[32];
+    std::snprintf(h1, sizeof(h1), "%zx\r\n", mid);
+    std::snprintf(h2, sizeof(h2), "%zx\r\n", body.size() - mid);
+    std::string req =
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n" +
+        std::string(h1) + body.substr(0, mid) + "\r\n" +
+        std::string(h2) + body.substr(mid) + "\r\n0\r\n\r\n";
+
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 200, "non-streaming chunked chat -> 200");
+    mdock::json::Value j;
+    CHECK(mdock::json::parse(r.body, j, err), "non-streaming response valid JSON");
+    CHECK(j.get("object")->as_string() == "chat.completion", "object == chat.completion");
+    const auto& msg = j.get("choices")->arr[0].get("message");
+    CHECK(msg->get("content")->as_string() == "Hello 世界", "non-stream content");
+    CHECK(msg->get("reasoning_content")->as_string() == "thinking step 1", "non-stream reasoning");
+    CHECK(j.get("usage")->get("prompt_tokens")->as_int() == 24, "non-stream usage");
+    CHECK(j.get("x_modeldock_native")->get("cached_prefix_tokens")->as_int() == 12, "non-stream ext");
+  }
+
+  // 4f. Malformed JSON -> 400 error JSON
+  {
+    const std::string bad = "{not valid json";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Length: " + std::to_string(bad.size()) + "\r\n\r\n" + bad;
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 400, "malformed JSON -> 400");
+    mdock::json::Value j;
+    CHECK(mdock::json::parse(r.body, j, err), "400 error valid JSON");
+    CHECK(j.get("error") && j.get("error")->get("type")->as_string() == "invalid_request_error",
+          "400 error.type == invalid_request_error");
+  }
+
+  // 4g. Client disconnect mid-stream -> cancel_flag flips true in <100ms, server survives SIGPIPE
+  {
+    int fd = connect_loopback(port);
+    CHECK(fd >= 0, "connect for cancel test");
+    const std::string body =
+        R"({"model":"cancel-test-model","stream":true,"messages":[{"role":"user","content":"go"}]})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    CHECK(send_raw(fd, req), "send cancel-test request");
+
+    // Wait until server has started streaming chunks
+    char buf[1024];
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    CHECK(n > 0, "received initial SSE bytes before disconnect");
+    auto wait_start = std::chrono::steady_clock::now();
+    while (!cancel_stream_started.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() - wait_start < std::chrono::milliseconds(500)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    // Abruptly close client socket mid-stream!
+    auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    ::close(fd);
+
+    // Wait for mock handler to observe cancel_flag
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!saw_cancel.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(saw_cancel.load(std::memory_order_acquire), "mock handler observed cancel_flag == true");
+    int64_t latency_ms = cancel_observed_ms.load(std::memory_order_acquire) - close_ms;
+    std::printf("  [info] client disconnect cancel latency = %lld ms\n",
+                static_cast<long long>(latency_ms));
+    CHECK(latency_ms < 100, "cancel latency must be < 100 ms");
+
+    // Verify server is still healthy after abrupt client disconnect (no SIGPIPE crash)
+    auto r = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK(r.status == 200, "server still alive and healthy after client disconnect");
+  }
+
+  server.stop();
+}
+
+void test_think_splitter_qwen4_special_close_tag() {
+  mdock::ThinkStreamSplitter sp(/*prompt_starts_in_think=*/true);
+  const std::vector<std::string> pieces = {
+      "The user greeted me.",
+      "</think>",
+      "\n\n你好！很高兴见到你",
+  };
+  std::string reasoning;
+  std::string content;
+  for (const auto& p : pieces) {
+    auto d = sp.feed(p);
+    reasoning.append(d.reasoning);
+    content.append(d.content);
+  }
+  auto tail = sp.flush();
+  reasoning.append(tail.reasoning);
+  content.append(tail.content);
+  CHECK(reasoning == "The user greeted me.", ("unexpected reasoning: " + reasoning).c_str());
+  CHECK(content == "你好！很高兴见到你", ("unexpected content: " + content).c_str());
+}
+
+void test_sse_error_propagation_mid_stream() {
+  mdock::ServeConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.enable_page_warmer = false;
+  cfg.chat_handler = [](const mdock::ChatRequest& /*req*/,
+                        const std::atomic<bool>& /*cancel*/,
+                        bool& out_in_think,
+                        const std::function<bool(const std::string&)>& /*on_piece*/,
+                        mdock::ChatCompletionStats& /*stats*/,
+                        std::string& err) -> bool {
+    out_in_think = false;
+    err = "simulated mid-stream native failure";
+    return false;
+  };
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), ("server start failed: " + err).c_str());
+  const int port = server.bound_port();
+
+  const std::string body =
+      R"({"model":"mock-fail","stream":true,"messages":[{"role":"user","content":"hi"}]})";
+  std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\n\r\n" + body;
+  auto r = http_roundtrip(port, req);
+  CHECK(r.status == 200, "SSE error stream returns 200 headers");
+  CHECK(r.body.find("simulated mid-stream native failure") != std::string::npos,
+        "SSE stream emits structured error payload");
+  CHECK(r.body.find("data: [DONE]") != std::string::npos,
+        "SSE error stream closes cleanly with [DONE]");
+  server.stop();
+}
+
+}  // namespace
+
+int main() {
+  RUN_TEST(test_json_parser_and_writer);
+  RUN_TEST(test_think_splitter_starts_in_think_byte_by_byte);
+  RUN_TEST(test_think_splitter_pre_think_random_chunks);
+  RUN_TEST(test_think_splitter_plain_text_with_angle_brackets);
+  RUN_TEST(test_think_splitter_qwen4_special_close_tag);
+  RUN_TEST(test_path_resolution);
+  RUN_TEST(test_loopback_http_sse_and_cancel);
+  RUN_TEST(test_sse_error_propagation_mid_stream);
+
+  std::printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
+  return g_failed == 0 ? 0 : 1;
+}
