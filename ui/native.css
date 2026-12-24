@@ -109,3 +109,53 @@
     display: none;
   }
 }
+
+.native-resident-card { flex-wrap: wrap; }
+.native-memory {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ui-text-muted);
+}
+.native-resident-card .native-memory { flex-basis: 100%; }
+.account-card .native-memory { margin-top: 12px; }
+.native-memory select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 27px;
+  padding: 3px 6px;
+  font-size: 12px;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: 6px;
+  background: var(--ui-surface-panel);
+  color: var(--ui-text-primary);
+}
+.native-memory small { font-size: 11px; white-space: nowrap; }
+.native-slim.button {
+  border-radius: 14px;
+  background: var(--ui-surface-canvas);
+  color: var(--ui-text-secondary);
+  font-size: 11.5px;
+}
+.native-slim.button:hover:not(:disabled) { background: var(--ui-action-subtle); }
+.model-cell .native-slim { margin-top: 6px; }
+.native-slim-dialog .dialog-fields { overflow-wrap: anywhere; }
+.native-slim-dialog table {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  margin: 16px 0;
+  font-variant-numeric: tabular-nums;
+}
+.native-slim-dialog :is(th, td) {
+  padding: 9px 4px;
+  text-align: right;
+  white-space: normal;
+  font-size: 12px;
+}
+.native-slim-dialog th:first-child { text-align: left; }
+.native-slim-dialog p { font-size: 12px; color: var(--ui-text-secondary); line-height: 1.6; }
+.native-slim-dialog progress { width: 100%; accent-color: var(--ui-text-primary); }
+.native-slim-dialog [hidden] { display: none; }

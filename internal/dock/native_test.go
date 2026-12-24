@@ -643,6 +643,10 @@ func TestNativeAuthAndCredentialIsolation(t *testing.T) {
 		{"POST", "/api/native/bootstrap", `{}`},
 		{"POST", "/api/native/load", `{"model":"qwen3.5-35b-a3b"}`},
 		{"POST", "/api/native/unload", `{}`},
+		{"POST", "/api/native/autopilot", `{"memory_mode":"auto"}`},
+		{"POST", "/api/native/prune", `{"model":"local"}`},
+		{"GET", "/api/native/prune", ""},
+		{"DELETE", "/api/native/prune", ""},
 	}
 	for _, ep := range nativeEndpoints {
 		// No token -> 401
@@ -1003,5 +1007,145 @@ func TestNativeTransportColdLoadTimeoutAndForwardingInvariants(t *testing.T) {
 	}
 	if _, acct, key, err := reopened.Resolve(alias); err != nil || acct.PresetID != nativePresetID || key != "local" {
 		t.Fatalf("restart persistence check failed: acct=%+v key=%q err=%v", acct, key, err)
+	}
+}
+
+func TestNativeAutopilotAndPrune(t *testing.T) {
+	var mu sync.Mutex
+	job := NativePruneJob{State: "idle"}
+	status := NativeEngineStatus{MemoryMode: "budget", MemoryBudgetBytes: 12 << 30,
+		ExpertCache: NativeExpertCacheStatus{Active: true, ExpertHitRate: .98},
+		Slim:        NativeSlimStatus{Ready: true, ObservedTokens: 18000, ModelFingerprint: "abc"}}
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Api-Key") != "" {
+			t.Error("client credentials reached engine")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		var in map[string]any
+		if r.Method == "POST" {
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+			}
+		} else if r.ContentLength != 0 {
+			t.Error("unexpected request body")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /health":
+			w.WriteHeader(200)
+		case "POST /v1/engine/autopilot":
+			if in["memory_mode"] != "budget" || in["memory_budget_bytes"] != float64(12<<30) || in["reload_if_loaded"] != true || len(in) != 3 {
+				t.Error("wrong autopilot settings")
+			}
+			jsonOut(w, 200, status)
+		case "POST /v1/engine/load":
+			if in["memory_mode"] != "auto" || in["memory_budget_bytes"] != float64(0) || in["enable_expert_profile"] != false {
+				t.Error("lost explicit load settings")
+			}
+			jsonOut(w, 200, status)
+		case "GET /v1/engine/status":
+			jsonOut(w, 200, status)
+		case "POST /v1/engine/prune":
+			if job.State == "running" {
+				problem(w, 409, "正在生成")
+				return
+			}
+			if in["model"] != "source" || in["keep_ratio"] != .5 || in["external_ple"] != false || in["output_name"] != "small" {
+				t.Error("wrong prune settings")
+			}
+			job = NativePruneJob{ID: "prune-1", State: "running", SourceModel: "source", Stage: "planning", Progress: .1}
+			jsonOut(w, 202, job)
+		case "GET /v1/engine/prune/status":
+			if job.State == "running" {
+				job.Progress = .6
+			}
+			jsonOut(w, 200, job)
+		case "DELETE /v1/engine/prune":
+			job.State = "cancelled"
+			jsonOut(w, 200, job)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer engine.Close()
+	s, ts, _ := nativeFixture(t, engine.URL)
+	call := func(method, path, body string, code int, out any) {
+		t.Helper()
+		resp := apiRequest(t, ts, method, "/api/native/"+path, s.Token, body)
+		defer resp.Body.Close()
+		if resp.StatusCode != code {
+			t.Fatalf("%s %s got %d, want %d", method, path, resp.StatusCode, code)
+		}
+		if out != nil {
+			if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	call("POST", "autopilot", `{"memory_mode":"bad"}`, 400, nil)
+	call("POST", "prune", `{"model":"source","keep_ratio":0}`, 400, nil)
+	call("POST", "load", `{"model":"source","memory_mode":"auto","memory_budget_bytes":0,"enable_expert_profile":false}`, 200, nil)
+	var st NativeEngineStatus
+	call("POST", "autopilot", `{"memory_mode":"budget","memory_budget_bytes":12884901888,"reload_if_loaded":true,"extra":1}`, 200, &st)
+	var result struct {
+		Status NativeEngineStatus `json:"status"`
+	}
+	call("GET", "status?models=0", "", 200, &result)
+	if st != status || result.Status != status {
+		t.Fatal("engine status lost fields")
+	}
+	var got NativePruneJob
+	const start = `{"model":"source","external_ple":false,"output_name":"small"}`
+	call("POST", "prune", start, 202, &got)
+	if got.State != "running" || got.Progress != .1 {
+		t.Fatal("start failed")
+	}
+	call("POST", "prune", start, 409, nil)
+	call("GET", "prune", "", 200, &got)
+	if got.Progress != .6 {
+		t.Fatal("progress lost")
+	}
+	call("DELETE", "prune", "", 200, &got)
+	if got.State != "cancelled" {
+		t.Fatal("cancel failed")
+	}
+	call("GET", "prune", "", 200, &got)
+	call("POST", "prune", start, 202, &got)
+	mu.Lock()
+	job.State = "done"
+	mu.Unlock()
+	call("GET", "prune", "", 200, &got)
+	if len(s.Store.Snapshot().Accounts) != 0 {
+		t.Fatal("imported incomplete job")
+	}
+	mu.Lock()
+	job.OutputModelID = "source:slim"
+	mu.Unlock()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest("GET", ts.URL+"/api/native/prune", nil)
+			req.Header.Set("Authorization", "Bearer "+s.Token)
+			req.Header.Set("Cookie", "test=local")
+			req.Header.Set("X-Api-Key", "test")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			var done NativePruneJob
+			if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&done) != nil || done.OutputModelID != "source:slim" {
+				t.Error("completed job not returned")
+			}
+		}()
+	}
+	wg.Wait()
+	snap := s.Store.Snapshot()
+	if len(snap.Accounts) != 1 || len(snap.Routes) != 1 || snap.Routes[0].AccountID != snap.Accounts[0].ID || snap.Routes[0].Model != "source:slim" || !snap.Routes[0].Enabled {
+		t.Fatal("expected one enabled slim route on one native account")
 	}
 }

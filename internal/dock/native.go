@@ -47,23 +47,66 @@ type NativeStats struct {
 	NgramAccepted      int64   `json:"ngram_accepted,omitempty"`
 }
 
+type NativeExpertCacheStatus struct {
+	Active          bool    `json:"active"`
+	CapacityBytes   uint64  `json:"capacity_bytes"`
+	ResidentBytes   uint64  `json:"resident_bytes"`
+	ExpertHitRate   float64 `json:"expert_hit_rate"`
+	LayerHitRate    float64 `json:"layer_hit_rate"`
+	LayerTraps      uint64  `json:"layer_traps"`
+	SSDReadBytes    uint64  `json:"ssd_read_bytes"`
+	NVMEMirrorBytes uint64  `json:"nvme_mirror_bytes"`
+	IOWaitMS        float64 `json:"io_wait_ms"`
+}
+
+type NativeSlimStatus struct {
+	Ready                  bool    `json:"ready"`
+	ObservedTokens         uint64  `json:"observed_tokens"`
+	MinRequiredTokens      uint64  `json:"min_required_tokens"`
+	RetainedCoverage       float64 `json:"retained_coverage"`
+	CurrentGPUBytes        uint64  `json:"current_gpu_bytes"`
+	EstSlimGPUBytes        uint64  `json:"est_slim_gpu_bytes"`
+	EstStandaloneFileBytes uint64  `json:"est_standalone_file_bytes"`
+	EstExtPLEFileBytes     uint64  `json:"est_ext_ple_file_bytes"`
+	ModelFingerprint       string  `json:"model_fingerprint"`
+}
+
+type NativePruneJob struct {
+	ID            string  `json:"id"`
+	State         string  `json:"state"`
+	Stage         string  `json:"stage"`
+	Progress      float64 `json:"progress"`
+	SourceModel   string  `json:"source_model"`
+	OutputPath    string  `json:"output_path"`
+	OutputModelID string  `json:"output_model_id"`
+	OrigGPUBytes  uint64  `json:"orig_gpu_bytes"`
+	EstGPUBytes   uint64  `json:"est_gpu_bytes"`
+	EstFileBytes  uint64  `json:"est_file_bytes"`
+	ExternalPLE   bool    `json:"external_ple"`
+	Error         string  `json:"error"`
+}
+
 // NativeEngineStatus mirrors GET /health & GET /v1/engine/status from md_serve.
 type NativeEngineStatus struct {
-	OK              bool        `json:"ok"`
-	Engine          string      `json:"engine"`
-	LoadedModel     string      `json:"loaded_model"`
-	Arch            string      `json:"arch"`
-	Busy            bool        `json:"busy"`
-	MTPEnabled      bool        `json:"mtp_enabled"`
-	DFlashEnabled   bool        `json:"dflash_enabled"`
-	SpecMode        string      `json:"spec_mode"`
-	MeanAcceptLen   float64     `json:"mean_accept_len"`
-	DraftAcceptRate float64     `json:"draft_accept_rate"`
-	MemoryPressure  string      `json:"memory_pressure"`
-	GPUBytes        int64       `json:"gpu_bytes"`
-	CPUMmapBytes    int64       `json:"cpu_mmap_bytes"`
-	StateKVBytes    int64       `json:"state_kv_bytes"`
-	LastStats       NativeStats `json:"last_stats"`
+	MemoryMode        string                  `json:"memory_mode"`
+	MemoryBudgetBytes uint64                  `json:"memory_budget_bytes"`
+	ExpertCache       NativeExpertCacheStatus `json:"expert_cache"`
+	Slim              NativeSlimStatus        `json:"slim"`
+	OK                bool                    `json:"ok"`
+	Engine            string                  `json:"engine"`
+	LoadedModel       string                  `json:"loaded_model"`
+	Arch              string                  `json:"arch"`
+	Busy              bool                    `json:"busy"`
+	MTPEnabled        bool                    `json:"mtp_enabled"`
+	DFlashEnabled     bool                    `json:"dflash_enabled"`
+	SpecMode          string                  `json:"spec_mode"`
+	MeanAcceptLen     float64                 `json:"mean_accept_len"`
+	DraftAcceptRate   float64                 `json:"draft_accept_rate"`
+	MemoryPressure    string                  `json:"memory_pressure"`
+	GPUBytes          int64                   `json:"gpu_bytes"`
+	CPUMmapBytes      int64                   `json:"cpu_mmap_bytes"`
+	StateKVBytes      int64                   `json:"state_kv_bytes"`
+	LastStats         NativeStats             `json:"last_stats"`
 }
 
 // NativeModelInfo mirrors entries returned by md_serve GET /v1/models.
@@ -88,6 +131,7 @@ type nativeModelsResponse struct {
 // NativeManager supervises the local md_serve Metal engine subprocess and
 // exposes control-plane helpers for status, bootstrap, load, and unload.
 type NativeManager struct {
+	accountMu  sync.Mutex
 	mu         sync.Mutex
 	baseURL    string
 	binaryPath string
@@ -423,6 +467,27 @@ func (s *Server) handleNativeAPI(w http.ResponseWriter, r *http.Request, sub str
 		return
 	}
 	switch {
+	case sub == "autopilot" && r.Method == "POST":
+		var in struct {
+			MemoryMode        string `json:"memory_mode"`
+			MemoryBudgetBytes uint64 `json:"memory_budget_bytes"`
+			ReloadIfLoaded    bool   `json:"reload_if_loaded"`
+		}
+		if err := decode(w, r, &in); err != nil {
+			problem(w, 400, err.Error())
+			return
+		}
+		if in.MemoryMode != "auto" && in.MemoryMode != "full" && in.MemoryMode != "budget" {
+			problem(w, 400, "请选择有效的内存模式")
+			return
+		}
+		if err := s.Native.EnsureRunning(r.Context()); err != nil {
+			problem(w, 502, err.Error())
+			return
+		}
+		s.forwardNativeControl(w, r, "/v1/engine/autopilot", in, nativeLoadHeaderTimeout)
+	case sub == "prune" && (r.Method == "POST" || r.Method == "GET" || r.Method == "DELETE"):
+		s.handleNativePrune(w, r)
 	case sub == "status" && r.Method == "GET":
 		s.handleNativeStatus(w, r)
 	case sub == "bootstrap" && r.Method == "POST":
@@ -434,6 +499,56 @@ func (s *Server) handleNativeAPI(w http.ResponseWriter, r *http.Request, sub str
 	default:
 		problem(w, 404, "接口不存在")
 	}
+}
+
+func (s *Server) handleNativePrune(w http.ResponseWriter, r *http.Request) {
+	endpoint := "/v1/engine/prune"
+	var payload any
+	if r.Method == "GET" {
+		endpoint += "/status"
+	} else if r.Method == "POST" {
+		in := struct {
+			Model       string  `json:"model"`
+			KeepRatio   float64 `json:"keep_ratio"`
+			ExternalPLE bool    `json:"external_ple"`
+			OutputName  string  `json:"output_name"`
+		}{KeepRatio: 0.5, ExternalPLE: true}
+		if err := decode(w, r, &in); err != nil {
+			problem(w, 400, err.Error())
+			return
+		}
+		in.Model = strings.TrimSpace(in.Model)
+		if !validModelID(in.Model) || in.KeepRatio <= 0 || in.KeepRatio >= 1 {
+			problem(w, 400, "请指定本机模型和有效的保留比例")
+			return
+		}
+		payload = in
+	}
+	if err := s.Native.EnsureRunning(r.Context()); err != nil {
+		problem(w, 502, err.Error())
+		return
+	}
+	s.forwardNativeControl(w, r, endpoint, payload, 15*time.Second)
+}
+
+func (s *Server) importCompletedPrune(body []byte) error {
+	var job NativePruneJob
+	if err := json.Unmarshal(body, &job); err != nil || job.State == "" {
+		return errors.New("无法读取精简进度")
+	}
+	id := strings.TrimSpace(job.OutputModelID)
+	if job.State != "done" || id == "" {
+		return nil
+	}
+	if !validModelID(id) {
+		return errors.New("精简版模型 ID 无效")
+	}
+	acct, err := s.ensureNativeAccount()
+	if err != nil {
+		return err
+	}
+	_, _, err = s.Store.ImportModels(acct.ID, []ModelChoice{{ID: id, Name: id}})
+	return err
 }
 
 func (s *Server) handleNativeStatus(w http.ResponseWriter, r *http.Request) {
@@ -493,6 +608,20 @@ func (s *Server) handleNativeStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Serialize first-time account creation across bootstrap and concurrent job polls.
+// Store.ImportModels separately checks route uniqueness under its own lock.
+func (s *Server) ensureNativeAccount() (Account, error) {
+	s.Native.accountMu.Lock()
+	defer s.Native.accountMu.Unlock()
+	if acct, ok := s.findNativeAccount(); ok {
+		return acct, nil
+	}
+	return s.Store.SaveAccount(Account{
+		PresetID: nativePresetID, Provider: nativeProviderName, Name: nativeAccountName,
+		Slug: nativeAccountSlug, BaseURL: s.Native.BaseURL() + "/v1", Protocol: "openai", Enabled: true,
+	}, "local")
+}
+
 func (s *Server) handleNativeBootstrap(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Models []string `json:"models"`
@@ -515,22 +644,10 @@ func (s *Server) handleNativeBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	acct, exists := s.findNativeAccount()
-	if !exists {
-		created, err := s.Store.SaveAccount(Account{
-			PresetID: nativePresetID,
-			Provider: nativeProviderName,
-			Name:     nativeAccountName,
-			Slug:     nativeAccountSlug,
-			BaseURL:  s.Native.BaseURL() + "/v1",
-			Protocol: "openai",
-			Enabled:  true,
-		}, "local")
-		if err != nil {
-			problem(w, 400, err.Error())
-			return
-		}
-		acct = created
+	acct, err := s.ensureNativeAccount()
+	if err != nil {
+		problem(w, 400, err.Error())
+		return
 	}
 
 	discovered, err := s.Native.fetchModels(r.Context())
@@ -610,9 +727,12 @@ func (s *Server) handleNativeBootstrap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Model     string `json:"model"`
-		MaxSeqLen int    `json:"max_seq_len,omitempty"`
-		EnableMTP *bool  `json:"enable_mtp,omitempty"`
+		Model               string  `json:"model"`
+		MemoryMode          string  `json:"memory_mode"`
+		MemoryBudgetBytes   *uint64 `json:"memory_budget_bytes"`
+		EnableExpertProfile *bool   `json:"enable_expert_profile"`
+		MaxSeqLen           int     `json:"max_seq_len,omitempty"`
+		EnableMTP           *bool   `json:"enable_mtp,omitempty"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		problem(w, 400, err.Error())
@@ -628,6 +748,15 @@ func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := map[string]any{"model": in.Model}
+	if in.MemoryMode != "" {
+		payload["memory_mode"] = in.MemoryMode
+	}
+	if in.MemoryBudgetBytes != nil {
+		payload["memory_budget_bytes"] = *in.MemoryBudgetBytes
+	}
+	if in.EnableExpertProfile != nil {
+		payload["enable_expert_profile"] = *in.EnableExpertProfile
+	}
 	if in.MaxSeqLen > 0 {
 		payload["max_seq_len"] = in.MaxSeqLen
 	}
@@ -648,14 +777,18 @@ func (s *Server) handleNativeUnload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) forwardNativeControl(w http.ResponseWriter, r *http.Request, endpoint string, payload any, timeout time.Duration) {
-	body, err := json.Marshal(payload)
+	var body []byte
+	var err error
+	if payload != nil {
+		body, err = json.Marshal(payload)
+	}
 	if err != nil {
 		problem(w, 400, "请求数据不正确")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", s.Native.BaseURL()+endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, r.Method, s.Native.BaseURL()+endpoint, bytes.NewReader(body))
 	if err != nil {
 		problem(w, 500, "请求无法构造")
 		return
@@ -672,6 +805,12 @@ func (s *Server) forwardNativeControl(w http.ResponseWriter, r *http.Request, en
 	if err != nil {
 		problem(w, 502, "原生引擎响应读取失败")
 		return
+	}
+	if endpoint == "/v1/engine/prune/status" && resp.StatusCode == http.StatusOK {
+		if err := s.importCompletedPrune(respBody); err != nil {
+			problem(w, 502, err.Error())
+			return
+		}
 	}
 	w.Header().Set("Content-Type", firstNonEmpty(resp.Header.Get("Content-Type"), "application/json; charset=utf-8"))
 	w.Header().Set("Cache-Control", "no-store")

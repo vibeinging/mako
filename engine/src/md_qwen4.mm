@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -251,6 +252,9 @@ struct Q4eMat {
 };
 
 struct Q4eLayer {
+  uint32_t layer_idx = kMaxTrunkExpertLayers;
+  uint32_t n_experts = 256u;
+  uint32_t bucket_id = 0u;
   bool is_recr = true;
   bool has_ple = false;
 
@@ -832,8 +836,42 @@ class PleAccelerator {
 
 }  // namespace
 
+static bool remap_experts(uint32_t batch, uint32_t width, const int32_t* slots, uint32_t capacity,
+                          uint32_t* ids, uint32_t* groups, std::string& err) {
+  for (uint32_t i = 0; i < batch * 8u; ++i) {
+    if (ids[i] >= width || uint32_t(slots[ids[i]]) >= capacity) {
+      err = "Expert fill left an invalid slot";
+      return false;
+    }
+    ids[i] = uint32_t(slots[ids[i]]);
+  }
+  if (batch > 1u) {
+    for (uint32_t i = 0; i < batch * 9u; ++i) {
+      uint32_t& header = groups[2u * i];
+      const uint32_t key = header & 0xffffu;
+      if (!key) continue;
+      if (key > width || uint32_t(slots[key - 1u]) >= capacity) {
+        err = "Invalid grouped expert slot";
+        return false;
+      }
+      header = (header & 0xffff0000u) | (uint32_t(slots[key - 1u]) + 1u);
+    }
+  }
+  return true;
+}
+
 struct Qwen4Engine::Impl {
-  GgufFile gguf;
+  GgufFile gguf, external_ple;
+  ExpertModelLayout layout;
+  ExpertProfile profile;
+  ExpertCacheManager expert_cache;
+  std::string profile_path;
+  bool dynamic_moe = false;
+  bool profiling = false;
+  bool profile_dirty = false;
+  uint32_t window = kMaxTrunkExpertLayers;
+  id<MTLBuffer> b_trap = nil, b_identity = nil, b_obs = nil;
+  id<MTLComputePipelineState> pso_saliency = nil;
   Tokenizer tok;
   Qwen4Stats stats;
 
@@ -1080,6 +1118,7 @@ struct Qwen4Engine::Impl {
     LP(pso_attn_rope_kv, "q4e_attn_qknorm_rope_kv");
     LP(pso_flash_d256, "q4e_flash_decode_d256");
     LP(pso_flash_reduce, "q4e_flash_reduce_gated");
+    LP(pso_saliency, "q4e_moe_saliency");
     LP(pso_moe_logits, "q4e_moe_router_logits");
     LP(pso_moe_topk, "q4e_moe_router_topk");
     LP(pso_moe_gate_up[0], "q4e_moe_gate_up_q4k");
@@ -1577,28 +1616,52 @@ struct Qwen4Engine::Impl {
     }
   }
 
-  void enc_moe_single(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw,
-                      NSUInteger cur_off) {
-    [enc setComputePipelineState:pso_moe_logits];
-    [enc setBuffer:b_cur offset:cur_off atIndex:0];
-    [enc setBuffer:lw.ffn_gate_inp.buf offset:lw.ffn_gate_inp.off atIndex:1];
-    [enc setBuffer:lw.ffn_gate_inp_shexp.buf offset:lw.ffn_gate_inp_shexp.off atIndex:2];
-    [enc setBuffer:b_moe_logits offset:0 atIndex:3];
-    [enc setBuffer:b_sh_gate offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(33, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  void bind_router(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw) {
+    const bool pooled = dynamic_moe && lw.layer_idx < n_layers;
+    id<MTLBuffer> table = pooled ? (__bridge id<MTLBuffer>)expert_cache.slot_table_buf() : b_identity;
+    const NSUInteger off = pooled ? lw.layer_idx * kMaxExpertsPerLayer * sizeof(int32_t) : 0;
+    [enc setBytes:&lw.n_experts length:sizeof(uint32_t) atIndex:5];
+    [enc setBuffer:table offset:off atIndex:6];
+    [enc setBytes:&lw.layer_idx length:sizeof(uint32_t) atIndex:7];
+    [enc setBuffer:b_obs offset:lw.layer_idx * 64u * sizeof(ExpertStepSlotObs) atIndex:8];
+  }
 
-    [enc setComputePipelineState:pso_moe_topk];
-    [enc setBuffer:b_moe_logits offset:0 atIndex:0];
-    [enc setBuffer:b_moe_ids offset:0 atIndex:1];
-    [enc setBuffer:b_moe_wts offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  // Resolve on each encode because pressure trimming replaces bucket buffers.
+  std::array<BufSlice, 3> routed_weights(const Q4eLayer& lw) const {
+    if (!dynamic_moe || lw.layer_idx >= n_layers)
+      return {lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps};
+    return {BufSlice{(__bridge id<MTLBuffer>)expert_cache.bucket_gate_buf(lw.bucket_id)},
+            BufSlice{(__bridge id<MTLBuffer>)expert_cache.bucket_up_buf(lw.bucket_id)},
+            BufSlice{(__bridge id<MTLBuffer>)expert_cache.bucket_down_buf(lw.bucket_id)}};
+  }
+
+  void enc_moe_single(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw,
+                      NSUInteger cur_off, bool resume = false) {
+    if (!resume) {
+      [enc setComputePipelineState:pso_moe_logits];
+      [enc setBuffer:b_cur offset:cur_off atIndex:0];
+      [enc setBuffer:lw.ffn_gate_inp.buf offset:lw.ffn_gate_inp.off atIndex:1];
+      [enc setBuffer:lw.ffn_gate_inp_shexp.buf offset:lw.ffn_gate_inp_shexp.off atIndex:2];
+      [enc setBuffer:b_moe_logits offset:0 atIndex:3];
+      [enc setBuffer:b_sh_gate offset:0 atIndex:4];
+      [enc setBytes:&lw.n_experts length:sizeof(uint32_t) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((lw.n_experts + 7u) / 8u + 1u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc setComputePipelineState:pso_moe_topk];
+      [enc setBuffer:b_moe_logits offset:0 atIndex:0];
+      [enc setBuffer:b_moe_ids offset:0 atIndex:1];
+      [enc setBuffer:b_moe_wts offset:0 atIndex:2];
+      bind_router(enc, lw);
+      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    const auto [gate, up, down] = routed_weights(lw);
 
     if (lw.moe_exps_gu_fmt == lw.moe_shexp_gu_fmt) {
       uint32_t slot_base = 0u;
       [enc setComputePipelineState:pso_moe_gate_up[lw.moe_exps_gu_fmt]];
       [enc setBuffer:b_cur offset:cur_off atIndex:0];
-      [enc setBuffer:lw.ffn_gate_exps.buf offset:lw.ffn_gate_exps.off atIndex:1];
-      [enc setBuffer:lw.ffn_up_exps.buf offset:lw.ffn_up_exps.off atIndex:2];
+      [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+      [enc setBuffer:up.buf offset:up.off atIndex:2];
       [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
       [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
       [enc setBuffer:b_moe_ids offset:0 atIndex:5];
@@ -1609,8 +1672,8 @@ struct Qwen4Engine::Impl {
       uint32_t slot_base = 0u;
       [enc setComputePipelineState:pso_moe_gate_up[lw.moe_exps_gu_fmt]];
       [enc setBuffer:b_cur offset:cur_off atIndex:0];
-      [enc setBuffer:lw.ffn_gate_exps.buf offset:lw.ffn_gate_exps.off atIndex:1];
-      [enc setBuffer:lw.ffn_up_exps.buf offset:lw.ffn_up_exps.off atIndex:2];
+      [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+      [enc setBuffer:up.buf offset:up.off atIndex:2];
       [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
       [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
       [enc setBuffer:b_moe_ids offset:0 atIndex:5];
@@ -1621,8 +1684,8 @@ struct Qwen4Engine::Impl {
       slot_base = 8u;
       [enc setComputePipelineState:pso_moe_gate_up[lw.moe_shexp_gu_fmt]];
       [enc setBuffer:b_cur offset:cur_off atIndex:0];
-      [enc setBuffer:lw.ffn_gate_exps.buf offset:lw.ffn_gate_exps.off atIndex:1];
-      [enc setBuffer:lw.ffn_up_exps.buf offset:lw.ffn_up_exps.off atIndex:2];
+      [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+      [enc setBuffer:up.buf offset:up.off atIndex:2];
       [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
       [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
       [enc setBuffer:b_moe_ids offset:0 atIndex:5];
@@ -1633,7 +1696,7 @@ struct Qwen4Engine::Impl {
 
     [enc setComputePipelineState:pso_moe_down[lw.moe_exps_down_fmt]];
     [enc setBuffer:b_moe_act offset:0 atIndex:0];
-    [enc setBuffer:lw.ffn_down_exps.buf offset:lw.ffn_down_exps.off atIndex:1];
+    [enc setBuffer:down.buf offset:down.off atIndex:1];
     [enc setBuffer:lw.ffn_down_shexp.buf offset:lw.ffn_down_shexp.off atIndex:2];
     [enc setBuffer:b_moe_ids offset:0 atIndex:3];
     [enc setBuffer:b_moe_wts offset:0 atIndex:4];
@@ -1643,26 +1706,31 @@ struct Qwen4Engine::Impl {
     [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
   }
 
-  void enc_moe_mb(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw, uint32_t B) {
+  void enc_moe_mb(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw, uint32_t B, bool resume) {
     if (B <= 1u) {
-      enc_moe_single(enc, lw, 0);
+      enc_moe_single(enc, lw, 0, resume);
       return;
     }
-    [enc setComputePipelineState:pso_moe_logits_mb];
-    [enc setBuffer:b_cur offset:0 atIndex:0];
-    [enc setBuffer:lw.ffn_gate_inp.buf offset:lw.ffn_gate_inp.off atIndex:1];
-    [enc setBuffer:lw.ffn_gate_inp_shexp.buf offset:lw.ffn_gate_inp_shexp.off atIndex:2];
-    [enc setBuffer:b_moe_logits offset:0 atIndex:3];
-    [enc setBuffer:b_sh_gate offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(33, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (!resume) {
+      [enc setComputePipelineState:pso_moe_logits_mb];
+      [enc setBuffer:b_cur offset:0 atIndex:0];
+      [enc setBuffer:lw.ffn_gate_inp.buf offset:lw.ffn_gate_inp.off atIndex:1];
+      [enc setBuffer:lw.ffn_gate_inp_shexp.buf offset:lw.ffn_gate_inp_shexp.off atIndex:2];
+      [enc setBuffer:b_moe_logits offset:0 atIndex:3];
+      [enc setBuffer:b_sh_gate offset:0 atIndex:4];
+      [enc setBytes:&lw.n_experts length:sizeof(uint32_t) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((lw.n_experts + 7u) / 8u + 1u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    [enc setComputePipelineState:pso_moe_topk_mb];
-    [enc setBuffer:b_moe_logits offset:0 atIndex:0];
-    [enc setBuffer:b_moe_ids offset:0 atIndex:1];
-    [enc setBuffer:b_moe_wts offset:0 atIndex:2];
-    [enc setBuffer:b_moe_sched offset:0 atIndex:3];
-    [enc setBytes:&B length:sizeof(B) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [enc setComputePipelineState:pso_moe_topk_mb];
+      [enc setBuffer:b_moe_logits offset:0 atIndex:0];
+      [enc setBuffer:b_moe_ids offset:0 atIndex:1];
+      [enc setBuffer:b_moe_wts offset:0 atIndex:2];
+      [enc setBuffer:b_moe_sched offset:0 atIndex:3];
+      [enc setBytes:&B length:sizeof(B) atIndex:4];
+      bind_router(enc, lw);
+      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    const auto [gate, up, down] = routed_weights(lw);
 
     const uint32_t n_sh_grp = (B + 3u) / 4u; // eid_key==0 always occupies gate_up_sched[0 .. n_sh_grp-1]
 
@@ -1671,8 +1739,8 @@ struct Qwen4Engine::Impl {
       uint32_t sched_base = 0u, run_mask = 3u;
       [enc setComputePipelineState:pso_moe_gate_up_slc_mb[lw.moe_exps_gu_fmt]];
       [enc setBuffer:b_cur offset:0 atIndex:0];
-      [enc setBuffer:lw.ffn_gate_exps.buf offset:lw.ffn_gate_exps.off atIndex:1];
-      [enc setBuffer:lw.ffn_up_exps.buf offset:lw.ffn_up_exps.off atIndex:2];
+      [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+      [enc setBuffer:up.buf offset:up.off atIndex:2];
       [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
       [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
       [enc setBuffer:b_moe_sched offset:0 atIndex:5];
@@ -1684,8 +1752,8 @@ struct Qwen4Engine::Impl {
       uint32_t sh_base = 0u, sh_mask = 2u;
       [enc setComputePipelineState:pso_moe_gate_up_slc_mb[lw.moe_shexp_gu_fmt]];
       [enc setBuffer:b_cur offset:0 atIndex:0];
-      [enc setBuffer:lw.ffn_gate_exps.buf offset:lw.ffn_gate_exps.off atIndex:1];
-      [enc setBuffer:lw.ffn_up_exps.buf offset:lw.ffn_up_exps.off atIndex:2];
+      [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+      [enc setBuffer:up.buf offset:up.off atIndex:2];
       [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
       [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
       [enc setBuffer:b_moe_sched offset:0 atIndex:5];
@@ -1697,8 +1765,8 @@ struct Qwen4Engine::Impl {
       uint32_t ex_base = n_sh_grp, ex_mask = 1u;
       [enc setComputePipelineState:pso_moe_gate_up_slc_mb[lw.moe_exps_gu_fmt]];
       [enc setBuffer:b_cur offset:0 atIndex:0];
-      [enc setBuffer:lw.ffn_gate_exps.buf offset:lw.ffn_gate_exps.off atIndex:1];
-      [enc setBuffer:lw.ffn_up_exps.buf offset:lw.ffn_up_exps.off atIndex:2];
+      [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+      [enc setBuffer:up.buf offset:up.off atIndex:2];
       [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
       [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
       [enc setBuffer:b_moe_sched offset:0 atIndex:5];
@@ -1713,7 +1781,7 @@ struct Qwen4Engine::Impl {
       uint32_t sched_base = 0u, run_mask = 3u;
       [enc setComputePipelineState:pso_moe_down_grp_mb[lw.moe_exps_down_fmt]];
       [enc setBuffer:b_moe_act offset:0 atIndex:0];
-      [enc setBuffer:lw.ffn_down_exps.buf offset:lw.ffn_down_exps.off atIndex:1];
+      [enc setBuffer:down.buf offset:down.off atIndex:1];
       [enc setBuffer:lw.ffn_down_shexp.buf offset:lw.ffn_down_shexp.off atIndex:2];
       [enc setBuffer:b_moe_sched offset:0 atIndex:3];
       [enc setBuffer:b_moe_down_partial offset:0 atIndex:4];
@@ -1724,7 +1792,7 @@ struct Qwen4Engine::Impl {
       uint32_t sh_base = 0u, sh_mask = 2u;
       [enc setComputePipelineState:pso_moe_down_grp_mb[lw.moe_shexp_down_fmt]];
       [enc setBuffer:b_moe_act offset:0 atIndex:0];
-      [enc setBuffer:lw.ffn_down_exps.buf offset:lw.ffn_down_exps.off atIndex:1];
+      [enc setBuffer:down.buf offset:down.off atIndex:1];
       [enc setBuffer:lw.ffn_down_shexp.buf offset:lw.ffn_down_shexp.off atIndex:2];
       [enc setBuffer:b_moe_sched offset:0 atIndex:3];
       [enc setBuffer:b_moe_down_partial offset:0 atIndex:4];
@@ -1735,13 +1803,20 @@ struct Qwen4Engine::Impl {
       uint32_t ex_base = n_sh_grp, ex_mask = 1u;
       [enc setComputePipelineState:pso_moe_down_grp_mb[lw.moe_exps_down_fmt]];
       [enc setBuffer:b_moe_act offset:0 atIndex:0];
-      [enc setBuffer:lw.ffn_down_exps.buf offset:lw.ffn_down_exps.off atIndex:1];
+      [enc setBuffer:down.buf offset:down.off atIndex:1];
       [enc setBuffer:lw.ffn_down_shexp.buf offset:lw.ffn_down_shexp.off atIndex:2];
       [enc setBuffer:b_moe_sched offset:0 atIndex:3];
       [enc setBuffer:b_moe_down_partial offset:0 atIndex:4];
       [enc setBytes:&ex_base length:sizeof(ex_base) atIndex:5];
       [enc setBytes:&ex_mask length:sizeof(ex_mask) atIndex:6];
       [enc dispatchThreadgroups:MTLSizeMake(512, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    if (profiling) {
+      [enc setComputePipelineState:pso_saliency];
+      [enc setBuffer:b_moe_down_partial offset:0 atIndex:0];
+      [enc setBuffer:b_obs offset:lw.layer_idx * 64u * sizeof(ExpertStepSlotObs) atIndex:1];
+      [enc dispatchThreadgroups:MTLSizeMake(B * 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 
     // Exact Slot-0..8 Weighted Reduction -> b_cur[B, 2048] (100% bit-exact M=1 order!)
@@ -1869,7 +1944,94 @@ struct Qwen4Engine::Impl {
     }
   }
 
-  void encode_token_step(id<MTLComputeCommandEncoder> enc, uint32_t token_id, uint32_t pos,
+  // The packed schedule keeps shared groups at key zero. Only the low 16 bits
+  // change when substituting a physical slot for a logical expert.
+  bool resolve_trap(const ExpertTrapState& trap, std::string& err) {
+    const auto& lw = layers[trap.miss_layer];
+    if (!expert_cache.ensure_layer_experts(trap.miss_layer, trap.required_ids, trap.required_count, err))
+      return false;
+    id<MTLBuffer> table = (__bridge id<MTLBuffer>)expert_cache.slot_table_buf();
+    const auto* slots = static_cast<const int32_t*>(table.contents) + trap.miss_layer * kMaxExpertsPerLayer;
+    const uint32_t capacity = expert_cache.bucket_capacity_slots(lw.bucket_id);
+    return remap_experts(trap.batch_size, lw.n_experts, slots, capacity,
+                         static_cast<uint32_t*>(b_moe_ids.contents),
+                         static_cast<uint32_t*>(b_moe_sched.contents), err);
+  }
+
+  // Prologue is already encoded. Leave a live encoder for the caller's epilogue.
+  // A resumed layer has already updated its recurrent state and selected routes.
+  template<class EncodePrefix>
+  bool encode_trunk(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
+                    uint32_t batch, std::string& err, EncodePrefix prefix) {
+    if (!dynamic_moe) {
+      for (uint32_t l = 0; l < n_layers; ++l) {
+        prefix(l);
+        enc_moe_mb(enc, layers[l], batch, false);
+        enc_hc_combine_mb(enc, batch);
+      }
+      return true;
+    }
+    auto& trap = *static_cast<ExpertTrapState*>(b_trap.contents);
+    ++trap.epoch;
+    uint32_t start = 0;
+    bool resume = false;
+    while (start < n_layers) @autoreleasepool {
+      const uint32_t end = std::min(n_layers, start + window);
+      const uint32_t first_router = start + uint32_t(resume);
+      for (uint32_t l = start; l < end; ++l) {
+        const bool skip = resume && l == start;
+        if (!skip) prefix(l);
+        enc_moe_mb(enc, layers[l], batch, skip);
+        enc_hc_combine_mb(enc, batch);
+      }
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        trap.tripped = 0;
+        err = "Qwen4 Metal expert window failed";
+        return false;
+      }
+      resume = trap.tripped != 0;
+      const uint32_t next = resume ? trap.miss_layer : end;
+      if (resume && (next < first_router || next >= end || trap.batch_size != batch ||
+                     !trap.required_count || trap.required_count > batch * 8u ||
+                     !trap.missing_count || trap.missing_count > trap.required_count)) {
+        trap.tripped = 0;
+        err = "Invalid expert trap";
+        return false;
+      }
+      const uint32_t hits = next - first_router;
+      if (hits) {
+        expert_cache.record_hit_window(first_router, next, batch,
+                                       static_cast<const ExpertStepSlotObs*>(b_obs.contents));
+      }
+      if (resume) {
+        const bool filled = resolve_trap(trap, err);
+        trap.tripped = 0;
+        if (!filled) return false;
+        window = std::max(2u, std::min(window, hits + 2u));
+      } else {
+        window = std::min(n_layers, window * 2u);
+      }
+      start = next;
+      cb = [queue commandBuffer];
+      enc = [cb computeCommandEncoder];
+      if (!enc) { err = "Cannot create expert command encoder"; return false; }
+      [enc setBuffer:b_trap offset:0 atIndex:30];
+    }
+    return true;
+  }
+
+  void record_step(uint32_t committed, uint32_t batch) {
+    if (!profiling) return;
+    profile_dirty = true;
+    profile.record_committed_batch(n_layers, committed, 8u,
+        static_cast<const ExpertStepSlotObs*>(b_obs.contents), batch > 1u);
+  }
+
+  bool encode_token_step(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
+                         std::string& err, uint32_t token_id, uint32_t pos,
                          NSUInteger ple_byte_off, bool compute_logits, bool run_argmax = true,
                          bool tap_dflash = false) {
     // 1. Token embedding -> b_res_hc[0]
@@ -1884,8 +2046,8 @@ struct Qwen4Engine::Impl {
 
     const int db = cur_db;
 
-    // 2. All 40 Hybrid Layers (ZERO CPU-GPU sync!)
-    for (uint32_t il = 0; il < n_layers; ++il) {
+    // 2. Hybrid trunk. Full residency keeps all layers in this encoder.
+    if (!encode_trunk(cb, enc, 1u, err, [&](uint32_t il) {
       const auto& lw = layers[il];
 
       const bool want_tap = tap_dflash && il < dflash_tap_idx.size() && dflash_tap_idx[il] >= 0;
@@ -1961,15 +2123,14 @@ struct Qwen4Engine::Impl {
 
       enc_hc_combine(enc, b_res_hc);
       enc_hc_mix(enc, b_res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up);
-      enc_moe_single(enc, lw, 0);
-      enc_hc_combine(enc, b_res_hc);
-    }
+    })) return false;
 
-    if (!compute_logits) return;
+    if (!compute_logits) return true;
 
     enc_hc_mix(enc, b_res_hc, out_hc_norm, out_hc_down, out_hc_up);
     enc_mat(enc, lm_head, b_cur, 0, b_logits);
     if (run_argmax) enc_argmax(enc, b_logits, 0, 0);
+    return true;
   }
 
   // ---- Native blk.40 MTP Draft Step (1 layer! ~0.06ms KV-only, ~2.2ms with draft token!) ----
@@ -2054,21 +2215,22 @@ struct Qwen4Engine::Impl {
   }
 
   // ---- Batched M=B Prefill Step (1 <= B <= 8, 1 weight read for B tokens + SLC MoE!) ----
-  void encode_batch_step(id<MTLComputeCommandEncoder> enc, const int32_t* toks, uint32_t B,
+  bool encode_batch_step(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
+                         std::string& err, const int32_t* toks, uint32_t B,
                          uint32_t start_pos, NSUInteger ple_base_off,
                          bool compute_last_logits, bool run_argmax,
                          const std::vector<int32_t>& full_prompt, uint32_t total_prompt_len,
                          bool inject_dflash) {
     if (B == 1u) {
-      encode_token_step(enc, static_cast<uint32_t>(toks[0]), start_pos, ple_base_off,
-                        compute_last_logits, run_argmax, inject_dflash);
+      if (!encode_token_step(cb, enc, err, static_cast<uint32_t>(toks[0]), start_pos, ple_base_off,
+                        compute_last_logits, run_argmax, inject_dflash)) return false;
       if (inject_dflash && dflash) {
         dflash->encode_inject(enc, b_dflash_taps, 0, start_pos, 1u);
       }
       if (mtp.loaded && start_pos + 1u < total_prompt_len) {
         encode_mtp_step(enc, 0, static_cast<uint32_t>(full_prompt[start_pos + 1u]), start_pos, false);
       }
-      return;
+      return true;
     }
 
     const uint32_t hidden = 2048u;
@@ -2084,7 +2246,7 @@ struct Qwen4Engine::Impl {
     }
 
     const int db = cur_db;
-    for (uint32_t il = 0; il < n_layers; ++il) {
+    if (!encode_trunk(cb, enc, B, err, [&](uint32_t il) {
       const auto& lw = layers[il];
 
       const bool want_tap = inject_dflash && il < dflash_tap_idx.size() && dflash_tap_idx[il] >= 0;
@@ -2174,9 +2336,7 @@ struct Qwen4Engine::Impl {
 
       enc_hc_combine_mb(enc, B);
       enc_hc_mix_mb(enc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, B, true);
-      enc_moe_mb(enc, lw, B);
-      enc_hc_combine_mb(enc, B);
-    }
+    })) return false;
 
     // Immediately inject prefetched target taps into DFlash2 KV cache for [start_pos .. start_pos + B - 1]
     if (inject_dflash && dflash) {
@@ -2194,11 +2354,12 @@ struct Qwen4Engine::Impl {
       }
     }
 
-    if (!compute_last_logits) return;
+    if (!compute_last_logits) return true;
 
     enc_hc_mix(enc, b_res_hc, out_hc_norm, out_hc_down, out_hc_up, (B - 1u) * 8192u * sizeof(float));
     enc_mat(enc, lm_head, b_cur, 0, b_logits);
     if (run_argmax) enc_argmax(enc, b_logits, 0, 0);
+    return true;
   }
 
   // ---- Multi-Token M=2..8 Trunk Verification with O(1) Ring State Rollback & Target Taps ----
@@ -2208,7 +2369,8 @@ struct Qwen4Engine::Impl {
   //   - Captures 4-stream HC mean taps at dflash target_layers into b_dflash_taps[0..M-1].
   //   - Runs untouched target Q6_K output.weight LM head on ALL M tokens -> b_logits[0..M-1].
   //   - When run_argmax is true, computes GPU argmax -> b_argmax_out[0..M-1].
-  void encode_verify_step_mb(id<MTLComputeCommandEncoder> enc, const int32_t* toks, uint32_t M,
+  bool encode_verify_step_mb(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
+                         std::string& err, const int32_t* toks, uint32_t M,
                              uint32_t start_pos, bool run_argmax, bool tap_dflash) {
     const uint32_t hidden = 2048u;
     for (uint32_t m = 0; m < M; ++m) {
@@ -2223,7 +2385,7 @@ struct Qwen4Engine::Impl {
     }
 
     const uint32_t base_slot = static_cast<uint32_t>(cur_db);
-    for (uint32_t il = 0; il < n_layers; ++il) {
+    if (!encode_trunk(cb, enc, M, err, [&](uint32_t il) {
       const auto& lw = layers[il];
 
       const bool want_tap = tap_dflash && il < dflash_tap_idx.size() && dflash_tap_idx[il] >= 0;
@@ -2320,9 +2482,7 @@ struct Qwen4Engine::Impl {
 
       enc_hc_combine_mb(enc, M);
       enc_hc_mix_mb(enc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, M, true);
-      enc_moe_mb(enc, lw, M);
-      enc_hc_combine_mb(enc, M);
-    }
+    })) return false;
 
     // Final Output HC Mix + Untouched Target Q6_K LM Head for ALL M tokens!
     enc_hc_mix_mb(enc, out_hc_norm, out_hc_down, out_hc_up, M, false);
@@ -2332,6 +2492,7 @@ struct Qwen4Engine::Impl {
         enc_argmax(enc, b_logits, uint64_t(m) * vocab_size * sizeof(float), m * sizeof(uint32_t));
       }
     }
+    return true;
   }
 
   // ---- Single-Weight-Read M=2 Trunk Verification (with O(1) Double-Buffer Rollback!) ----
@@ -2339,7 +2500,8 @@ struct Qwen4Engine::Impl {
   // Leaves: b_res_hc[0] = h(pos), b_res_hc[1] = h(pos+1),
   //         b_argmax_out[0] = v0 (true greedy after tok0), b_argmax_out[1] = v1 (true greedy after tok1),
   //         state[cur_db] = state after tok1, state[1 - cur_db] = state after tok0!
-  void encode_dual_step(id<MTLComputeCommandEncoder> enc, uint32_t tok0, uint32_t tok1, uint32_t pos) {
+  bool encode_dual_step(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
+                        std::string& err, uint32_t tok0, uint32_t tok1, uint32_t pos) {
     const uint32_t hidden = 2048u;
     uint32_t toks[2] = {tok0, tok1};
     for (uint32_t m = 0; m < 2u; ++m) {
@@ -2355,7 +2517,7 @@ struct Qwen4Engine::Impl {
     const int s0 = cur_db;
     const int s1 = 1 - cur_db;
 
-    for (uint32_t il = 0; il < n_layers; ++il) {
+    if (!encode_trunk(cb, enc, 2u, err, [&](uint32_t il) {
       const auto& lw = layers[il];
 
       if (lw.has_ple) {
@@ -2451,15 +2613,14 @@ struct Qwen4Engine::Impl {
 
       enc_hc_combine_m2(enc);
       enc_hc_mix_m2(enc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true);
-      enc_moe_mb(enc, lw, 2u);
-      enc_hc_combine_m2(enc);
-    }
+    })) return false;
 
     // Final Output HC Mix + Single-Weight-Read 398 MB LM Head for BOTH tokens!
     enc_hc_mix_m2(enc, out_hc_norm, out_hc_down, out_hc_up, false);
     enc_mat_m2(enc, lm_head, b_cur, 0, b_logits, 0);
     enc_argmax(enc, b_logits, 0, 0);
     enc_argmax(enc, b_logits, vocab_size * sizeof(float), sizeof(uint32_t));
+    return true;
   }
 
   void snapshot_checkpoint(const std::vector<int32_t>& seq, const float* last_h8192) {
@@ -2532,9 +2693,11 @@ struct Qwen4Engine::Impl {
   bool load_moe_weights(const std::string& pfx, Q4eLayer& lw, std::string& err) {
     if (!load_f32_vec(pfx + "ffn_gate_inp.weight", lw.ffn_gate_inp, err)) return false;
     if (!load_f32_vec(pfx + "ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp, err)) return false;
-    if (!map_raw(pfx + "ffn_gate_exps.weight", lw.ffn_gate_exps, err)) return false;
-    if (!map_raw(pfx + "ffn_up_exps.weight", lw.ffn_up_exps, err)) return false;
-    if (!map_raw(pfx + "ffn_down_exps.weight", lw.ffn_down_exps, err)) return false;
+    if (!dynamic_moe || lw.layer_idx >= n_layers) {
+      if (!map_raw(pfx + "ffn_gate_exps.weight", lw.ffn_gate_exps, err)) return false;
+      if (!map_raw(pfx + "ffn_up_exps.weight", lw.ffn_up_exps, err)) return false;
+      if (!map_raw(pfx + "ffn_down_exps.weight", lw.ffn_down_exps, err)) return false;
+    }
     if (!map_raw(pfx + "ffn_gate_shexp.weight", lw.ffn_gate_shexp, err)) return false;
     if (!map_raw(pfx + "ffn_up_shexp.weight", lw.ffn_up_shexp, err)) return false;
     if (!map_raw(pfx + "ffn_down_shexp.weight", lw.ffn_down_shexp, err)) return false;
@@ -2548,6 +2711,24 @@ struct Qwen4Engine::Impl {
     if (!t_gex || !t_uex || !t_dex || !t_gsh || !t_ush || !t_dsh) {
       err = "Missing MoE tensors for " + pfx;
       return false;
+    }
+    const auto* router = gguf.find_tensor(pfx + "ffn_gate_inp.weight");
+    if (!router || router->n_dims != 2 || router->dims[0] != 2048 ||
+        router->dims[1] < 8 || router->dims[1] > kMaxExpertsPerLayer ||
+        t_gex->n_dims != 3 || t_uex->n_dims != 3 || t_dex->n_dims != 3 ||
+        t_gex->dims[2] != router->dims[1] || t_uex->dims[2] != router->dims[1] ||
+        t_dex->dims[2] != router->dims[1]) {
+      err = "Invalid MoE geometry for " + pfx;
+      return false;
+    }
+    lw.n_experts = static_cast<uint32_t>(router->dims[1]);
+    if (lw.layer_idx < n_layers) {
+      const auto& layer = layout.layers[lw.layer_idx];
+      if (layer.n_experts != lw.n_experts || layer.bucket_id >= layout.buckets.size()) {
+        err = "Inconsistent expert layout for " + pfx;
+        return false;
+      }
+      lw.bucket_id = layer.bucket_id;
     }
     if (t_gex->type != t_uex->type) {
       err = "Mismatched ffn_gate_exps/ffn_up_exps quant types for " + pfx + ": " +
@@ -2580,20 +2761,480 @@ struct Qwen4Engine::Impl {
 };
 
 Qwen4Engine::Qwen4Engine() : impl_(new Impl()) {}
-Qwen4Engine::~Qwen4Engine() { delete impl_; }
+Qwen4Engine::~Qwen4Engine() {
+  if (impl_->profile_dirty) impl_->profile.flush_if_needed(impl_->profile_path, true);
+  delete impl_;
+}
+
+ExpertCacheStats Qwen4Engine::expert_cache_stats() const {
+  return impl_->dynamic_moe ? impl_->expert_cache.stats() : ExpertCacheStats{};
+}
+
+SlimReadiness Qwen4Engine::slim_readiness() const {
+  return impl_->profile.evaluate_slim_readiness(impl_->layout);
+}
+
+uint64_t Qwen4Engine::model_fingerprint() const { return impl_->layout.model_fingerprint; }
+const ExpertModelLayout& Qwen4Engine::expert_layout() const { return impl_->layout; }
+const ExpertProfile& Qwen4Engine::expert_profile() const { return impl_->profile; }
+
+uint64_t Qwen4Engine::trim_expert_cache(double keep_fraction) {
+  if (!impl_->dynamic_moe || !std::isfinite(keep_fraction)) return 0;
+  const auto freed = impl_->expert_cache.trim_under_pressure(std::clamp(keep_fraction, 0.0, 1.0));
+  impl_->stats.expert_cache = expert_cache_stats();
+  return freed;
+}
+
+void Qwen4Engine::flush_expert_profile(bool force) {
+  if (!impl_->profiling || !impl_->profile_dirty) return;
+  if (impl_->profile.flush_if_needed(impl_->profile_path, force) && force) impl_->profile_dirty = false;
+  if (impl_->dynamic_moe) impl_->expert_cache.maybe_mirror_hot_experts_to_nvme(impl_->profile);
+  impl_->stats.slim_readiness = slim_readiness();
+}
+
+namespace {
+bool run_calibration_token_sequences(Qwen4Engine& engine,
+                                     const std::vector<std::vector<int32_t>>& seqs,
+                                     uint32_t max_seq,
+                                     bool& profile_dirty,
+                                     const std::atomic<bool>* cancel_flag,
+                                     std::string& err) {
+  Qwen4GenerateParams params;
+  params.max_tokens = 0;
+  params.disable_speculative = true;
+  params.reuse_prefix_cache = false;
+  params.cancel_flag = cancel_flag;
+  bool processed = false;
+  for (const auto& ids : seqs) {
+    if (cancel_flag && cancel_flag->load()) { err = "Calibration cancelled"; return false; }
+    for (size_t offset = 0; offset < ids.size();) {
+      const size_t count = std::min<size_t>(ids.size() - offset, max_seq - 3u);
+      std::vector<int32_t> chunk(ids.begin() + offset, ids.begin() + offset + count);
+      Qwen4Stats st;
+      if (!engine.generate(chunk, params, {}, st, err)) return false;
+      if (st.cancelled) { err = "Calibration cancelled"; return false; }
+      if (profile_dirty) { err = "Cannot persist calibration profile"; return false; }
+      offset += count;
+      processed = true;
+    }
+  }
+  if (!processed) err = "No calibration tokens";
+  return processed;
+}
+}  // namespace
+
+bool Qwen4Engine::ensure_anchor_profile(const std::atomic<bool>* cancel_flag, std::string& err) {
+  err.clear();
+  if (impl_->layout.is_pruned) return true;
+  if (!impl_->b_obs || impl_->max_seq <= 3u) {
+    err = "Anchor calibration requires a loaded model with usable context";
+    return false;
+  }
+  const std::string anchor_path =
+      resolve_anchor_profile_path(impl_->layout.model_fingerprint, impl_->profile_path);
+  if (anchor_path.empty()) {
+    err = "Cannot resolve anchor profile path";
+    return false;
+  }
+  {
+    auto existing = std::make_unique<ExpertProfile>();
+    if (existing->load_from_file(anchor_path, impl_->layout.model_fingerprint) &&
+        existing->observed_tokens() >= 256u) {
+      return true;
+    }
+  }
+  if (cancel_flag && cancel_flag->load()) {
+    err = "Anchor calibration cancelled";
+    return false;
+  }
+
+  // Compact holdout-disjoint multi-domain ChatML Q&A anchor covering exact decimal arithmetic,
+  // formal logic, systems code/JSON/SQL, clinical physiology, governance, and clean turn termination.
+  std::vector<std::vector<int32_t>> seqs;
+  ChatFormatOptions cf_direct;
+  cf_direct.arch = "qwen4exp";
+  cf_direct.enable_thinking = false;
+  cf_direct.reasoning_effort = "off";
+  cf_direct.add_generation_prompt = false;
+
+  const std::vector<std::pair<std::string, std::string>> direct_pairs = {
+      {"计算以下两题并保留两位小数：1）若毛利 148.5 万元对应毛利率 16.5%，求总营收；2）若患病率 4%，检测灵敏度 90%、特异度 95%，阳性预测值（PPV）是多少？",
+       "1）总营收 = 毛利 ÷ 毛利率 = 148.5 ÷ 0.165 = 900.00 万元。\n"
+       "2）根据贝叶斯公式：真阳性 = 0.04 × 0.90 = 0.036，假阳性 = 0.96 × 0.05 = 0.048，"
+       "PPV = 0.036 ÷ (0.036 + 0.048) = 0.036 ÷ 0.084 ≈ 0.4286，即 42.86%。"},
+      {"有四个串并联研发任务：A(3天) 完成后才可并行开始 B(4天) 和 C(6天)，两者均完成后才能做 D(2天)。请给出最短总工期、关键路径与 B 的总浮动时间。",
+       "1）最短总工期：A(3) + max(B=4, C=6) + D(2) = 3 + 6 + 2 = 11 天。\n"
+       "2）关键路径：A -> C -> D。\n"
+       "3）任务 B 的总浮动时间（Float）= 6 - 4 = 2 天，延误不超过 2 天不影响总工期。"},
+      {"写出 Python 有序数组二分查找下界函数，并用一条 SQL 窗口函数查询每个部门薪资排名前 2 的员工，最后给出简短 JSON 示例。",
+       "```python\ndef lower_bound(nums: list[int], target: int) -> int:\n"
+       "    lo, hi = 0, len(nums)\n"
+       "    while lo < hi:\n"
+       "        mid = lo + (hi - lo) // 2\n"
+       "        if nums[mid] < target:\n"
+       "            lo = mid + 1\n"
+       "        else:\n"
+       "            hi = mid\n"
+       "    return lo\n```\n"
+       "```sql\nSELECT dept, emp_id, salary FROM (\n"
+       "  SELECT dept, emp_id, salary,\n"
+       "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS rk\n"
+       "  FROM employees\n"
+       ") t WHERE rk <= 2;\n```\n"
+       "```json\n{\"status\": \"ok\", \"items\": [{\"dept\": \"infra\", \"rk\": 1}]}\n```"},
+      {"简述代谢性酸中毒的 Winters 代偿公式、肾小球滤过率（GFR）的 Starling 滤过压决定因素，以及 β-内酰胺类抗生素的杀菌机制。",
+       "1）Winters 公式：预期 PaCO2 = 1.5 × [HCO3-] + 8 ± 2 mmHg，用于判断是否合并呼吸性酸碱失衡。\n"
+       "2）有效滤过压 = 肾小球毛细血管血压 - (血浆胶体渗透压 + 肾小囊内压)，决定单位时间 GFR。\n"
+       "3）β-内酰胺类与细菌青霉素结合蛋白（PBP）共价结合，抑制肽聚糖交联，引起细胞壁缺损与渗透性裂解。"},
+      {"在 B2B 云服务合同与财务核对中，简述 SLA 违约赔偿上限与除外情形，以及权责发生制收入与经营性现金流产生差异的常见原因。",
+       "1）SLA 赔偿通常以过去 12 个月已付服务费为上限，但故意违约、知识产权侵权与保密义务违反常设为除外（Carve-out）。\n"
+       "2）利润表权责发生制收入与现金流差异主要来自应收账款增减、预收款/合同负债递延、折旧摊销与存货变动。"},
+  };
+  for (const auto& [q, a] : direct_pairs) {
+    auto f = impl_->tok.encode_chat_messages({{"user", q, ""}, {"assistant", a, ""}}, cf_direct);
+    if (!f.token_ids.empty()) seqs.push_back(std::move(f.token_ids));
+  }
+
+  ChatFormatOptions cf_think;
+  cf_think.arch = "qwen4exp";
+  cf_think.enable_thinking = true;
+  cf_think.reasoning_effort = "low";
+  cf_think.add_generation_prompt = false;
+  auto f_think = impl_->tok.encode_chat_messages(
+      {{"user", "Explain in 2 concise points why unit normalization helps compare metrics across different scales, and compute (125.4 - 98.2) / 98.2 in percent.", ""},
+       {"assistant",
+        "1. Normalization removes unit and magnitude bias so features contribute on a comparable dimensionless scale.\n"
+        "2. Relative change = (125.4 - 98.2) / 98.2 = 27.2 / 98.2 ≈ 27.70%.",
+        "Compute numerator: 125.4 - 98.2 = 27.2. Divide 27.2 by 98.2 to get 0.276985..., which rounds to 27.70%."}},
+      cf_think);
+  if (!f_think.token_ids.empty()) seqs.push_back(std::move(f_think.token_ids));
+
+  auto saved_profile = std::make_unique<ExpertProfile>(impl_->profile);
+  const std::string saved_path = impl_->profile_path;
+  const bool saved_profiling = impl_->profiling;
+  const bool saved_dirty = impl_->profile_dirty;
+  const SlimReadiness saved_slim = impl_->stats.slim_readiness;
+  struct RestoreGuard {
+    Impl* impl;
+    std::unique_ptr<ExpertProfile> profile;
+    std::string path;
+    bool profiling;
+    bool dirty;
+    SlimReadiness slim;
+    Qwen4Engine* owner;
+    ~RestoreGuard() {
+      impl->profile = *profile;
+      impl->profile_path = std::move(path);
+      impl->profiling = profiling;
+      impl->profile_dirty = dirty;
+      impl->stats.slim_readiness = slim;
+      owner->reset_state();
+    }
+  } guard{impl_, std::move(saved_profile), saved_path, saved_profiling, saved_dirty, saved_slim, this};
+
+  uint32_t widths[kMaxExpertLayers] = {};
+  for (uint32_t l = 0; l < impl_->n_layers && l < impl_->layout.layers.size(); ++l) {
+    widths[l] = impl_->layout.layers[l].n_experts;
+  }
+  impl_->profile.reset(impl_->layout.model_fingerprint, impl_->n_layers, widths);
+  impl_->profile_path = anchor_path;
+  impl_->profiling = true;
+  impl_->profile_dirty = false;
+
+  if (!run_calibration_token_sequences(*this, seqs, impl_->max_seq, impl_->profile_dirty, cancel_flag, err)) {
+    return false;
+  }
+  if (!impl_->profile.save_to_file(anchor_path)) {
+    err = "Cannot save anchor profile";
+    return false;
+  }
+  return true;
+}
+
+bool Qwen4Engine::calibrate_texts(const std::vector<std::string>& texts,
+                                  const std::atomic<bool>* cancel_flag, std::string& err) {
+  if (!impl_->profiling || !impl_->b_obs || impl_->max_seq <= 3u) {
+    err = "Calibration requires a loaded model with profiling enabled and a usable context";
+    return false;
+  }
+  std::vector<std::vector<int32_t>> seqs;
+  seqs.reserve(texts.size());
+  for (const auto& text : texts) {
+    auto ids = impl_->tok.encode(text, false, true);
+    if (!ids.empty()) seqs.push_back(std::move(ids));
+  }
+  if (!run_calibration_token_sequences(*this, seqs, impl_->max_seq, impl_->profile_dirty, cancel_flag, err)) {
+    return false;
+  }
+  if (!impl_->layout.is_pruned && !(cancel_flag && cancel_flag->load())) {
+    std::string anc_err;
+    if (!ensure_anchor_profile(cancel_flag, anc_err)) {
+      std::fprintf(stderr, "[Qwen4] General-capability anchor profile skipped: %s\n", anc_err.c_str());
+    }
+  }
+  return true;
+}
+
+bool Qwen4Engine::evaluate_documents(const std::vector<std::vector<int32_t>>& docs,
+                                     const std::vector<Qwen4TokenDistRecord>* teacher_in,
+                                     std::vector<Qwen4TokenDistRecord>* records_out,
+                                     Qwen4EvalMetrics& out_metrics,
+                                     std::string& err) {
+  @autoreleasepool {
+    err.clear();
+    out_metrics = {};
+    if (docs.empty()) {
+      err = "No evaluation documents";
+      return false;
+    }
+    if (!impl_->b_logits || impl_->vocab_size == 0u) {
+      err = "Engine not loaded";
+      return false;
+    }
+    const uint32_t V = impl_->vocab_size;
+    uint64_t expected_pred = 0u;
+    for (const auto& doc : docs) {
+      if (doc.size() < 2u) {
+        err = "Evaluation document must contain at least 2 tokens";
+        return false;
+      }
+      if (doc.size() + 2u >= impl_->max_seq) {
+        err = "Evaluation document exceeds max_seq";
+        return false;
+      }
+      expected_pred += static_cast<uint64_t>(doc.size() - 1u);
+    }
+    if (teacher_in && teacher_in->size() != expected_pred) {
+      err = "Teacher record count mismatch (" + std::to_string(teacher_in->size()) + " vs expected " +
+            std::to_string(expected_pred) + ")";
+      return false;
+    }
+    if (records_out) {
+      records_out->clear();
+      records_out->reserve(expected_pred);
+    }
+
+    // Never allow held-out evaluation documents to pollute .eprof calibration state.
+    const bool saved_profiling = impl_->profiling;
+    struct EvalGuard {
+      Impl* impl;
+      Qwen4Engine* owner;
+      bool profiling;
+      ~EvalGuard() {
+        impl->profiling = profiling;
+        owner->reset_state();
+      }
+    } guard{impl_, this, saved_profiling};
+    impl_->profiling = false;
+
+    auto t0 = std::chrono::steady_clock::now();
+    float* ple_base = static_cast<float*>(impl_->b_ple_emb.contents);
+    double sum_nll = 0.0;
+    double sum_teacher_nll = 0.0;
+    uint64_t top1_target_hits = 0u;
+    uint64_t top1_teacher_hits = 0u;
+    std::vector<double> kls;
+    if (teacher_in) kls.reserve(expected_pred);
+    uint64_t rec_idx = 0u;
+
+    for (const auto& doc : docs) {
+      reset_state();
+      const uint32_t n_doc = static_cast<uint32_t>(doc.size());
+      auto build_keys = [&](uint32_t p0, uint32_t B, PleTokenKey* out_keys) {
+        for (uint32_t m = 0; m < B; ++m) {
+          uint32_t p = p0 + m;
+          int32_t prev1 = (p >= 1u) ? doc[p - 1u] : -1;
+          int32_t prev2 = (p >= 2u) ? doc[p - 2u] : -1;
+          out_keys[m] = PleTokenKey{doc[p], prev1, prev2};
+        }
+      };
+
+      uint32_t cur_ple_slot = 0u;
+      {
+        PleTokenKey init_keys[8];
+        uint32_t B0 = std::min<uint32_t>(8u, n_doc - 1u);
+        build_keys(0u, B0, init_keys);
+        impl_->fill_ple_batch(init_keys, B0, ple_base);
+      }
+
+      // Only positions 0 .. n_doc - 2 predict a next token doc[pos + 1].
+      for (uint32_t pos = 0u; pos + 1u < n_doc; ) {
+        const uint32_t B = std::min<uint32_t>(8u, (n_doc - 1u) - pos);
+        const NSUInteger cur_ple_byte_off = static_cast<NSUInteger>(cur_ple_slot) * 8u * 2048u * sizeof(float);
+
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
+        if (!impl_->encode_batch_step(cb, enc, err, doc.data() + pos, B, pos, cur_ple_byte_off,
+                                      false, false, doc, n_doc, false)) {
+          return false;
+        }
+        if (B == 1u) {
+          impl_->enc_hc_mix(enc, impl_->b_res_hc, impl_->out_hc_norm, impl_->out_hc_down, impl_->out_hc_up, 0);
+          impl_->enc_mat(enc, impl_->lm_head, impl_->b_cur, 0, impl_->b_logits);
+        } else {
+          impl_->enc_hc_mix_mb(enc, impl_->out_hc_norm, impl_->out_hc_down, impl_->out_hc_up, B, false);
+          impl_->enc_mat_mb(enc, impl_->lm_head, impl_->b_cur, 0, impl_->b_logits, 0, B);
+        }
+        [enc endEncoding];
+        [cb commit];
+
+        const uint32_t next_pos = pos + B;
+        const uint32_t next_ple_slot = cur_ple_slot ^ 1u;
+        bool prefetched_next = false;
+        if (next_pos + 1u < n_doc) {
+          PleTokenKey next_keys[8];
+          uint32_t next_B = std::min<uint32_t>(8u, (n_doc - 1u) - next_pos);
+          build_keys(next_pos, next_B, next_keys);
+          impl_->ple_accel.start_async_fill(next_keys, next_B,
+                                            ple_base + static_cast<size_t>(next_ple_slot) * 8u * 2048u);
+          prefetched_next = true;
+        }
+
+        [cb waitUntilCompleted];
+        if (prefetched_next) impl_->ple_accel.wait_async();
+        if ([cb status] == MTLCommandBufferStatusError) {
+          err = "Qwen4 Metal evaluation forward error";
+          return false;
+        }
+
+        const float* logits_base = static_cast<const float*>(impl_->b_logits.contents);
+        for (uint32_t m = 0u; m < B; ++m) {
+          const int32_t y = doc[pos + m + 1u];
+          if (y < 0 || static_cast<uint32_t>(y) >= V) {
+            err = "Evaluation target token out of vocab range";
+            return false;
+          }
+          const float* row = logits_base + static_cast<uint64_t>(m) * V;
+
+          float max_z = -1e30f;
+          uint32_t top1_id = 0u;
+          float top_vals[64];
+          uint32_t top_ids[64];
+          uint32_t min_idx = 0u;
+          if (records_out) {
+            for (uint32_t k = 0; k < 64u; ++k) {
+              top_vals[k] = -1e30f;
+              top_ids[k] = 0u;
+            }
+          }
+          for (uint32_t v = 0u; v < V; ++v) {
+            const float z = row[v];
+            if (z > max_z) {
+              max_z = z;
+              top1_id = v;
+            }
+            if (records_out && z > top_vals[min_idx]) {
+              top_vals[min_idx] = z;
+              top_ids[min_idx] = v;
+              uint32_t nxt = 0u;
+              float mv = top_vals[0];
+              for (uint32_t k = 1u; k < 64u; ++k) {
+                if (top_vals[k] < mv) {
+                  mv = top_vals[k];
+                  nxt = k;
+                }
+              }
+              min_idx = nxt;
+            }
+          }
+
+          double sum_exp = 0.0;
+          for (uint32_t v = 0u; v < V; ++v) {
+            sum_exp += std::exp(static_cast<double>(row[v]) - static_cast<double>(max_z));
+          }
+          const double log_z = static_cast<double>(max_z) + std::log(std::max(sum_exp, 1e-30));
+          const double nll = log_z - static_cast<double>(row[y]);
+          sum_nll += nll;
+          if (static_cast<int32_t>(top1_id) == y) ++top1_target_hits;
+
+          if (records_out) {
+            std::pair<float, uint32_t> pairs[64];
+            for (uint32_t k = 0; k < 64u; ++k) pairs[k] = {top_vals[k], top_ids[k]};
+            std::sort(pairs, pairs + 64, [](const auto& a, const auto& b) {
+              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+            Qwen4TokenDistRecord rec;
+            rec.target_id = y;
+            rec.top1_id = static_cast<int32_t>(top1_id);
+            rec.nll = static_cast<float>(nll);
+            for (uint32_t k = 0; k < 64u; ++k) {
+              rec.top_ids[k] = pairs[k].second;
+              rec.top_probs[k] = static_cast<float>(std::exp(static_cast<double>(pairs[k].first) - log_z));
+            }
+            records_out->push_back(rec);
+          }
+
+          if (teacher_in) {
+            const auto& tr = (*teacher_in)[rec_idx];
+            if (tr.target_id != y) {
+              err = "Teacher target token mismatch at index " + std::to_string(rec_idx);
+              return false;
+            }
+            double p_sum = 0.0, q_sum = 0.0, kl = 0.0;
+            for (uint32_t k = 0; k < 64u; ++k) {
+              const double p = static_cast<double>(tr.top_probs[k]);
+              if (p <= 0.0) continue;
+              const uint32_t tid = tr.top_ids[k];
+              if (tid >= V) continue;
+              const double q = std::exp(static_cast<double>(row[tid]) - log_z);
+              p_sum += p;
+              q_sum += q;
+              kl += p * (std::log(std::max(p, 1e-15)) - std::log(std::max(q, 1e-15)));
+            }
+            const double p_tail = std::max(0.0, 1.0 - p_sum);
+            const double q_tail = std::clamp(1.0 - q_sum, 1e-12, 1.0);
+            if (p_tail > 1e-12) kl += p_tail * std::log(p_tail / q_tail);
+            kls.push_back(std::max(0.0, kl));
+            sum_teacher_nll += static_cast<double>(tr.nll);
+            if (static_cast<int32_t>(top1_id) == tr.top1_id) ++top1_teacher_hits;
+          }
+          ++rec_idx;
+        }
+        pos = next_pos;
+        cur_ple_slot = next_ple_slot;
+      }
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    out_metrics.total_docs = static_cast<uint64_t>(docs.size());
+    out_metrics.predicted_tokens = expected_pred;
+    out_metrics.mean_nll = sum_nll / static_cast<double>(expected_pred);
+    out_metrics.ppl = std::exp(out_metrics.mean_nll);
+    out_metrics.top1_target_acc = static_cast<double>(top1_target_hits) / static_cast<double>(expected_pred);
+    out_metrics.eval_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (teacher_in && !kls.empty()) {
+      out_metrics.has_teacher = true;
+      double sum_kl = 0.0;
+      for (double v : kls) sum_kl += v;
+      out_metrics.mean_kl = sum_kl / static_cast<double>(kls.size());
+      double var_kl = 0.0;
+      for (double v : kls) {
+        double d = v - out_metrics.mean_kl;
+        var_kl += d * d;
+      }
+      if (kls.size() > 1u) var_kl /= static_cast<double>(kls.size() - 1u);
+      out_metrics.se_kl = std::sqrt(var_kl / static_cast<double>(kls.size()));
+      size_t p95_idx = std::min(kls.size() - 1u, static_cast<size_t>(0.95 * static_cast<double>(kls.size())));
+      std::nth_element(kls.begin(), kls.begin() + static_cast<ptrdiff_t>(p95_idx), kls.end());
+      out_metrics.p95_kl = kls[p95_idx];
+      out_metrics.delta_nll = out_metrics.mean_nll - (sum_teacher_nll / static_cast<double>(expected_pred));
+      out_metrics.top1_teacher_agree = static_cast<double>(top1_teacher_hits) / static_cast<double>(expected_pred);
+    }
+    return true;
+  }
+}
 
 bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions& opts, std::string& err) {
   @autoreleasepool {
     auto t0 = std::chrono::steady_clock::now();
-    impl_->stats = {};
-    if (@available(macOS 15.0, *)) {
-      if (impl_->res_set && impl_->queue) {
-        [impl_->queue removeResidencySet:impl_->res_set];
-        [impl_->res_set endResidency];
-      }
-      impl_->res_set = nil;
+    // Tear down PLE workers and GPU mappings before replacing the backing GGUF.
+    if (impl_->gguf.mapped_base()) {
+      flush_expert_profile(true);
+      auto fresh = std::make_unique<Impl>();
+      delete impl_;
+      impl_ = fresh.release();
     }
-    impl_->residency_allocs.clear();
 
     std::vector<std::string> blobs;
     if (!resolve_ollama_model_blobs(model_or_path, blobs, err)) return false;
@@ -2613,8 +3254,46 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->eps = static_cast<float>(g.get_f64("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
     impl_->freq_base = static_cast<float>(g.get_f64("qwen4exp.rope.freq_base", 1e7));
 
+    auto& layout = impl_->layout;
+    if (!inspect_qwen4_expert_layout(g, layout, err)) return false;
+    if (!impl_->n_layers || impl_->n_layers > kMaxTrunkExpertLayers ||
+        layout.n_trunk_layers != impl_->n_layers || layout.layers.size() < impl_->n_layers ||
+        layout.hidden_dim != 2048u || layout.moe_inter_dim != 512u || layout.n_expert_used != 8u) {
+      err = "Invalid Qwen4 trunk layout";
+      return false;
+    }
+    impl_->stats.memory_mode = expert_memory_mode_name(opts.memory_mode);
+    impl_->stats.memory_budget_bytes = opts.memory_budget_bytes;
+    impl_->stats.model_fingerprint = layout.model_fingerprint;
+    impl_->stats.non_dynamic_warm_ranges = layout.non_dynamic_warm_ranges;
+    uint32_t widths[kMaxTrunkExpertLayers] = {};
+    for (uint32_t i = 0; i < impl_->n_layers; ++i) widths[i] = layout.layers[i].n_experts;
+    impl_->profile.reset(layout.model_fingerprint, impl_->n_layers, widths);
+    impl_->profiling = opts.enable_expert_profile;
+    if (impl_->profiling) {
+      impl_->profile_path = opts.profile_path.empty() ? resolve_expert_profile_path(layout.model_fingerprint)
+                                                      : opts.profile_path;
+      if (!impl_->profile.load_from_file(impl_->profile_path, layout.model_fingerprint) ||
+          impl_->profile.n_layers() != impl_->n_layers) {
+        impl_->profile.reset(layout.model_fingerprint, impl_->n_layers, widths);
+      }
+    }
+    if (layout.has_external_ple && !impl_->external_ple.open(layout.external_ple_path, err)) return false;
+    const auto& ple_file = layout.has_external_ple ? impl_->external_ple : g;
+    const auto* pt = ple_file.find_tensor("per_layer_token_embd.weight");
+    if (layout.has_external_ple && (!pt || pt->file_offset != layout.external_ple_offset ||
+        pt->n_bytes != layout.external_ple_bytes || pt->file_offset > ple_file.file_size() ||
+        pt->n_bytes > ple_file.file_size() - pt->file_offset)) {
+      err = "External PLE tensor does not match the slim model";
+      return false;
+    }
+
     // Setup lazy CPU mmap PLE table (13.11 GiB — ZERO GPU memory!)
-    if (const auto* pt = g.find_tensor("per_layer_token_embd.weight")) {
+    if (pt) {
+      if (pt->n_dims != 2 || pt->dims[0] != 128u || !pt->dims[1]) {
+        err = "Invalid PLE table dimensions";
+        return false;
+      }
       size_t bs = ggml_type_block_size(pt->type);
       size_t bsz = ggml_type_byte_size(pt->type);
       if ((pt->type != GgmlType::Q5_0 && pt->type != GgmlType::Q8_0 && pt->type != GgmlType::Q4_0 &&
@@ -2623,7 +3302,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         err = std::string("Unsupported per_layer_token_embd.weight type: ") + ggml_type_name(pt->type);
         return false;
       }
-      impl_->ple_table_ptr = g.tensor_data(*pt);
+      impl_->ple_table_ptr = ple_file.tensor_data(*pt);
       impl_->ple_table_type = pt->type;
       impl_->ple_table_row_bytes = (128u / bs) * bsz;
       impl_->ple_table_rows = pt->dims[1];
@@ -2636,9 +3315,9 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         const uint64_t aligned_off = (pt->file_offset / page_sz) * page_sz;
         const uint64_t delta = pt->file_offset - aligned_off;
         const uint64_t map_len = ((delta + pt->n_bytes + page_sz - 1u) / page_sz) * page_sz;
-        const uint64_t mapped_end = ((g.file_size() + page_sz - 1u) / page_sz) * page_sz;
+        const uint64_t mapped_end = ((ple_file.file_size() + page_sz - 1u) / page_sz) * page_sz;
         if (aligned_off + map_len <= mapped_end) {
-          ::madvise(const_cast<uint8_t*>(g.mapped_base() + aligned_off),
+          ::madvise(const_cast<uint8_t*>(ple_file.mapped_base() + aligned_off),
                     static_cast<size_t>(map_len), MADV_RANDOM);
         }
       }
@@ -2646,7 +3325,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       g.get_u64_array("qwen4exp.ple.layer_multipliers", impl_->ple_mult);
       g.get_u64_array("qwen4exp.ple.head_offsets", impl_->ple_offsets);
       g.get_u64_array("qwen4exp.ple.head_vocab_sizes", impl_->ple_vocabs);
-      impl_->ple_accel.init(blobs[0], impl_->ple_table_ptr, impl_->ple_table_type,
+      impl_->ple_accel.init(ple_file.path(), impl_->ple_table_ptr, impl_->ple_table_type,
                             impl_->ple_table_row_bytes, impl_->ple_table_rows,
                             pt->file_offset, pt->n_bytes, impl_->ple_eos_id,
                             impl_->ple_mult, impl_->ple_offsets, impl_->ple_vocabs);
@@ -2741,12 +3420,32 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
                                  ? std::min<uint32_t>(kMaxStateSlots, std::max<uint32_t>(2u, impl_->dflash_max_draft + 2u))
                                  : (will_load_mtp ? 2u : 1u);
 
+    // Reserve recurrent state rings, attention KV/indexes, PLE cache and scratch.
+    const uint64_t runtime = impl_->stats.state_kv_bytes
+        + 30ull * impl_->num_state_slots * (3u * 8192u + 32u * 128u * 128u) * 4u
+        + (10ull + will_load_mtp) * impl_->max_seq * (2048u + 320u) + (320ull << 20);
+    auto budget_layout = layout;
+    if (!will_load_mtp) budget_layout.mtp_expert_bytes = 0;
+    uint64_t pool = compute_autopilot_expert_budget(budget_layout, runtime, opts.memory_mode,
+                                                    opts.memory_budget_bytes, impl_->dynamic_moe);
+    if (opts.force_dynamic_moe) {
+      impl_->dynamic_moe = true;
+      if (!opts.memory_budget_bytes) pool = std::min<uint64_t>(pool, 1ull << 30);
+    }
+    if (impl_->dynamic_moe &&
+        !impl_->expert_cache.init((__bridge void*)impl_->device, blobs[0], layout, pool,
+                                  impl_->profiling ? &impl_->profile : nullptr, err)) return false;
+    if (impl_->dynamic_moe && impl_->profiling && impl_->profile.observed_tokens() >= 2048u) {
+      impl_->expert_cache.maybe_mirror_hot_experts_to_nvme(impl_->profile);
+    }
+
     // Load all 40 trunk layers
     impl_->layers.clear();
     impl_->layers.resize(impl_->n_layers);
     for (uint32_t il = 0; il < impl_->n_layers; ++il) {
       std::string pfx = "blk." + std::to_string(il) + ".";
       auto& lw = impl_->layers[il];
+      lw.layer_idx = il;
       lw.is_recr = ((il + 1u) % 4u != 0u);
       lw.has_ple = (il == 1u && impl_->ple_table_ptr != nullptr);
 
@@ -2851,6 +3550,19 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       if (b) impl_->residency_allocs.push_back(b);
       return b;
     };
+    impl_->b_trap = ab(sizeof(ExpertTrapState));
+    impl_->b_identity = ab(kMaxExpertsPerLayer * sizeof(int32_t));
+    impl_->b_obs = ab(kMaxExpertLayers * 64u * sizeof(ExpertStepSlotObs));
+    if (!impl_->b_trap || !impl_->b_identity || !impl_->b_obs) {
+      err = "Failed allocating expert routing buffers";
+      return false;
+    }
+    *static_cast<ExpertTrapState*>(impl_->b_trap.contents) = {};
+    auto* identity = static_cast<int32_t*>(impl_->b_identity.contents);
+    for (uint32_t i = 0; i < kMaxExpertsPerLayer; ++i) identity[i] = i;
+    impl_->stats.expert_cache = expert_cache_stats();
+    impl_->stats.slim_readiness = slim_readiness();
+
     // MAX_BATCH = 8 scratch buffers for batched prefill, dedup MoE, QSA indexer & M=2 MTP!
     impl_->b_res_hc      = ab(8u * 8192u * 4u);
     impl_->b_mtp_eh      = ab(4u * 4096u * 4u);
@@ -2896,7 +3608,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->b_idx_q_rot        = ab(512u * 4u);
     impl_->b_idx_scores       = ab(((impl_->max_seq + 3u) / 4u) * 4u);
     impl_->b_qsa_sel_pos      = ab(2056u * 4u);
-    impl_->b_logits           = ab((impl_->dflash_active ? 8u : 2u) * impl_->vocab_size * 4u);
+    impl_->b_logits           = ab(8u * impl_->vocab_size * 4u);
     impl_->b_argmax_v         = ab(64u * 4u);
     impl_->b_argmax_i         = ab(64u * 4u);
     impl_->b_argmax_out       = ab(8u * 4u);
@@ -2982,13 +3694,16 @@ bool Qwen4Engine::debug_trace(uint32_t token_id, std::string& err) {
     auto run_sync = [&](auto fn) {
       id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      fn(enc);
+      [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
+      if (!fn(cb, enc)) return false;
       [enc endEncoding];
       [cb commit];
       [cb waitUntilCompleted];
       if ([cb status] == MTLCommandBufferStatusError) {
-        std::fprintf(stderr, "  [GPU ERROR] %s\n", [[[cb error] localizedDescription] UTF8String]);
+        err = "Metal debug trace failed";
+        return false;
       }
+      return true;
     };
 
     float* ple_base = static_cast<float*>(impl_->b_ple_emb.contents);
@@ -2996,7 +3711,7 @@ bool Qwen4Engine::debug_trace(uint32_t token_id, std::string& err) {
     stats_of("ple_emb (CPU Q5_0)", impl_->b_ple_emb, 2048);
 
     const uint32_t hidden = 2048u;
-    run_sync([&](id<MTLComputeCommandEncoder> enc) {
+    if (!run_sync([&](id<MTLCommandBuffer> __strong&, id<MTLComputeCommandEncoder> __strong& enc) {
       [enc setComputePipelineState:impl_->pso_embed_hc];
       [enc setBuffer:impl_->tok_embd.buf offset:impl_->tok_embd.off atIndex:0];
       [enc setBuffer:impl_->b_res_hc offset:0 atIndex:1];
@@ -3004,20 +3719,18 @@ bool Qwen4Engine::debug_trace(uint32_t token_id, std::string& err) {
       [enc setBytes:&hidden length:sizeof(hidden) atIndex:3];
       [enc setBytes:&impl_->tok_embd_fmt length:sizeof(impl_->tok_embd_fmt) atIndex:4];
       [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    });
+      return true;
+    })) return false;
     stats_of("embed -> res_hc", impl_->b_res_hc, 8192);
 
     // Simplified debug trace
     reset_state();
-    run_sync([&](id<MTLComputeCommandEncoder> enc) {
-      impl_->encode_token_step(enc, token_id, 0u, 0u, true);
-    });
+    if (!run_sync([&](id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc) {
+      return impl_->encode_token_step(cb, enc, err, token_id, 0u, 0u, true);
+    })) return false;
     stats_of("final res_hc", impl_->b_res_hc, 8192);
     stats_of("final cur", impl_->b_cur, 2048);
     stats_of("final logits", impl_->b_logits, impl_->vocab_size);
-    const uint32_t* aid = static_cast<const uint32_t*>(impl_->b_argmax_out.contents);
-    std::fprintf(stderr, "  argmax_out = %u\n", aid[0]);
-    (void)err;
     return true;
   }
 }
@@ -3144,6 +3857,16 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       return params.cancel_flag && params.cancel_flag->load(std::memory_order_relaxed);
     };
 
+    // Include early cancellation and partial requests. Only completed steps mark the profile dirty.
+    struct FinishRequest {
+      Qwen4Engine& engine;
+      Qwen4Stats& result;
+      ~FinishRequest() {
+        engine.flush_expert_profile(true);
+        result.expert_cache = engine.impl_->stats.expert_cache = engine.expert_cache_stats();
+        result.slim_readiness = engine.impl_->stats.slim_readiness;
+      }
+    } finish{*this, out_stats};
     out_stats = impl_->stats;
     out_stats.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
     out_stats.cached_prefix_tokens = 0;
@@ -3273,14 +3996,18 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
 
       id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
       if (need_mtp_bridge) {
         // Populate blk.40 MTP KV at start_pos - 1 with (h_trunk[start_pos-1], prompt[start_pos])
         impl_->encode_mtp_step(enc, 0, static_cast<uint32_t>(prompt_ids[start_pos]), start_pos - 1u, false);
         need_mtp_bridge = false;
       }
-      impl_->encode_batch_step(enc, prompt_ids.data() + pos, B, pos, cur_ple_byte_off,
-                               is_last_batch, is_last_batch && fast_gpu_greedy,
-                               prompt_ids, n_prompt, use_dflash_decode);
+      if (!impl_->encode_batch_step(cb, enc, err, prompt_ids.data() + pos, B, pos, cur_ple_byte_off,
+                               is_last_batch && params.max_tokens > 0, is_last_batch && fast_gpu_greedy,
+                               prompt_ids, n_prompt, use_dflash_decode)) {
+        clear_prefix_cache();
+        return false;
+      }
       [enc endEncoding];
       [cb commit];
 
@@ -3302,6 +4029,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         impl_->ple_accel.wait_async();
       }
       if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal prefill error"; return false; }
+      impl_->record_step(B, B);
 
       const float* last_h = static_cast<const float*>(impl_->b_res_hc.contents) + uint64_t(B - 1u) * 8192u;
       impl_->active_seq.insert(impl_->active_seq.end(),
@@ -3317,7 +4045,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       }
     }
 
-    if (impl_->prompt_ckpt.tokens.empty() && n_prompt > 1u) {
+    if (params.max_tokens && impl_->prompt_ckpt.tokens.empty() && n_prompt > 1u) {
       impl_->snapshot_checkpoint(impl_->active_seq, impl_->active_last_res_hc.data());
     }
     if (last_batch_B > 1u && impl_->active_last_res_hc.size() == 8192u) {
@@ -3334,6 +4062,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       return true;
     }
 
+    if (!params.max_tokens) return true;
     int32_t prev2 = (n_prompt >= 2u) ? prompt_ids[n_prompt - 2u] : -1;
     int32_t prev1 = prompt_ids[n_prompt - 1u];
     const uint32_t* argmax_ptr = static_cast<const uint32_t*>(impl_->b_argmax_out.contents);
@@ -3363,7 +4092,21 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       const bool force_dflash = (force_env != nullptr && std::strcmp(force_env, "1") == 0);
       const bool can_use_mtp_gear = !force_dflash && impl_->mtp.loaded && impl_->b_mtp_pending_h && fast_gpu_greedy;
 
-      const uint32_t max_draft = std::clamp<uint32_t>(impl_->dflash_max_draft, 1u, 7u);
+      const double dyn_pool_ratio =
+          (impl_->dynamic_moe && impl_->layout.routed_expert_bytes > 0u)
+              ? (static_cast<double>(impl_->expert_cache.stats().capacity_bytes) /
+                 static_cast<double>(impl_->layout.routed_expert_bytes))
+              : 1.0;
+      const bool tight_dyn_moe = impl_->dynamic_moe && !force_dflash && (dyn_pool_ratio < 0.45);
+      const bool medium_dyn_moe =
+          impl_->dynamic_moe && !force_dflash && (dyn_pool_ratio >= 0.45 && dyn_pool_ratio < 0.70);
+      uint32_t max_draft = std::clamp<uint32_t>(impl_->dflash_max_draft, 1u, 7u);
+      if (tight_dyn_moe) {
+        max_draft = std::min<uint32_t>(max_draft, can_use_mtp_gear ? 2u : 1u);
+      } else if (medium_dyn_moe) {
+        max_draft = std::min<uint32_t>(max_draft, 3u);
+      }
+      const bool allow_dflash_turbo = !tight_dyn_moe || !can_use_mtp_gear;
       bool in_dflash_turbo = !can_use_mtp_gear;
       uint32_t mtp_accept_streak = 0u;
       uint32_t dflash_low_streak = 0u;
@@ -3461,17 +4204,22 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           impl_->fill_ple_slot(t0, prev1, prev2, ple_base);
           id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
           id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+          [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
           if (pending_inject_count > 0u) {
             impl_->dflash->encode_inject(enc, impl_->b_dflash_taps, 0, pending_inject_start, pending_inject_count);
             pending_inject_count = 0u;
           }
           encode_flush_pending_mtp(enc, true, t0, pos);
-          impl_->encode_token_step(enc, static_cast<uint32_t>(t0), pos, 0, true, fast_gpu_greedy, true);
+          if (!impl_->encode_token_step(cb, enc, err, static_cast<uint32_t>(t0), pos, 0, true, fast_gpu_greedy, true)) {
+            clear_prefix_cache();
+            return false;
+          }
           impl_->dflash->encode_inject(enc, impl_->b_dflash_taps, 0, pos, 1u);
           [enc endEncoding];
           [cb commit];
           [cb waitUntilCompleted];
           if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal M=1 decode error"; return false; }
+          impl_->record_step(1u, 1u);
 
           const float* h0 = static_cast<const float*>(impl_->b_res_hc.contents);
           impl_->active_seq.push_back(t0);
@@ -3509,6 +4257,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           // Gear 1 (General-Purpose Base Gear): Native blk.40 MTP (1-token draft, M=2 via enc_mat_m2 + Grouped MoE!)
           id<MTLCommandBuffer> cb_mtp = [impl_->queue commandBuffer];
           id<MTLComputeCommandEncoder> enc_mtp = [cb_mtp computeCommandEncoder];
+          [enc_mtp setBuffer:impl_->b_trap offset:0 atIndex:30];
           const uint32_t slot = pending_mtp_count; // preserve pending_mtp_h[0..slot-1] before commit!
           encode_flush_pending_mtp(enc_mtp, false, 0, 0);
           if (pos >= 1u && impl_->active_last_res_hc.size() == 8192u) {
@@ -3557,17 +4306,22 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           }
           id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
           id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+          [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
           if (pending_inject_count > 0u) {
             impl_->dflash->encode_inject(enc, impl_->b_dflash_taps, 0, pending_inject_start, pending_inject_count);
             pending_inject_count = 0u;
           }
           encode_flush_pending_mtp(enc, true, t0, pos);
-          impl_->encode_token_step(enc, static_cast<uint32_t>(t0), pos, 0, true, fast_gpu_greedy, true);
+          if (!impl_->encode_token_step(cb, enc, err, static_cast<uint32_t>(t0), pos, 0, true, fast_gpu_greedy, true)) {
+            clear_prefix_cache();
+            return false;
+          }
           impl_->dflash->encode_inject(enc, impl_->b_dflash_taps, 0, pos, 1u);
           [enc endEncoding];
           [cb commit];
           [cb waitUntilCompleted];
           if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal M=1 fallback error"; return false; }
+          impl_->record_step(1u, 1u);
 
           const float* h0 = static_cast<const float*>(impl_->b_res_hc.contents);
           impl_->active_seq.push_back(t0);
@@ -3613,20 +4367,24 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           impl_->fill_ple_batch(all_keys, M, ple_base);
         }
 
-        // Single-command-buffer M-token target trunk verification!
+        // M-token target trunk verification.
         // Flush any pending committed DFlash2 taps & MTP KV slots BEFORE trunk overwrites scratch!
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
         if (pending_inject_count > 0u) {
           impl_->dflash->encode_inject(enc, impl_->b_dflash_taps, 0, pending_inject_start, pending_inject_count);
           pending_inject_count = 0u;
         }
         encode_flush_pending_mtp(enc, true, t0, pos);
-        impl_->encode_verify_step_mb(enc, in_tok, M, pos, fast_gpu_greedy, true);
+        if (!impl_->encode_verify_step_mb(cb, enc, err, in_tok, M, pos, fast_gpu_greedy, true)) {
+          clear_prefix_cache();
+          return false;
+        }
         [enc endEncoding];
         [cb commit];
 
-        // While the GPU executes the ~25-32 ms 40-layer trunk pass, opportunistically pre-warm
+        // While the GPU executes the remaining commands, opportunistically pre-warm
         // up to 24 uncached PLE rows into the 192 MiB direct row cache (aborted instantly on GPU done).
         if (impl_->ple_table_ptr && impl_->ple_mult.size() >= 3u) {
           uint64_t spec_rows[32];
@@ -3768,7 +4526,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           out_stats.mtp_accepted += k;
           if (k == 1u) {
             mtp_accept_streak++;
-            if (mtp_accept_streak >= 6u) {
+            if (allow_dflash_turbo && mtp_accept_streak >= 6u) {
               // Sustained predictable streak -> promote to DFlash2 Turbo (M=5..7)
               in_dflash_turbo = true;
               cur_n_draft = std::min<uint32_t>(4u, max_draft);
@@ -3842,6 +4600,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           }
         }
 
+        impl_->record_step(commit_A, M);
         // Queue intermediate committed trunk hidden states [pos .. pos + commit_A - 2] for MTP KV sync
         if (impl_->mtp.loaded && impl_->b_mtp_pending_h && commit_A >= 2u) {
           float* dst_h = static_cast<float*>(impl_->b_mtp_pending_h.contents);
@@ -3882,6 +4641,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       if (pending_inject_count > 0u || (impl_->mtp.loaded && pending_mtp_count > 0u)) {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
         if (pending_inject_count > 0u) {
           impl_->dflash->encode_inject(enc, impl_->b_dflash_taps, 0, pending_inject_start, pending_inject_count);
           pending_inject_count = 0u;
@@ -3913,15 +4673,20 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
 
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
         if (impl_->mtp.loaded) {
           // Keep blk.40 MTP KV cache in sync for future greedy turns hitting active_seq!
           impl_->encode_mtp_step(enc, 0, static_cast<uint32_t>(t0), pos - 1u, false);
         }
-        impl_->encode_token_step(enc, static_cast<uint32_t>(t0), pos, 0, true, fast_gpu_greedy);
+        if (!impl_->encode_token_step(cb, enc, err, static_cast<uint32_t>(t0), pos, 0, true, fast_gpu_greedy)) {
+          clear_prefix_cache();
+          return false;
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal decode error"; return false; }
+        impl_->record_step(1u, 1u);
 
         const float* h0 = static_cast<const float*>(impl_->b_res_hc.contents);
         impl_->active_seq.push_back(t0);
@@ -3938,6 +4703,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
                                bool update_prev, NSUInteger prev_h_off, int32_t prev_tok, uint32_t prev_pos) -> int32_t {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
         if (update_prev) {
           impl_->encode_mtp_step(enc, prev_h_off, static_cast<uint32_t>(prev_tok), prev_pos, false);
         }
@@ -3950,6 +4716,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       auto sync_mtp_kv_only = [&](NSUInteger h_off, int32_t tok, uint32_t mpos) {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
         impl_->encode_mtp_step(enc, h_off, static_cast<uint32_t>(tok), mpos, false);
         [enc endEncoding];
         [cb commit];
@@ -3977,7 +4744,11 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         // Single-weight-read M=2 trunk verification!
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        impl_->encode_dual_step(enc, static_cast<uint32_t>(t0), static_cast<uint32_t>(d1), pos);
+        [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
+        if (!impl_->encode_dual_step(cb, enc, err, static_cast<uint32_t>(t0), static_cast<uint32_t>(d1), pos)) {
+          clear_prefix_cache();
+          return false;
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -3987,6 +4758,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         int32_t v1 = static_cast<int32_t>(argmax_ptr[1]); // True greedy token after d1
         out_stats.mtp_drafted++;
 
+        impl_->record_step(v0 == d1 ? 2u : 1u, 2u);
         if (v0 == d1) {
           // ACCEPTED!! Both t0 and d1 are committed in state[cur_db]!
           out_stats.mtp_accepted++;
@@ -4061,3 +4833,114 @@ uint64_t Qwen4Engine::mapped_size() const {
 }
 
 }  // namespace mdock
+
+#ifdef MD_QWEN4_ROUTING_TEST
+#include <cassert>
+
+// Standalone synthetic GPU test. No model, profile, or user data is opened.
+int main() {
+  @autoreleasepool {
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = [device newCommandQueue];
+    NSError* error = nil;
+    auto src = [NSString stringWithContentsOfFile:@"engine/metal/md_qwen4_kernels.metal"
+                                        encoding:NSUTF8StringEncoding error:&error];
+    auto lib = [device newLibraryWithSource:src options:nil error:&error];
+    if (!lib) { NSLog(@"%@", error); return 1; }
+    auto pipeline = [&](NSString* name) {
+      auto fn = [lib newFunctionWithName:name];
+      auto state = [device newComputePipelineStateWithFunction:fn error:nil];
+      assert(state);
+      return state;
+    };
+    auto buffer = [&](NSUInteger bytes) {
+      return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    };
+    auto logits = buffer(8 * 256 * 4), ids = buffer(64 * 4), weights = buffer(64 * 4);
+    auto schedule = buffer(72 * 8), table = buffer(256 * 4), obs = buffer(64 * 8);
+    auto trap = buffer(sizeof(mdock::ExpertTrapState)), partial = buffer(8 * 9 * 2048 * 4);
+    auto x = buffer(8 * 2048 * 4), router = buffer(256 * 2048 * 4), shared = buffer(2048 * 4);
+    auto gate = buffer(8 * 4);
+    auto* slots = static_cast<int32_t*>(table.contents);
+    auto* selected = static_cast<uint32_t*>(ids.contents);
+    auto* observations = static_cast<mdock::ExpertStepSlotObs*>(obs.contents);
+    auto& t = *static_cast<mdock::ExpertTrapState*>(trap.contents);
+    for (uint32_t b = 0; b < 8; ++b) {
+      static_cast<float*>(x.contents)[2048 * b + b] = 1;
+      for (uint32_t k = 0; k < 8; ++k)
+        static_cast<float*>(partial.contents)[(9 * b + k) * 2048] = 3;
+    }
+    auto saliency = pipeline(@"q4e_moe_saliency");
+    for (uint32_t batch : {1u, 2u, 8u}) {
+      auto top = pipeline(batch == 1 ? @"q4e_moe_router_topk" : @"q4e_moe_topk_mb");
+      auto logit = pipeline(batch == 1 ? @"q4e_moe_router_logits" : @"q4e_moe_logits_mb");
+      for (uint32_t width : {8u, 13u, 128u, 256u}) {
+        // Narrow layers have collisions across tokens. Wide layers exercise 64 distinct IDs.
+        const uint32_t unique = width >= 64 ? 8 * batch : 8;
+        for (uint32_t e = 0; e < width; ++e)
+          for (uint32_t b = 0; b < batch; ++b)
+            static_cast<float*>(router.contents)[2048 * e + b] =
+                e / 8 == (width >= 64 ? b : 0) ? 1.f : 0.f;
+        std::fill_n(static_cast<float*>(logits.contents), 8 * 256, 100.f);
+        std::array<uint32_t, 144> expected{};
+        for (bool miss : {false, true}) {
+          for (uint32_t i = 0; i < 256; ++i) slots[i] = 500 - i;
+          if (miss) slots[3] = -1;
+          t = {};
+          auto cb = [queue commandBuffer];
+          auto enc = [cb computeCommandEncoder];
+          [enc setBuffer:trap offset:0 atIndex:30];
+          [enc setComputePipelineState:logit];
+          [enc setBuffer:x offset:0 atIndex:0];
+          [enc setBuffer:router offset:0 atIndex:1];
+          [enc setBuffer:shared offset:0 atIndex:2];
+          [enc setBuffer:logits offset:0 atIndex:3];
+          [enc setBuffer:gate offset:0 atIndex:4];
+          [enc setBytes:&width length:4 atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((width + 7) / 8 + 1, batch, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [enc setComputePipelineState:top];
+          [enc setBuffer:logits offset:0 atIndex:0];
+          [enc setBuffer:ids offset:0 atIndex:1];
+          [enc setBuffer:weights offset:0 atIndex:2];
+          [enc setBuffer:schedule offset:0 atIndex:3];
+          [enc setBytes:&batch length:4 atIndex:4];
+          [enc setBuffer:table offset:0 atIndex:6];
+          [enc setBuffer:obs offset:0 atIndex:8];
+          for (uint32_t layer = 4; layer <= (miss ? 5u : 4u); ++layer) {
+            [enc setBytes:&layer length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          }
+          [enc setComputePipelineState:saliency];
+          [enc setBuffer:partial offset:0 atIndex:0];
+          [enc setBuffer:obs offset:0 atIndex:1];
+          [enc dispatchThreadgroups:MTLSizeMake(batch * 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          [enc endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          assert(cb.status == MTLCommandBufferStatusCompleted && t.tripped == uint32_t(miss));
+          assert(static_cast<float*>(gate.contents)[batch - 1] == 0.5f);
+          if (miss) {
+            assert(t.miss_layer == 4 && t.batch_size == batch && t.required_count == unique);
+            assert(t.missing_count == 1 && t.missing_ids[0] == 3);
+            for (uint32_t i = 0; i < unique; ++i) assert(t.required_ids[i] == i);
+            std::string err;
+            slots[3] = 497;
+            assert(mdock::remap_experts(batch, width, slots, 501, selected,
+                                        static_cast<uint32_t*>(schedule.contents), err));
+            assert(!std::memcmp(expected.data(), schedule.contents, 9 * batch * 8));
+          } else {
+            std::memcpy(expected.data(), schedule.contents, 9 * batch * 8);
+          }
+          for (uint32_t i = 0; i < batch * 8; ++i) {
+            assert(observations[i].logical_eid == i % unique);
+            assert(selected[i] == 500 - i % unique);
+            assert(observations[i].saliency == (miss ? 0.125f : 0.375f));
+          }
+        }
+      }
+    }
+    std::puts("Qwen4 Metal routing: 24 cases passed");
+  }
+}
+#endif

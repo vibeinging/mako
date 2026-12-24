@@ -278,11 +278,13 @@ bool GgufFile::open(const std::string& path, std::string& err) {
     std::string key;
     uint32_t vtype = 0;
     GgufValue val;
+    val.record_offset = c.pos;
     if (!c.read_str(key) || !c.read(vtype) || !c.read_value(vtype, val)) {
       err = "Failed parsing GGUF KV #" + std::to_string(i);
       close();
       return false;
     }
+    val.record_bytes = c.pos - val.record_offset;
     kv_[std::move(key)] = std::move(val);
   }
 
@@ -324,7 +326,7 @@ bool GgufFile::open(const std::string& path, std::string& err) {
     size_t bs = ggml_type_block_size(t.type);
     size_t bsz = ggml_type_byte_size(t.type);
     if (bs > 0 && bsz > 0) {
-      uint64_t n_blocks = (t.n_elements + bs - 1) / bs;
+      uint64_t n_blocks = 1 + (t.n_elements - 1) / bs;
       if (n_blocks > UINT64_MAX / bsz) {
         err = "Tensor byte size overflow";
         close();
@@ -526,6 +528,30 @@ static std::string find_ollama_binary() {
   return "ollama";
 }
 
+static bool has_gguf_extension(const std::filesystem::path& p);
+
+static std::vector<std::filesystem::path> mako_files() {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> roots, files;
+  if (const char* dir = std::getenv("MAKO_MODELS_DIR"); dir && *dir) roots.emplace_back(dir);
+  if (const char* home = std::getenv("HOME"); home && *home)
+    roots.emplace_back(fs::path(home) / "Library/Application Support/Mako/models");
+  std::unordered_set<std::string> seen;
+  for (const auto& root : roots) {
+    std::error_code ec;
+    fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+      const auto& p = it->path();
+      std::error_code fec;
+      if (!has_gguf_extension(p) || p.filename().string().starts_with(".") ||
+          !it->is_regular_file(fec)) continue;
+      auto canon = fs::canonical(p, fec);
+      if (!fec && seen.insert(canon.string()).second) files.push_back(p);
+    }
+  }
+  return files;
+}
+
 bool resolve_ollama_model_blobs(const std::string& model_or_path,
                                 std::vector<std::string>& out_paths,
                                 std::string& err) {
@@ -535,12 +561,31 @@ bool resolve_ollama_model_blobs(const std::string& model_or_path,
     out_paths.push_back(model_or_path);
     return true;
   }
+  const bool prefixed = model_or_path.starts_with("mako/");
+  const auto stem = prefixed ? model_or_path.substr(5) : model_or_path;
+  std::string mako;
+  bool ambiguous = false;
+  if (stem.find('/') == std::string::npos) {
+    for (const auto& p : mako_files()) {
+      if (p.stem() != stem) continue;
+      if (prefixed) {
+        out_paths.push_back(p.string());
+        return true;
+      }
+      ambiguous |= !mako.empty();
+      mako = p.string();
+    }
+  }
+  if (prefixed || ambiguous) {
+    err = prefixed ? "Unknown Mako model" : "Ambiguous model name, use mako/<stem>";
+    return false;
+  }
   // Safe validation: Ollama model name characters only
   for (char ch : model_or_path) {
     bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
               (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' ||
               ch == '_' || ch == '.' || ch == '/';
-    if (!ok) {
+    if (!ok && mako.empty()) {
       err = "Invalid model name: " + model_or_path;
       return false;
     }
@@ -573,6 +618,11 @@ bool resolve_ollama_model_blobs(const std::string& model_or_path,
         return true;
       }
     }
+  }
+
+  if (!mako.empty()) {
+    out_paths.push_back(mako);
+    return true;
   }
 
   // 2. Fallback to `ollama show --modelfile` when user stores models on a custom volume outside OLLAMA_MODELS
@@ -670,6 +720,9 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
     seen_blobs.insert(blob_key);
     results.push_back(std::move(info));
   };
+
+  for (const auto& p : mako_files())
+    add_candidate("mako/" + p.stem().string(), p.string(), "mako");
 
   // 1. Scan Ollama roots: $OLLAMA_MODELS and ~/.ollama/models (manifests + manifests-v2)
   std::vector<std::string> ollama_roots;

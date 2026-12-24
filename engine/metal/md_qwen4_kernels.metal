@@ -3,6 +3,66 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// Shared ABI with md_expert.h. Slot 30 stays bound for the entire serial encoder.
+struct ExpertTrapState {
+    uint32_t epoch, tripped, miss_layer, batch_size, required_count, missing_count;
+    uint32_t required_ids[64], missing_ids[64];
+};
+struct ExpertStepSlotObs {
+    uint32_t logical_eid;
+    float saliency;
+};
+static_assert(sizeof(ExpertTrapState) == 536 && sizeof(ExpertStepSlotObs) == 8, "Expert ABI");
+
+// Called by lane zero after selection. On a miss leave every ID logical so the
+// host can rebind the schedule after eviction, including hits moved by the fill.
+inline bool q4e_route_slots(device uint32_t* ids, device const float* weights,
+                            device const int32_t* slots, device ExpertTrapState* trap,
+                            device ExpertStepSlotObs* obs, uint layer, uint batch) {
+    bool miss = false;
+    for (uint i = 0; i < batch * 8u; ++i) {
+        uint eid = ids[i];
+        obs[i] = ExpertStepSlotObs{eid, weights[i]};
+        miss |= slots[eid] < 0;
+    }
+    if (!miss) {
+        for (uint i = 0; i < batch * 8u; ++i) ids[i] = uint(slots[ids[i]]);
+        return true;
+    }
+    uint seen[8] = {};
+    uint required = 0, missing = 0;
+    for (uint i = 0; i < batch * 8u; ++i) {
+        uint eid = ids[i], bit = 1u << (eid & 31u);
+        if (seen[eid >> 5] & bit) continue;
+        seen[eid >> 5] |= bit;
+        trap->required_ids[required++] = eid;
+        if (slots[eid] < 0) trap->missing_ids[missing++] = eid;
+    }
+    trap->miss_layer = layer;
+    trap->batch_size = batch;
+    trap->required_count = required;
+    trap->missing_count = missing;
+    return false;
+}
+
+kernel void q4e_moe_saliency(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const float4* partial [[buffer(0)]],
+    device ExpertStepSlotObs* obs [[buffer(1)]],
+    uint i [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    uint base = ((i / 8u) * 9u + i % 8u) * 512u;
+    float sum = 0.0f;
+    for (uint j = lane; j < 512u; j += 32u) {
+        float4 v = partial[base + j];
+        sum += dot(v, v);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) obs[i].saliency *= sqrt(sum);
+}
+
 // ============================================================================
 // Mako Native Metal Kernels for Qwen4-35B-A3B (qwen4exp)
 // 100% Exact Math:
@@ -309,6 +369,7 @@ kernel void q4e_embed_hc_init_q4k(
 // ----------------------------------------------------------------------------
 // 2A. Grouped per-stream RMSNorm: grid=(4,1,1), TG=(256,1,1)
 kernel void q4e_hc_norm(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* res_hc [[buffer(0)]], // [4, 2048]
     device const float* w_norm [[buffer(1)]], // [4, 2048]
     device float*       xn     [[buffer(2)]], // [4, 2048]
@@ -318,6 +379,7 @@ kernel void q4e_hc_norm(
     uint sg_id     [[simdgroup_index_in_threadgroup]],
     uint lane      [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float sg_sum[8];
     const uint32_t off = stream_id * 2048u;
     float ss = 0.0f;
@@ -342,11 +404,13 @@ kernel void q4e_hc_norm(
 // 2B. Fused HC Gate & Stream Mean: cur[d] = 0.25 * sum_{s=0..3} xn[s,d] * sigmoid(gate[s,d])
 //     Grid: (2048/256 = 8, 1, 1), TG: (256, 1, 1)
 kernel void q4e_hc_gate_mix(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* xn   [[buffer(0)]], // [4, 2048]
     device const float* gate [[buffer(1)]], // [4, 2048]
     device float*       cur  [[buffer(2)]], // [2048]
     uint tid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     if (tid >= 2048u) return;
     float acc = 0.0f;
     #pragma unroll
@@ -361,11 +425,13 @@ kernel void q4e_hc_gate_mix(
 // 2C. Fused HC Combine: res_hc[s, d] += block_out[d] * (2.0 * sigmoid(inject[s]))
 //     Grid: (8192/256 = 32, 1, 1), TG: (256, 1, 1)
 kernel void q4e_hc_combine(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device float*       res_hc    [[buffer(0)]], // [4, 2048]
     device const float* block_out [[buffer(1)]], // [2048]
     device const float* inject    [[buffer(2)]], // [4] (stored at lo_inject + 256)
     uint tid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     if (tid >= 8192u) return;
     const uint32_t s = tid >> 11;       // 0..3
     const uint32_t d = tid & 2047u;     // 0..2047
@@ -379,6 +445,7 @@ kernel void q4e_hc_combine(
 //    and prevent FP16 overflow/underflow across 40 hybrid DeltaNet + HC layers!
 // ----------------------------------------------------------------------------
 kernel void q4e_gemv_q4k_f32(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q4_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
     device float*                y [[buffer(2)]],
@@ -387,6 +454,7 @@ kernel void q4e_gemv_q4k_f32(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -436,6 +504,7 @@ kernel void q4e_gemv_q4k_f32(
 
 // High-Speed Q5_K GEMV (FP32 activations -> FP32 output, K % 256 == 0)
 kernel void q4e_gemv_q5k_f32(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q5_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
     device float*                y [[buffer(2)]],
@@ -444,6 +513,7 @@ kernel void q4e_gemv_q5k_f32(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -493,6 +563,7 @@ kernel void q4e_gemv_q5k_f32(
 
 // High-Speed Zero-Copy Q8_0 GEMV (FP32 activations -> FP32 output, K % 32 == 0, 4-block vectorized!)
 kernel void q4e_gemv_q8_0_f32(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q8_0_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
     device float*                y [[buffer(2)]],
@@ -501,6 +572,7 @@ kernel void q4e_gemv_q8_0_f32(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -553,6 +625,7 @@ kernel void q4e_gemv_q8_0_f32(
 }
 
 kernel void q4e_gemv_q6k_f32(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q6_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
     device float*                y [[buffer(2)]],
@@ -561,6 +634,7 @@ kernel void q4e_gemv_q6k_f32(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     // 4 SGs (128 threads) x 2 rows/SG = 8 rows/TG -> halved register pressure, higher occupancy on M4 Pro!
     const uint32_t row_base = (tg_id * 4u + sg_id) * 2u;
     if (row_base >= p.N) return;
@@ -608,6 +682,7 @@ inline float dot_q4_8_f32(uint32_t w, float s, float b, float4 x0, float4 x1, fl
 }
 
 kernel void q4e_gemv_q4_32_f32(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
     device const float*    x  [[buffer(2)]],
@@ -617,6 +692,7 @@ kernel void q4e_gemv_q4_32_f32(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -679,6 +755,7 @@ kernel void q4e_gemv_q4_32_f32(
 //    Grid: (4, 1, 1) (1 TG per HC stream!), TG: (256, 1, 1)
 // ----------------------------------------------------------------------------
 kernel void q4e_ple_fuse(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device float*        res_hc      [[buffer(0)]], // [4, 2048]
     device const float*  ple_key     [[buffer(1)]], // [4, 2048]
     device const float*  ple_val     [[buffer(2)]], // [2048]
@@ -693,6 +770,7 @@ kernel void q4e_ple_fuse(
     uint sg_id     [[simdgroup_index_in_threadgroup]],
     uint lane      [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float sg_k[8], sg_q[8], sg_dot[8], sg_c[8];
     const uint32_t off = stream_id * 2048u;
 
@@ -788,6 +866,7 @@ kernel void q4e_ple_fuse(
 //        Grid: (8192/256 = 32, 1, 1), TG: (256, 1, 1)
 // ----------------------------------------------------------------------------
 kernel void q4e_gdn_conv_silu(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* qkv_mixed [[buffer(0)]], // [8192] (first 8192 of qkvz[12288])
     device const float* conv_w    [[buffer(1)]], // [8192, 4] (ggml ne[0]=4, ne[1]=8192)
     device float*       conv_hist [[buffer(2)]], // [3, 8192] (slot 0=t-3, 1=t-2, 2=t-1)
@@ -799,6 +878,7 @@ kernel void q4e_gdn_conv_silu(
     device float*       gate_out  [[buffer(8)]], // [32]
     uint tid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     if (tid < 8192u) {
         const float x = qkv_mixed[tid];
         const float h0 = conv_hist[0u * 8192u + tid];
@@ -823,11 +903,13 @@ kernel void q4e_gdn_conv_silu(
 
 // 5B. L2 Normalize q[16, 128] and k[16, 128] in place (32 TGs x 32 threads = 1 SG/head!)
 kernel void q4e_gdn_l2norm_qk(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device float*   qkv_conv [[buffer(0)]], // q=[0..2047], k=[2048..4095]
     constant float& eps      [[buffer(1)]],
     uint head_id [[threadgroup_position_in_grid]], // 0..31 (0..15=q, 16..31=k)
     uint lane    [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     device float* v = qkv_conv + head_id * 128u;
     float4 x = *(device const float4*)(v + lane * 4u);
     float ss = simd_sum(dot(x, x));
@@ -841,6 +923,7 @@ kernel void q4e_gdn_l2norm_qk(
 //     - Each thread j owns 1 full contiguous row S[hv][j][0..127] (float4 vectorized!).
 //     - Computes decay, pred, delta, state update, out[j], RMSNorm(out)*ssm_norm*sigmoid(z) in ONE dispatch!
 kernel void q4e_gdn_step_norm(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* qkv_conv  [[buffer(0)]], // q[16,128] | k[16,128] | v[32,128]
     device const float* z_gate    [[buffer(1)]], // [32, 128] (at qkvz + 8192)
     device const float* beta_in   [[buffer(2)]], // [32]
@@ -854,6 +937,7 @@ kernel void q4e_gdn_step_norm(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float q_s[128];
     threadgroup float k_s[128];
     threadgroup float sg_ss[4];
@@ -914,6 +998,7 @@ kernel void q4e_gdn_step_norm(
 //        Grid: (16 + 2 = 18, 1, 1), TG: (32, 1, 1)
 // ----------------------------------------------------------------------------
 kernel void q4e_attn_qknorm_rope_kv(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* Qfull    [[buffer(0)]], // [16, 512] interleaved [Q(256) | gate(256)]
     device const float* K_in     [[buffer(1)]], // [2, 256]
     device const float* V_in     [[buffer(2)]], // [2, 256]
@@ -926,6 +1011,7 @@ kernel void q4e_attn_qknorm_rope_kv(
     uint tg_id [[threadgroup_position_in_grid]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t D = p.head_dim;       // 256
     const uint32_t R = p.rope_dim;       // 64
     const uint32_t half_r = R >> 1;      // 32
@@ -981,6 +1067,7 @@ kernel void q4e_attn_qknorm_rope_kv(
 
 // 6B. Split-K GQA Flash Decoding (D=256, H=16/2 -> gqa=8, 1 TG = 8 SGs = 256 threads)
 kernel void q4e_flash_decode_d256(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const half*  Q          [[buffer(0)]],
     device const half*  K_cache    [[buffer(1)]],
     device const half*  V_cache    [[buffer(2)]],
@@ -992,6 +1079,7 @@ kernel void q4e_flash_decode_d256(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     constexpr uint32_t HEAD_DIM = 256u;
     constexpr uint32_t TILE_T = 8u;
     threadgroup half k_smem[TILE_T * HEAD_DIM];
@@ -1052,6 +1140,7 @@ kernel void q4e_flash_decode_d256(
 
 // 6C. Reduce + Fused Attention Output Sigmoid Gate (reads gate from Qfull[h, 256..511]!)
 kernel void q4e_flash_reduce_gated(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*  partial_o  [[buffer(0)]],
     device const float2* partial_ml [[buffer(1)]],
     device const float*  Qfull      [[buffer(2)]], // [16, 512]
@@ -1060,6 +1149,7 @@ kernel void q4e_flash_reduce_gated(
     uint head_id [[threadgroup_position_in_grid]],
     uint lane    [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     if (head_id >= p.n_heads) return;
     float m_max = -1e30f;
     for (uint32_t s = 0; s < p.split_k; ++s) {
@@ -1087,6 +1177,8 @@ kernel void q4e_flash_reduce_gated(
 //        TG: (128, 1, 1) (4 SIMDgroups, 2 experts/SG = 8 experts/TG)
 // ----------------------------------------------------------------------------
 kernel void q4e_moe_router_logits(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    constant uint32_t& n_experts [[buffer(5)]],
     device const float* x          [[buffer(0)]], // [2048]
     device const float* router_w   [[buffer(1)]], // [256, 2048] F32
     device const float* shexp_gw   [[buffer(2)]], // [2048] F32
@@ -1096,7 +1188,8 @@ kernel void q4e_moe_router_logits(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
-    if (tg_id == 32u) {
+    if (trap && trap->tripped != 0u) return;
+    if (tg_id == (n_experts + 7u) / 8u) {
         if (sg_id != 0u) return;
         float acc = 0.0f;
         for (uint32_t k = lane * 4u; k < 2048u; k += 128u) {
@@ -1107,26 +1200,33 @@ kernel void q4e_moe_router_logits(
         return;
     }
     const uint32_t e0 = (tg_id * 4u + sg_id) * 2u;
+    if (e0 >= n_experts) return;
     const uint32_t e1 = e0 + 1u;
     device const float* w0 = router_w + uint64_t(e0) * 2048u;
-    device const float* w1 = router_w + uint64_t(e1) * 2048u;
+    device const float* w1 = router_w + uint64_t(min(e1, n_experts - 1u)) * 2048u;
     float a0 = 0.0f, a1 = 0.0f;
     for (uint32_t k = lane * 4u; k < 2048u; k += 128u) {
         float4 xv = *(device const float4*)(x + k);
         a0 += dot(xv, *(device const float4*)(w0 + k));
-        a1 += dot(xv, *(device const float4*)(w1 + k));
+        if (e1 < n_experts) a1 += dot(xv, *(device const float4*)(w1 + k));
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1);
-    if (lane == 0u) { logits[e0] = a0; logits[e1] = a1; }
+    if (lane == 0u) { logits[e0] = a0; if (e1 < n_experts) logits[e1] = a1; }
 }
 
 // 7B. 32-Lane SIMD Top-8 + Softmax on GPU (zero CPU readback, NaN-safe!)
 kernel void q4e_moe_router_topk(
+    device ExpertTrapState* trap [[buffer(30)]],
+    constant uint32_t& n_experts [[buffer(5)]],
+    device const int32_t* slot_table [[buffer(6)]],
+    constant uint32_t& layer_idx [[buffer(7)]],
+    device ExpertStepSlotObs* step_obs [[buffer(8)]],
     device const float* logits     [[buffer(0)]],
     device uint32_t*    expert_ids [[buffer(1)]],
     device float*       expert_wts [[buffer(2)]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     float vals[8];
     uint32_t ids[8];
     float local_max = -1e30f;
@@ -1134,7 +1234,7 @@ kernel void q4e_moe_router_topk(
     for (uint32_t j = 0; j < 8u; ++j) {
         uint32_t idx = lane + j * 32u;
         ids[j] = idx;
-        vals[j] = logits[idx];
+        vals[j] = idx < n_experts ? logits[idx] : -1e30f;
         local_max = max(local_max, vals[j]);
     }
     const float global_max = simd_max(local_max);
@@ -1153,8 +1253,8 @@ kernel void q4e_moe_router_topk(
         uint32_t win_id = simd_min(is_win ? ids[best_j] : 0xFFFFFFFFu);
         if (is_win && ids[best_j] == win_id) vals[best_j] = -1e30f;
 
-        uint32_t safe_id = (win_id < 256u) ? win_id : 0u;
-        float safe_v = (win_id < 256u) ? win_v : global_max;
+        uint32_t safe_id = (win_id < n_experts) ? win_id : 0u;
+        float safe_v = (win_id < n_experts) ? win_v : global_max;
         if (lane == 0u) {
             expert_ids[k] = safe_id;
             float w = exp(safe_v - global_max);
@@ -1166,12 +1266,22 @@ kernel void q4e_moe_router_topk(
         float inv = 1.0f / max(sum_w, 1e-12f);
         for (uint32_t k = 0; k < 8u; ++k) expert_wts[k] = chosen_w[k] * inv;
     }
+    bool hit = true;
+    if (lane == 0u) {
+        hit = q4e_route_slots(expert_ids, expert_wts, slot_table, trap, step_obs, layer_idx, 1u);
+    }
+    const uint32_t all_hit = simd_broadcast(uint(hit), 0u);
+    if (!all_hit) {
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0u) trap->tripped = 1u;
+    }
 }
 
 // 7C. FUSED ROUTED + SHARED EXPERT GATE+UP+SWIGLU (Q4_K / Q5_K / Q6_K / Q8_0 Zero-Copy!)
 //     Grid: (512/4 = 128, 9 or 8 or 1, 1), slot = slot_base + tg_id.y (0..7 routed, 8 shared!)
 //     TG: (64, 1, 1) -> 2 SGs, 2 rows/SG = 4 rows/TG!
 kernel void q4e_moe_gate_up_q4k(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]], // [2048]
     device const block_q4_K_raw* gate_exps  [[buffer(1)]], // [256, 512, 8 blocks]
     device const block_q4_K_raw* up_exps    [[buffer(2)]], // [256, 512, 8 blocks]
@@ -1184,6 +1294,7 @@ kernel void q4e_moe_gate_up_q4k(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t slot = slot_base + tg_id.y; // 0..7 routed, 8 shared
     const uint32_t r0 = (tg_id.x * 2u + sg_id) * 2u;
     const uint32_t r1 = r0 + 1u;
@@ -1224,6 +1335,7 @@ kernel void q4e_moe_gate_up_q4k(
 }
 
 kernel void q4e_moe_gate_up_q5k(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q5_K_raw* gate_exps  [[buffer(1)]],
     device const block_q5_K_raw* up_exps    [[buffer(2)]],
@@ -1236,6 +1348,7 @@ kernel void q4e_moe_gate_up_q5k(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t slot = slot_base + tg_id.y;
     const uint32_t r0 = (tg_id.x * 2u + sg_id) * 2u;
     const uint32_t r1 = r0 + 1u;
@@ -1276,6 +1389,7 @@ kernel void q4e_moe_gate_up_q5k(
 }
 
 kernel void q4e_moe_gate_up_q6k(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q6_K_raw* gate_exps  [[buffer(1)]],
     device const block_q6_K_raw* up_exps    [[buffer(2)]],
@@ -1288,6 +1402,7 @@ kernel void q4e_moe_gate_up_q6k(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t slot = slot_base + tg_id.y;
     const uint32_t r0 = (tg_id.x * 2u + sg_id) * 2u;
     const uint32_t r1 = r0 + 1u;
@@ -1326,6 +1441,7 @@ kernel void q4e_moe_gate_up_q6k(
 }
 
 kernel void q4e_moe_gate_up_q8_0(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q8_0_raw* gate_exps  [[buffer(1)]],
     device const block_q8_0_raw* up_exps    [[buffer(2)]],
@@ -1338,6 +1454,7 @@ kernel void q4e_moe_gate_up_q8_0(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t slot = slot_base + tg_id.y;
     const uint32_t r0 = (tg_id.x * 2u + sg_id) * 2u;
     const uint32_t r1 = r0 + 1u;
@@ -1454,6 +1571,7 @@ inline void moe_down_add_shexp_m1(
 // 7D. FUSED 8-ROUTED + 1-SHARED EXPERT DOWN + WEIGHTED REDUCTION (Q6_K / Q4_K / Q5_K / Q8_0 routed + any shared!)
 //     Grid: (2048/8 = 256, 1, 1), TG: (64, 1, 1) -> 2 SGs x 4 rows = 8 rows/TG!
 kernel void q4e_moe_down_reduce_q6k(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]], // [9, 512] FP32
     device const block_q6_K_raw* down_exps  [[buffer(1)]], // [256, 2048, 2 blocks]
     device const uint8_t*        down_sh    [[buffer(2)]], // [2048, any quant]
@@ -1466,6 +1584,7 @@ kernel void q4e_moe_down_reduce_q6k(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id * 2u + sg_id) * 4u;
     if (r0 >= 2048u) return;
     const uint32_t is = lane >> 4;
@@ -1509,6 +1628,7 @@ kernel void q4e_moe_down_reduce_q6k(
 }
 
 kernel void q4e_moe_down_reduce_q4k(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q4_K_raw* down_exps  [[buffer(1)]],
     device const uint8_t*        down_sh    [[buffer(2)]],
@@ -1521,6 +1641,7 @@ kernel void q4e_moe_down_reduce_q4k(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id * 2u + sg_id) * 4u;
     if (r0 >= 2048u) return;
     const uint32_t pair = lane >> 3;
@@ -1565,6 +1686,7 @@ kernel void q4e_moe_down_reduce_q4k(
 }
 
 kernel void q4e_moe_down_reduce_q5k(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q5_K_raw* down_exps  [[buffer(1)]],
     device const uint8_t*        down_sh    [[buffer(2)]],
@@ -1577,6 +1699,7 @@ kernel void q4e_moe_down_reduce_q5k(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id * 2u + sg_id) * 4u;
     if (r0 >= 2048u) return;
     const uint32_t pair = lane >> 3;
@@ -1621,6 +1744,7 @@ kernel void q4e_moe_down_reduce_q5k(
 }
 
 kernel void q4e_moe_down_reduce_q8_0(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q8_0_raw* down_exps  [[buffer(1)]],
     device const uint8_t*        down_sh    [[buffer(2)]],
@@ -1633,6 +1757,7 @@ kernel void q4e_moe_down_reduce_q8_0(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id * 2u + sg_id) * 4u;
     if (r0 >= 2048u) return;
     const uint32_t b_sub = lane >> 3;
@@ -1803,6 +1928,7 @@ kernel void q4e_mtp_prep(
 // 9B. Single-Weight-Read Dual-Token (M=2) Q4_32 / Q4_K / Q6_K GEMV!
 //     Reads every weight block ONCE from DRAM, computes y[0, N] AND y[1, N] simultaneously!
 kernel void q4e_gemv_q4_32_m2(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
     device const float*    x  [[buffer(2)]], // [2, K]
@@ -1812,6 +1938,7 @@ kernel void q4e_gemv_q4_32_m2(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -1918,6 +2045,7 @@ inline void dot_q4k_blk_m2(device const block_q4_K_raw* blk, uint32_t lane, uint
 }
 
 kernel void q4e_gemv_q4k_m2(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q4_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [2, K]
     device float*                y [[buffer(2)]], // [2, N]
@@ -1926,6 +2054,7 @@ kernel void q4e_gemv_q4k_m2(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -2014,6 +2143,7 @@ inline void dot_q6k_blk_m2(device const block_q6_K_raw* blk, uint32_t lane, uint
 }
 
 kernel void q4e_gemv_q6k_m2(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q6_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [2, K]
     device float*                y [[buffer(2)]], // [2, N]
@@ -2022,6 +2152,7 @@ kernel void q4e_gemv_q6k_m2(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     // 4 SGs (128 threads) x 2 rows/SG = 8 rows/TG -> halved register pressure on 398 MB LM Head & attn_qkv_gate!
     const uint32_t row_base = (tg_id * 4u + sg_id) * 2u;
     if (row_base >= p.N) return;
@@ -2099,6 +2230,7 @@ inline void dot_q5k_blk_m2(device const block_q5_K_raw* blk, uint32_t lane, uint
 }
 
 kernel void q4e_gemv_q5k_m2(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q5_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [2, x_stride]
     device float*                y [[buffer(2)]], // [2, N]
@@ -2107,6 +2239,7 @@ kernel void q4e_gemv_q5k_m2(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -2162,6 +2295,7 @@ kernel void q4e_gemv_q5k_m2(
 }
 
 kernel void q4e_gemv_q8_0_m2(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q8_0_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [2, x_stride]
     device float*                y [[buffer(2)]], // [2, N]
@@ -2170,6 +2304,7 @@ kernel void q4e_gemv_q8_0_m2(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
@@ -2235,6 +2370,7 @@ kernel void q4e_gemv_q8_0_m2(
 
 // 9C. Double-Buffered O(1)-Rollback PLE & Gated DeltaNet Kernels (read from src_hist/state, write to dst_hist/state!)
 kernel void q4e_ple_fuse_db(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device float*        res_hc         [[buffer(0)]],
     device const float*  ple_key        [[buffer(1)]],
     device const float*  ple_val        [[buffer(2)]],
@@ -2250,6 +2386,7 @@ kernel void q4e_ple_fuse_db(
     uint sg_id     [[simdgroup_index_in_threadgroup]],
     uint lane      [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float sg_k[8], sg_q[8], sg_dot[8], sg_c[8];
     const uint32_t off = stream_id * 2048u;
 
@@ -2319,6 +2456,7 @@ kernel void q4e_ple_fuse_db(
 }
 
 kernel void q4e_gdn_conv_silu_db(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* qkv_mixed     [[buffer(0)]],
     device const float* conv_w        [[buffer(1)]],
     device const float* conv_hist_in  [[buffer(2)]],
@@ -2331,6 +2469,7 @@ kernel void q4e_gdn_conv_silu_db(
     device float*       gate_out      [[buffer(9)]],
     uint tid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     if (tid < 8192u) {
         const float x = qkv_mixed[tid];
         const float h0 = conv_hist_in[0u * 8192u + tid];
@@ -2353,6 +2492,7 @@ kernel void q4e_gdn_conv_silu_db(
 }
 
 kernel void q4e_gdn_step_norm_db(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* qkv_conv      [[buffer(0)]],
     device const float* z_gate        [[buffer(1)]],
     device const float* beta_in       [[buffer(2)]],
@@ -2367,6 +2507,7 @@ kernel void q4e_gdn_step_norm_db(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float q_s[128];
     threadgroup float k_s[128];
     threadgroup float sg_ss[4];
@@ -2430,6 +2571,7 @@ struct Q4eGemmParams {
 
 // 10A. Batched Swizzled Q4_32 GEMM (4 SGs = 128 threads, 1 row/SG, acc[8] in registers)
 kernel void q4e_gemm_q4_32_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
     device const float*    x  [[buffer(2)]], // [B, x_stride]
@@ -2439,6 +2581,7 @@ kernel void q4e_gemm_q4_32_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
 
@@ -2485,6 +2628,7 @@ kernel void q4e_gemm_q4_32_mb(
 // 10A-MMA. 256-K Superblock-Tiled Full-FP32 Simdgroup-Matrix Q4_32 GEMM (K % 256 == 0, B=2..8)
 //          Grid: ((N + 31) / 32, 1, 1), TG: (128, 1, 1) (4 SGs x 8 rows = 32 rows/TG, ONLY 8 barriers for K=2048!)
 kernel void q4e_gemm_q4_32_mma_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
     device const float*    x  [[buffer(2)]], // [B, x_stride]
@@ -2495,6 +2639,7 @@ kernel void q4e_gemm_q4_32_mma_mb(
     uint  sg_id [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 4u + sg_id) * 8u;
     const uint32_t B        = p.B;
     const uint32_t k_words  = p.K >> 3;
@@ -2579,6 +2724,7 @@ kernel void q4e_gemm_q4_32_mma_mb(
 // 10A-2R. Zero-Barrier 2-Row/SG Swizzled Q4_32 Batched GEMM (for N < 4096: hc_down, ssm_out, attn_kv!)
 //         Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1) -> 0 bytes smem, 0 barriers, 2.6x faster on small-N!
 kernel void q4e_gemm_q4_32_2row_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
     device const float*    x  [[buffer(2)]], // [B, x_stride]
@@ -2588,6 +2734,7 @@ kernel void q4e_gemm_q4_32_2row_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id * 2u + sg_id) * 2u;
     if (r0 >= p.N) return;
     const uint32_t r1 = min(r0 + 1u, p.N - 1u);
@@ -2696,6 +2843,7 @@ kernel void q4e_gemm_q4_32_2row_mb(
 
 // 10B. Batched Raw Q4_K GEMM (4 SGs = 128 threads, 1 row/SG, acc[8] in registers)
 kernel void q4e_gemm_q4k_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q4_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
     device float*                y [[buffer(2)]], // [B, N]
@@ -2704,6 +2852,7 @@ kernel void q4e_gemm_q4k_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
 
@@ -2770,6 +2919,7 @@ kernel void q4e_gemm_q4k_mb(
 
 // 10C. Batched Raw Q6_K GEMM (4 SGs = 128 threads, 1 row/SG, acc[8] in registers)
 kernel void q4e_gemm_q6k_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q6_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
     device float*                y [[buffer(2)]], // [B, N]
@@ -2778,6 +2928,7 @@ kernel void q4e_gemm_q6k_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
 
@@ -2834,6 +2985,7 @@ kernel void q4e_gemm_q6k_mb(
 // 10C-MMA. 256-K Superblock-Tiled Full-FP32 Simdgroup-Matrix Q6_K GEMM (untouched Q6_K LM Head & dense!)
 //          Grid: ((N + 31) / 32, 1, 1), TG: (128, 1, 1)
 kernel void q4e_gemm_q6k_mma_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q6_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
     device float*                y [[buffer(2)]], // [B, N]
@@ -2843,6 +2995,7 @@ kernel void q4e_gemm_q6k_mma_mb(
     uint  sg_id [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 4u + sg_id) * 8u;
     const uint32_t B        = p.B;
     const uint32_t n_blocks = p.K >> 8;
@@ -2935,6 +3088,7 @@ kernel void q4e_gemm_q6k_mma_mb(
 
 // 10D. Batched Q5_K, Q8_0, BF16, F16, F32 GEMM (supports B=1..8, scale, flags bit 0/1)
 kernel void q4e_gemm_q5k_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q5_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
     device float*                y [[buffer(2)]], // [B, N]
@@ -2943,6 +3097,7 @@ kernel void q4e_gemm_q5k_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
 
@@ -3012,6 +3167,7 @@ kernel void q4e_gemm_q5k_mb(
 
 // 10D-Q5K-MMA. 256-K Superblock-Tiled Full-FP32 Simdgroup-Matrix Q5_K GEMM (N >= 2048, K % 256 == 0)
 kernel void q4e_gemm_q5k_mma_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q5_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
     device float*                y [[buffer(2)]],
@@ -3021,6 +3177,7 @@ kernel void q4e_gemm_q5k_mma_mb(
     uint  sg_id [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 4u + sg_id) * 8u;
     const uint32_t B        = p.B;
     const uint32_t n_blocks = p.K >> 8;
@@ -3130,6 +3287,7 @@ kernel void q4e_gemm_q5k_mma_mb(
 // 10D-Q8_0-2R. Zero-Barrier 2-Row/SG Batched Q8_0 GEMM (for N < 2048 or K % 256 != 0)
 //              Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1)
 kernel void q4e_gemm_q8_0_2row_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q8_0_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
     device float*                y [[buffer(2)]], // [B, N]
@@ -3138,6 +3296,7 @@ kernel void q4e_gemm_q8_0_2row_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id * 2u + sg_id) * 2u;
     if (r0 >= p.N) return;
     const uint32_t r1 = min(r0 + 1u, p.N - 1u);
@@ -3193,6 +3352,7 @@ kernel void q4e_gemm_q8_0_2row_mb(
 //               Powers 528 MB Q8_0 output.weight LM Head & all large Q8_0 dense projections!
 //               Grid: ((N + 31) / 32, 1, 1), TG: (128, 1, 1)
 kernel void q4e_gemm_q8_0_mma_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q8_0_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
     device float*                y [[buffer(2)]], // [B, N]
@@ -3202,6 +3362,7 @@ kernel void q4e_gemm_q8_0_mma_mb(
     uint  sg_id [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t row_base = (tg_id * 4u + sg_id) * 8u;
     const uint32_t B        = p.B;
     const uint32_t n_blocks = p.K >> 5;
@@ -3283,6 +3444,7 @@ inline float bf16_to_f32_q4e(uint16_t b) {
 }
 
 kernel void q4e_gemm_bf16_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const uint16_t* W [[buffer(0)]], // [N, K] BF16
     device const float*    x [[buffer(1)]], // [B, x_stride] FP32
     device float*          y [[buffer(2)]], // [B, N] FP32
@@ -3291,6 +3453,7 @@ kernel void q4e_gemm_bf16_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
     const uint32_t B = p.B;
@@ -3315,6 +3478,7 @@ kernel void q4e_gemm_bf16_mb(
 }
 
 kernel void q4e_gemm_f16_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const half*     W [[buffer(0)]], // [N, K] F16
     device const float*    x [[buffer(1)]], // [B, x_stride] FP32
     device float*          y [[buffer(2)]], // [B, N] FP32
@@ -3323,6 +3487,7 @@ kernel void q4e_gemm_f16_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
     const uint32_t B = p.B;
@@ -3345,6 +3510,7 @@ kernel void q4e_gemm_f16_mb(
 }
 
 kernel void q4e_gemm_f32_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*    W [[buffer(0)]], // [N, K] F32
     device const float*    x [[buffer(1)]], // [B, x_stride] FP32
     device float*          y [[buffer(2)]], // [B, N] FP32
@@ -3353,6 +3519,7 @@ kernel void q4e_gemm_f32_mb(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
     const uint32_t B = p.B;
@@ -3381,6 +3548,8 @@ kernel void q4e_gemm_f32_mb(
 // 10E-1. Batched Router Logits [B, 256] + Shared Gate [B]
 //        Grid: (33, B, 1), TG: (128, 1, 1)
 kernel void q4e_moe_logits_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    constant uint32_t& n_experts [[buffer(5)]],
     device const float* x          [[buffer(0)]], // [B, 2048]
     device const float* router_w   [[buffer(1)]], // [256, 2048]
     device const float* shexp_gw   [[buffer(2)]], // [2048]
@@ -3390,9 +3559,10 @@ kernel void q4e_moe_logits_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t b = tg_id.y;
     device const float* xb = x + uint64_t(b) * 2048u;
-    if (tg_id.x == 32u) {
+    if (tg_id.x == (n_experts + 7u) / 8u) {
         if (sg_id != 0u) return;
         float acc = 0.0f;
         for (uint32_t k = lane * 4u; k < 2048u; k += 128u) {
@@ -3403,26 +3573,28 @@ kernel void q4e_moe_logits_mb(
         return;
     }
     const uint32_t e0 = (tg_id.x * 4u + sg_id) * 2u;
+    if (e0 >= n_experts) return;
     const uint32_t e1 = e0 + 1u;
     device const float* w0 = router_w + uint64_t(e0) * 2048u;
-    device const float* w1 = router_w + uint64_t(e1) * 2048u;
+    device const float* w1 = router_w + uint64_t(min(e1, n_experts - 1u)) * 2048u;
     float a0 = 0.0f, a1 = 0.0f;
     for (uint32_t k = lane * 4u; k < 2048u; k += 128u) {
         float4 xv = *(device const float4*)(xb + k);
         a0 += dot(xv, *(device const float4*)(w0 + k));
-        a1 += dot(xv, *(device const float4*)(w1 + k));
+        if (e1 < n_experts) a1 += dot(xv, *(device const float4*)(w1 + k));
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1);
     if (lane == 0u) {
         device float* lb = logits + uint64_t(b) * 256u;
         lb[e0] = a0;
-        lb[e1] = a1;
+        if (e1 < n_experts) lb[e1] = a1;
     }
 }
 
 // 10E-2. Per-Token Top-8 Softmax + Cross-Batch Expert Deduplication (Zero CPU Sync!)
 //        Grid: (1, 1, 1), TG: (32, 1, 1)
 kernel void q4e_moe_topk_dedup_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* logits         [[buffer(0)]], // [B, 256]
     device uint32_t*    unique_experts [[buffer(1)]], // [64]
     device uint32_t*    unique_count   [[buffer(2)]], // [1]
@@ -3431,6 +3603,7 @@ kernel void q4e_moe_topk_dedup_mb(
     constant uint32_t&  B              [[buffer(5)]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup uint32_t tg_exps[64];
     threadgroup uint32_t tg_mask[64];
     threadgroup float    tg_wt[64 * 8];
@@ -3516,6 +3689,7 @@ kernel void q4e_moe_topk_dedup_mb(
 // 10E-3. Deduplicated Expert Gate+Up+SiLU (reads each unique expert ONCE across all active tokens!)
 //        Grid: (128, 65, 1), TG: (128, 1, 1) -> 4 SGs x 1 row/SG = 4 rows/TG -> 512 rows!
 kernel void q4e_moe_gate_up_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x              [[buffer(0)]], // [B, 2048]
     device const block_q4_K_raw* gate_exps      [[buffer(1)]],
     device const block_q4_K_raw* up_exps        [[buffer(2)]],
@@ -3529,6 +3703,7 @@ kernel void q4e_moe_gate_up_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t slot = tg_id.y; // 0..63 routed, 64 shared
     if (slot < 64u && slot >= unique_count[0]) return;
     const uint32_t mask = slot_tok_mask[slot];
@@ -3662,6 +3837,7 @@ kernel void q4e_moe_gate_up_mb(
 //        Each tg_id.y in 0..3 processes 1/4 of unique experts (strided for balanced active-token load),
 //        caches unique_experts & slot_tok_mask in threadgroup memory, and writes partial_out[4, B, 2048].
 kernel void q4e_moe_down_split_q6k_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act            [[buffer(0)]], // [65, 8, 512]
     device const block_q6_K_raw* down_exps      [[buffer(1)]],
     device const block_q6_K_raw* down_sh        [[buffer(2)]],
@@ -3677,6 +3853,7 @@ kernel void q4e_moe_down_split_q6k_mb(
     uint  sg_id [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup uint32_t tg_uexps[64];
     threadgroup uint32_t tg_mask[65];
 
@@ -3782,6 +3959,7 @@ kernel void q4e_moe_down_split_q6k_mb(
 // 10E-5. 2-Pass 2D Split-Expert Low-Register Deduplicated Down-Projection (Q4_K)
 //        Pass 1: Grid = (512, 4, 1), TG = (128, 1, 1) -> 4 SGs (half reg pressure, 2x occupancy!)
 kernel void q4e_moe_down_split_q4k_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act            [[buffer(0)]], // [65, 8, 512]
     device const block_q4_K_raw* down_exps      [[buffer(1)]],
     device const block_q4_K_raw* down_sh        [[buffer(2)]],
@@ -3797,6 +3975,7 @@ kernel void q4e_moe_down_split_q4k_mb(
     uint  sg_id [[simdgroup_index_in_threadgroup]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup uint32_t tg_uexps[64];
     threadgroup uint32_t tg_mask[65];
 
@@ -3908,11 +4087,13 @@ kernel void q4e_moe_down_split_q4k_mb(
 // 10E-6. Pass 2: Sum 4 Split-Expert Partials -> y_out[B, 2048]
 //        Grid = (4, B, 1), TG = (128, 1, 1) (512 float4s = 2048 floats/token)
 kernel void q4e_moe_down_sum4_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* partial_in [[buffer(0)]], // [4, B, 2048]
     device float*       y_out      [[buffer(1)]], // [B, 2048]
     constant uint32_t&  B          [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t c4 = gid.x; // 0..511
     const uint32_t b  = gid.y; // 0..B-1
     if (c4 >= 512u || b >= B) return;
@@ -3939,11 +4120,13 @@ struct Q4eTapParams {
 };
 
 kernel void q4e_tap_hc_mean_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*    res_hc [[buffer(0)]], // [B, 4, hidden]
     device float*          taps   [[buffer(1)]], // [B, n_taps, hidden]
     constant Q4eTapParams& p      [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t c4  = gid.x;
     const uint32_t tok = gid.y;
     const uint32_t h4  = p.hidden >> 2;
@@ -3957,11 +4140,13 @@ kernel void q4e_tap_hc_mean_mb(
 // 10F-2. DFlash2 hc_mixed Target Feature Tap (b_cur right AFTER enc_hc_mix, matching dflash.target_feature = hc_mixed!)
 //        Grid: (hidden / (4 * 128) = 4, B, 1), TG: (128, 1, 1)
 kernel void q4e_tap_cur_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*    cur  [[buffer(0)]], // [B, hidden]
     device float*          taps [[buffer(1)]], // [B, n_taps, hidden]
     constant Q4eTapParams& p    [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t c4  = gid.x;
     const uint32_t tok = gid.y;
     const uint32_t h4  = p.hidden >> 2;
@@ -4120,6 +4305,11 @@ inline float eval_q6k_unpacked(
 //        Each gate_up_sched[g] = uint2((cnt << 16) | eid_key, ts0 | (ts1<<8) | (ts2<<16) | (ts3<<24))
 //        where eid_key==0 is Shared Expert, eid_key>=1 is Routed Expert (eid_key-1), and ts = (b<<4) | slot.
 kernel void q4e_moe_topk_mb(
+    device ExpertTrapState* trap [[buffer(30)]],
+    constant uint32_t& n_experts [[buffer(5)]],
+    device const int32_t* slot_table [[buffer(6)]],
+    constant uint32_t& layer_idx [[buffer(7)]],
+    device ExpertStepSlotObs* step_obs [[buffer(8)]],
     device const float* logits        [[buffer(0)]], // [B, 256]
     device uint32_t*    expert_ids    [[buffer(1)]], // [B, 8]
     device float*       expert_wts    [[buffer(2)]], // [B, 8]
@@ -4127,6 +4317,7 @@ kernel void q4e_moe_topk_mb(
     constant uint32_t&  B             [[buffer(4)]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup uint32_t tg_raw[72];
     threadgroup uint2    tg_grp[72];
     uint32_t sched_cnt = 0u;
@@ -4140,7 +4331,7 @@ kernel void q4e_moe_topk_mb(
         for (uint32_t j = 0; j < 8u; ++j) {
             uint32_t idx = lane + j * 32u;
             ids[j] = idx;
-            vals[j] = lb[idx];
+            vals[j] = idx < n_experts ? lb[idx] : -1e30f;
             local_max = max(local_max, vals[j]);
         }
         const float global_max = simd_max(local_max);
@@ -4161,8 +4352,8 @@ kernel void q4e_moe_topk_mb(
             uint32_t win_id = simd_min(is_win ? ids[best_j] : 0xFFFFFFFFu);
             if (is_win && ids[best_j] == win_id) vals[best_j] = -1e30f;
 
-            uint32_t safe_id = (win_id < 256u) ? win_id : 0u;
-            float safe_v = (win_id < 256u) ? win_v : global_max;
+            uint32_t safe_id = (win_id < n_experts) ? win_id : 0u;
+            float safe_v = (win_id < n_experts) ? win_v : global_max;
             if (lane == 0u) {
                 eids[k] = safe_id;
                 float w = exp(safe_v - global_max);
@@ -4206,17 +4397,30 @@ kernel void q4e_moe_topk_mb(
             tg_grp[grp_cnt++] = uint2((c << 16) | key_id, pack_ts);
         }
     }
+    bool hit = true;
+    if (lane == 0u) {
+        hit = q4e_route_slots(expert_ids, expert_wts, slot_table, trap, step_obs, layer_idx, B);
+    }
+    const uint32_t all_hit = simd_broadcast(uint(hit), 0u);
     const uint32_t total = simd_broadcast(sched_cnt, 0u);
     const uint32_t n_grp = simd_broadcast(grp_cnt, 0u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint32_t i = lane; i < total; i += 32u) {
-        gate_up_sched[i] = (i < n_grp) ? tg_grp[i] : uint2(0u, 0u);
+        uint2 group = (i < n_grp) ? tg_grp[i] : uint2(0u, 0u);
+        uint key = group.x & 0xffffu;
+        if (all_hit && key) group.x = (group.x & 0xffff0000u) | (uint(slot_table[key - 1u]) + 1u);
+        gate_up_sched[i] = group;
+    }
+    if (!all_hit) {
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0u) trap->tripped = 1u;
     }
 }
 
 // 10G-2. Grouped Unique-Expert 2-Row/SG Gate+Up+SiLU (Q4_K / Q5_K / Q6_K / Q8_0!)
 //        run_mask: bit 0 = routed (eid_key > 0), bit 1 = shared (eid_key == 0).
 kernel void q4e_moe_gate_up_slc_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x             [[buffer(0)]], // [B, 2048]
     device const block_q4_K_raw* gate_exps     [[buffer(1)]],
     device const block_q4_K_raw* up_exps       [[buffer(2)]],
@@ -4230,6 +4434,7 @@ kernel void q4e_moe_gate_up_slc_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -4341,6 +4546,7 @@ kernel void q4e_moe_gate_up_slc_mb(
 }
 
 kernel void q4e_moe_gate_up_q5k_slc_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x             [[buffer(0)]],
     device const block_q5_K_raw* gate_exps     [[buffer(1)]],
     device const block_q5_K_raw* up_exps       [[buffer(2)]],
@@ -4354,6 +4560,7 @@ kernel void q4e_moe_gate_up_q5k_slc_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -4465,6 +4672,7 @@ kernel void q4e_moe_gate_up_q5k_slc_mb(
 }
 
 kernel void q4e_moe_gate_up_q6k_slc_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x             [[buffer(0)]],
     device const block_q6_K_raw* gate_exps     [[buffer(1)]],
     device const block_q6_K_raw* up_exps       [[buffer(2)]],
@@ -4478,6 +4686,7 @@ kernel void q4e_moe_gate_up_q6k_slc_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -4585,6 +4794,7 @@ kernel void q4e_moe_gate_up_q6k_slc_mb(
 }
 
 kernel void q4e_moe_gate_up_q8_0_slc_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x             [[buffer(0)]],
     device const block_q8_0_raw* gate_exps     [[buffer(1)]],
     device const block_q8_0_raw* up_exps       [[buffer(2)]],
@@ -4598,6 +4808,7 @@ kernel void q4e_moe_gate_up_q8_0_slc_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -4710,6 +4921,7 @@ kernel void q4e_moe_gate_up_q8_0_slc_mb(
 
 // 10G-3. Grouped Unique-Expert 2-Row/SG Down-Projection Q6_K / Q4_K / Q5_K / Q8_0
 kernel void q4e_moe_down_q6k_grp_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act           [[buffer(0)]], // [B, 9, 512]
     device const block_q6_K_raw* down_exps     [[buffer(1)]],
     device const block_q6_K_raw* down_sh       [[buffer(2)]],
@@ -4721,6 +4933,7 @@ kernel void q4e_moe_down_q6k_grp_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -4807,6 +5020,7 @@ kernel void q4e_moe_down_q6k_grp_mb(
 }
 
 kernel void q4e_moe_down_q4k_grp_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act           [[buffer(0)]],
     device const block_q4_K_raw* down_exps     [[buffer(1)]],
     device const block_q4_K_raw* down_sh       [[buffer(2)]],
@@ -4818,6 +5032,7 @@ kernel void q4e_moe_down_q4k_grp_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -4906,6 +5121,7 @@ kernel void q4e_moe_down_q4k_grp_mb(
 }
 
 kernel void q4e_moe_down_q5k_grp_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act           [[buffer(0)]],
     device const block_q5_K_raw* down_exps     [[buffer(1)]],
     device const block_q5_K_raw* down_sh       [[buffer(2)]],
@@ -4917,6 +5133,7 @@ kernel void q4e_moe_down_q5k_grp_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -5005,6 +5222,7 @@ kernel void q4e_moe_down_q5k_grp_mb(
 }
 
 kernel void q4e_moe_down_q8_0_grp_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act           [[buffer(0)]],
     device const block_q8_0_raw* down_exps     [[buffer(1)]],
     device const block_q8_0_raw* down_sh       [[buffer(2)]],
@@ -5016,6 +5234,7 @@ kernel void q4e_moe_down_q8_0_grp_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint2 grp = gate_up_sched[sched_base + tg_id.y];
     const uint32_t cnt = grp.x >> 16;
     if (cnt == 0u) return;
@@ -5107,6 +5326,7 @@ kernel void q4e_moe_down_q8_0_grp_mb(
 // 10G-5. Exact Slot-0..8 Weighted Reduction: down_out[B, 9, 2048] -> y_out[B, 2048]
 //        Grid: (4, B, 1), TG: (128, 1, 1) (512 float4s = 2048 floats/token, hot in SLC!)
 kernel void q4e_moe_down_reduce9_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float* down_out   [[buffer(0)]], // [B, 9, 2048]
     device const float* expert_wts [[buffer(1)]], // [B, 8]
     device const float* shexp_gate [[buffer(2)]], // [B]
@@ -5114,6 +5334,7 @@ kernel void q4e_moe_down_reduce9_mb(
     constant uint32_t&  B          [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t c4 = gid.x; // 0..511
     const uint32_t b  = gid.y; // 0..B-1
     if (c4 >= 512u || b >= B) return;
@@ -5131,6 +5352,7 @@ kernel void q4e_moe_down_reduce9_mb(
 
 // 10G-6. Legacy SLC-Coalesced Per-Token 4-Row/SG Down-Projection Q6_K (kept for reference/tests)
 kernel void q4e_moe_down_q6k_slc_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]], // [B, 9, 512]
     device const block_q6_K_raw* down_exps  [[buffer(1)]],
     device const block_q6_K_raw* down_sh    [[buffer(2)]],
@@ -5142,6 +5364,7 @@ kernel void q4e_moe_down_q6k_slc_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id.x * 2u + sg_id) * 4u;
     const uint32_t b  = tg_id.y;
     if (r0 >= 2048u) return;
@@ -5192,6 +5415,7 @@ kernel void q4e_moe_down_q6k_slc_mb(
 
 // 10G-4. SLC-Coalesced Per-Token 4-Row/SG Down-Projection Q4_K (Grid: (256, B, 1), TG: (64, 1, 1))
 kernel void q4e_moe_down_q4k_slc_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]], // [B, 9, 512]
     device const block_q4_K_raw* down_exps  [[buffer(1)]],
     device const block_q4_K_raw* down_sh    [[buffer(2)]],
@@ -5203,6 +5427,7 @@ kernel void q4e_moe_down_q4k_slc_mb(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t r0 = (tg_id.x * 2u + sg_id) * 4u;
     const uint32_t b  = tg_id.y;
     if (r0 >= 2048u) return;
@@ -5268,6 +5493,7 @@ struct Q4eIdxParams {
 //      apply RMSNorm (k_norm_w) + IMRoPE (rope_dim=64) at position 4*b (FIRST token of block b!)
 //      Grid: (1, 1, 1), TG: (128, 1, 1)
 kernel void q4e_idx_k_store_pool(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*   k_in       [[buffer(0)]], // [128]
     device const float*   k_norm_w   [[buffer(1)]], // [128]
     device half*          idx_k_raw  [[buffer(2)]], // [max_seq, 128]
@@ -5277,6 +5503,7 @@ kernel void q4e_idx_k_store_pool(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float sg_ss[4];
     threadgroup float tmp[128];
 
@@ -5321,6 +5548,7 @@ kernel void q4e_idx_k_store_pool(
 // 11B. Indexer Q RMSNorm (4 heads x 128) + IMRoPE (rope_dim=64) at cur_pos
 //      Grid: (4, 1, 1), TG: (128, 1, 1)
 kernel void q4e_idx_q_norm_rope(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*    q_in     [[buffer(0)]], // [4, 128]
     device const float*    q_norm_w [[buffer(1)]], // [128]
     device float*          q_rot    [[buffer(2)]], // [4, 128]
@@ -5330,6 +5558,7 @@ kernel void q4e_idx_q_norm_rope(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup float sg_ss[4];
     threadgroup float tmp[128];
 
@@ -5362,6 +5591,7 @@ kernel void q4e_idx_q_norm_rope(
 // 11C. Score all n_pool blocks: (1/sqrt(128)) * sum_{h=0..3} max(0, dot(q_rot[h], idx_k_pool[b]))
 //      Grid: ((n_pool + 3) / 4, 1, 1), TG: (128, 1, 1) -> 4 SGs, 1 block/SG
 kernel void q4e_idx_score_blocks(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*    q_rot      [[buffer(0)]], // [4, 128]
     device const half*     idx_k_pool [[buffer(1)]], // [max_seq / 4, 128]
     device float*          scores     [[buffer(2)]], // [n_pool]
@@ -5370,6 +5600,7 @@ kernel void q4e_idx_score_blocks(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     const uint32_t b = tg_id * 4u + sg_id;
     if (b >= p.n_pool) return;
 
@@ -5395,11 +5626,13 @@ inline uint32_t f32_to_ordered_u32(float f) {
 }
 
 kernel void q4e_idx_topk_select(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const float*    scores  [[buffer(0)]], // [n_pool]
     device uint32_t*       sel_pos [[buffer(1)]], // [2056]
     constant Q4eIdxParams& p       [[buffer(2)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     threadgroup atomic_uint hist[256];
     threadgroup uint32_t    tg_prefix;
     threadgroup uint32_t    tg_need;
@@ -5478,6 +5711,7 @@ kernel void q4e_idx_topk_select(
 // 11E. Split-K GQA Flash Decoding over QSA-Selected Token Positions (sel_pos[0..p.seq_len-1])
 //      Grid: (split_k, 2, 1), TG: (256, 1, 1)
 kernel void q4e_flash_decode_d256_qsa(
+    device const ExpertTrapState* trap [[buffer(30)]],
     device const half*     Q          [[buffer(0)]],
     device const half*     K_cache    [[buffer(1)]],
     device const half*     V_cache    [[buffer(2)]],
@@ -5490,6 +5724,7 @@ kernel void q4e_flash_decode_d256_qsa(
     uint sg_id  [[simdgroup_index_in_threadgroup]],
     uint lane   [[thread_index_in_simdgroup]]
 ) {
+    if (trap && trap->tripped != 0u) return;
     constexpr uint32_t HEAD_DIM = 256u;
     constexpr uint32_t TILE_T = 8u;
     threadgroup half k_smem[TILE_T * HEAD_DIM];

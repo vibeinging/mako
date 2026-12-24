@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "md_expert.h"
 #include "md_gguf.h"
 #include "md_tokenizer.h"
 
@@ -136,6 +137,12 @@ struct EngineStatus {
   uint64_t cpu_mmap_bytes = 0;
   uint64_t state_kv_bytes = 0;
   LastStats last_stats;
+  std::string memory_mode = "auto";
+  uint64_t memory_budget_bytes = 0;
+  bool enable_expert_profile = true;
+  ExpertCacheStats expert_cache;
+  SlimReadiness slim;
+  uint64_t model_fingerprint = 0;
 };
 
 struct ChatRequest {
@@ -198,6 +205,9 @@ struct ServeConfig {
   bool unload_on_critical = true;
   bool enable_page_warmer = true;
   std::string preload_model;
+  std::string memory_mode = "auto";
+  uint64_t memory_budget_bytes = 0;
+  bool enable_expert_profile = true;
 
   // Test-only hooks (leave empty in production).
   ChatHandler chat_handler;

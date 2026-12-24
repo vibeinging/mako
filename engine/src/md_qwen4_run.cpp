@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -8,7 +11,8 @@
 #include "md_qwen4.h"
 
 int main(int argc, char** argv) {
-  std::string model = argc > 1 ? argv[1] : "qwen4:35b-a3b-q4_K_M";
+  const bool has_model = argc > 1 && argv[1][0] != '-';
+  std::string model = has_model ? argv[1] : "qwen4:35b-a3b-q4_K_M";
   std::string prompt = "用中文简要列举 5 条 Apple Silicon 统一内存架构对本地大模型推理的核心优势。";
   uint32_t max_tokens = 128;
   int runs = 2;
@@ -22,9 +26,45 @@ int main(int argc, char** argv) {
   float temperature = 0.0f;
   mdock::Qwen4LoadOptions opts;
 
-  for (int i = 2; i < argc; ++i) {
+  std::string calibration_file;
+  std::string eval_ppl_file;
+  std::string save_teacher_file;
+  std::string eval_kl_file;
+  for (int i = has_model ? 2 : 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--max-tokens" && i + 1 < argc) max_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
+    if (a == "--force-dynamic-moe") opts.force_dynamic_moe = true;
+    else if (a == "--memory-mode" || a == "--memory-budget-gib" || a == "--calibrate" ||
+             a == "--eval-ppl" || a == "--save-teacher" || a == "--eval-kl") {
+      if (++i >= argc || !argv[i][0]) {
+        std::fprintf(stderr, "Missing value for %s\n", a.c_str());
+        return 2;
+      }
+      if (a == "--memory-mode") {
+        const std::string mode = argv[i];
+        if (mode != "auto" && mode != "full" && mode != "budget") {
+          std::fprintf(stderr, "Expected --memory-mode auto|full|budget\n");
+          return 2;
+        }
+        opts.memory_mode = mdock::parse_expert_memory_mode(mode);
+      } else if (a == "--memory-budget-gib") {
+        char* end = nullptr;
+        const double bytes = std::strtod(argv[i], &end) * 1073741824.0;
+        if (*end || !std::isfinite(bytes) || bytes < 1 || bytes >= 0x1p64) {
+          std::fprintf(stderr, "Invalid memory budget in GiB\n");
+          return 2;
+        }
+        opts.memory_budget_bytes = static_cast<uint64_t>(bytes);
+      } else if (a == "--eval-ppl") {
+        eval_ppl_file = argv[i];
+      } else if (a == "--save-teacher") {
+        save_teacher_file = argv[i];
+      } else if (a == "--eval-kl") {
+        eval_kl_file = argv[i];
+      } else {
+        calibration_file = argv[i];
+      }
+    }
+    else if (a == "--max-tokens" && i + 1 < argc) max_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--runs" && i + 1 < argc) runs = std::atoi(argv[++i]);
     else if ((a == "--ctx" || a == "--max-seq") && i + 1 < argc) opts.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--temp" && i + 1 < argc) temperature = static_cast<float>(std::atof(argv[++i]));
@@ -47,6 +87,21 @@ int main(int argc, char** argv) {
     else if (a[0] != '-') prompt = a;
   }
 
+  std::vector<std::string> calibration;
+  if (!calibration_file.empty()) {
+    std::ifstream input(calibration_file);
+    if (!input || input.peek() == std::ifstream::traits_type::eof()) {
+      std::fprintf(stderr, "Cannot read calibration data or file is empty\n");
+      return 2;
+    }
+    calibration.emplace_back(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    opts.enable_mtp = opts.enable_dflash = false;
+  }
+  if (!eval_ppl_file.empty()) {
+    opts.enable_expert_profile = false;
+    opts.enable_mtp = false;
+    opts.enable_dflash = false;
+  }
   auto engine = std::make_unique<mdock::Qwen4Engine>();
   std::string err;
   if (!engine->load(model, opts, err)) {
@@ -61,6 +116,109 @@ int main(int argc, char** argv) {
                st0.dflash_enabled ? "on" : "off", st0.mtp_enabled ? "on" : "off",
                st0.gpu_zerocopy_bytes / 1073741824.0, st0.gpu_repacked_bytes / 1073741824.0,
                st0.cpu_ple_mmap_bytes / 1073741824.0, st0.state_kv_bytes / 1048576.0);
+
+  struct CacheReport {
+    const mdock::Qwen4Engine& engine;
+    ~CacheReport() {
+      const auto c = engine.expert_cache_stats();
+      if (!c.active) return;
+      std::fprintf(stderr, "Expert cache %.2f/%.2f GiB | expert hits %.2f%% | layer hits %.2f%% | "
+                   "traps %llu | SSD %.1f MiB | mirror %.1f MiB | I/O %.1f ms\n",
+                   c.resident_bytes / 1073741824.0, c.capacity_bytes / 1073741824.0,
+                   c.expert_hit_rate() * 100, c.layer_hit_rate() * 100,
+                   static_cast<unsigned long long>(c.layer_traps), c.ssd_read_bytes / 1048576.0,
+                   c.nvme_mirror_bytes / 1048576.0, c.io_wait_ms);
+    }
+  } report{*engine};
+  if (!calibration.empty()) {
+    if (!engine->calibrate_texts(calibration, nullptr, err)) {
+      std::fprintf(stderr, "Calibration failed: %s\n", err.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "Calibration complete, profile tokens=%llu\n",
+                 static_cast<unsigned long long>(engine->expert_profile().observed_tokens()));
+    return 0;
+  }
+  if (!eval_ppl_file.empty()) {
+    std::ifstream input(eval_ppl_file);
+    if (!input || input.peek() == std::ifstream::traits_type::eof()) {
+      std::fprintf(stderr, "Cannot read eval corpus or file is empty\n");
+      return 2;
+    }
+    std::string raw_text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::string sep = "\n===EVAL_DOC===\n";
+    std::vector<std::vector<int32_t>> docs;
+    const size_t max_chunk = (opts.max_seq_len > 6u) ? (opts.max_seq_len - 4u) : 64u;
+    size_t start = 0;
+    while (start <= raw_text.size()) {
+      size_t pos_sep = raw_text.find(sep, start);
+      std::string seg = (pos_sep == std::string::npos) ? raw_text.substr(start)
+                                                       : raw_text.substr(start, pos_sep - start);
+      auto ids = engine->tokenizer().encode(seg, false, true);
+      for (size_t off = 0; off + 1u < ids.size(); off += max_chunk) {
+        size_t len = std::min(max_chunk, ids.size() - off);
+        if (len >= 2u) {
+          docs.emplace_back(ids.begin() + static_cast<ptrdiff_t>(off),
+                            ids.begin() + static_cast<ptrdiff_t>(off + len));
+        }
+      }
+      if (pos_sep == std::string::npos) break;
+      start = pos_sep + sep.size();
+    }
+    if (docs.empty()) {
+      std::fprintf(stderr, "No valid evaluation documents (>= 2 tokens)\n");
+      return 2;
+    }
+
+    struct TeacherFileHeader {
+      uint32_t magic;
+      uint32_t version;
+      uint64_t n_docs;
+      uint64_t n_records;
+    };
+    std::vector<mdock::Qwen4TokenDistRecord> teacher_in;
+    if (!eval_kl_file.empty()) {
+      std::ifstream tf(eval_kl_file, std::ios::binary);
+      TeacherFileHeader hdr{};
+      if (!tf || !tf.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) ||
+          hdr.magic != 0x54444B4Du || hdr.version != 1u || hdr.n_records == 0u) {
+        std::fprintf(stderr, "Invalid teacher file: %s\n", eval_kl_file.c_str());
+        return 2;
+      }
+      teacher_in.resize(static_cast<size_t>(hdr.n_records));
+      if (!tf.read(reinterpret_cast<char*>(teacher_in.data()),
+                   static_cast<std::streamsize>(teacher_in.size() * sizeof(mdock::Qwen4TokenDistRecord)))) {
+        std::fprintf(stderr, "Truncated teacher file: %s\n", eval_kl_file.c_str());
+        return 2;
+      }
+    }
+    std::vector<mdock::Qwen4TokenDistRecord> records_out;
+    mdock::Qwen4EvalMetrics em;
+    if (!engine->evaluate_documents(docs,
+                                    eval_kl_file.empty() ? nullptr : &teacher_in,
+                                    save_teacher_file.empty() ? nullptr : &records_out,
+                                    em, err)) {
+      std::fprintf(stderr, "Evaluation failed: %s\n", err.c_str());
+      return 1;
+    }
+    if (!save_teacher_file.empty()) {
+      std::ofstream tf(save_teacher_file, std::ios::binary | std::ios::trunc);
+      TeacherFileHeader hdr{0x54444B4Du, 1u, em.total_docs, static_cast<uint64_t>(records_out.size())};
+      if (!tf || !tf.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr)) ||
+          !tf.write(reinterpret_cast<const char*>(records_out.data()),
+                    static_cast<std::streamsize>(records_out.size() * sizeof(mdock::Qwen4TokenDistRecord)))) {
+        std::fprintf(stderr, "Cannot write teacher file: %s\n", save_teacher_file.c_str());
+        return 1;
+      }
+    }
+    std::printf("EVAL_METRICS docs=%llu tokens=%llu nll=%.6f ppl=%.4f top1_acc=%.4f has_teacher=%d "
+                "kl=%.6f kl_se=%.6f kl_p95=%.6f delta_nll=%.6f top1_agree=%.4f ms=%.1f\n",
+                static_cast<unsigned long long>(em.total_docs),
+                static_cast<unsigned long long>(em.predicted_tokens),
+                em.mean_nll, em.ppl, em.top1_target_acc, em.has_teacher ? 1 : 0,
+                em.mean_kl, em.se_kl, em.p95_kl, em.delta_nll, em.top1_teacher_agree, em.eval_ms);
+    return 0;
+  }
 
   auto build_single_prompt = [&](const std::string& p) -> mdock::FormattedChatPrompt {
     if (raw) {
@@ -78,7 +236,11 @@ int main(int argc, char** argv) {
 
   auto formatted = build_single_prompt(prompt);
   if (debug) {
-    engine->debug_trace(static_cast<uint32_t>(formatted.token_ids[0]), err);
+    if (formatted.token_ids.empty() ||
+        !engine->debug_trace(static_cast<uint32_t>(formatted.token_ids[0]), err)) {
+      std::fprintf(stderr, "Debug trace failed: %s\n", err.c_str());
+      return 1;
+    }
     return 0;
   }
 
@@ -153,10 +315,8 @@ int main(int argc, char** argv) {
                    df_ids.size(), base_ids.size());
       return 0;
     } else {
-      int32_t dt = (first_diff < df_ids.size()) ? df_ids[first_diff] : -1;
-      int32_t bt = (first_diff < base_ids.size()) ? base_ids[first_diff] : -1;
-      std::fprintf(stderr, "  Token Parity : DIFF at index %zu (dflash=%d vs base=%d; len %zu vs %zu)\n",
-                   first_diff, dt, bt, df_ids.size(), base_ids.size());
+      std::fprintf(stderr, "  Token Parity : DIFF at index %zu (len %zu vs %zu)\n",
+                   first_diff, df_ids.size(), base_ids.size());
       return 5;
     }
   }
@@ -267,10 +427,8 @@ int main(int argc, char** argv) {
                      df_ids.size(), base_ids.size());
       } else {
         all_exact = false;
-        int32_t dt = (first_diff < df_ids.size()) ? df_ids[first_diff] : -1;
-        int32_t bt = (first_diff < base_ids.size()) ? base_ids[first_diff] : -1;
-        std::fprintf(stderr, "  Token Parity : DIFF at index %zu (dflash=%d vs base=%d; len %zu vs %zu)\n",
-                     first_diff, dt, bt, df_ids.size(), base_ids.size());
+        std::fprintf(stderr, "  Token Parity : DIFF at index %zu (len %zu vs %zu)\n",
+                     first_diff, df_ids.size(), base_ids.size());
       }
     }
 
@@ -427,11 +585,11 @@ int main(int argc, char** argv) {
     bool exact_match = (b1_ids == b8_ids);
     double speedup = (st8.prefill_ms > 0.0) ? (st1.prefill_ms / st8.prefill_ms) : 0.0;
     std::fprintf(stderr,
-                 "  B=1 prefill: %.1f ms (%.1f tok/s) | first_tok=%d | gen=%zu\n"
-                 "  B=8 prefill: %.1f ms (%.1f tok/s) | first_tok=%d | gen=%zu | speedup=%.2fx\n"
+                 "  B=1 prefill: %.1f ms (%.1f tok/s) | gen=%zu\n"
+                 "  B=8 prefill: %.1f ms (%.1f tok/s) | gen=%zu | speedup=%.2fx\n"
                  "  Parity: first_tok=%s | full_seq=%s\n",
-                 st1.prefill_ms, st1.prefill_tps(), b1_ids.empty() ? -1 : b1_ids[0], b1_ids.size(),
-                 st8.prefill_ms, st8.prefill_tps(), b8_ids.empty() ? -1 : b8_ids[0], b8_ids.size(),
+                 st1.prefill_ms, st1.prefill_tps(), b1_ids.size(),
+                 st8.prefill_ms, st8.prefill_tps(), b8_ids.size(),
                  speedup, first_match ? "EXACT" : "DIFF", exact_match ? "EXACT" : "DIFF");
     if (!first_match) return 3;
   }
@@ -511,12 +669,12 @@ int main(int argc, char** argv) {
     bool exact_match = (cached_ids == fresh_ids);
     std::fprintf(stderr,
                  "  Turn 1: prompt=%u tok (%.1f ms) | gen=%u tok\n"
-                 "  Turn 2 (cached): prompt=%u tok | reused=%u tok | prefill=%.1f ms | gen=%zu tok | out=\"%s\"\n"
+                 "  Turn 2 (cached): prompt=%u tok | reused=%u tok | prefill=%.1f ms | gen=%zu tok\n"
                  "  Turn 2 (fresh) : prompt=%u tok | reused=%u tok | prefill=%.1f ms | gen=%zu tok\n"
                  "  Multi-Turn Cache Parity: hit=%s | exact_seq=%s\n",
                  st1.prompt_tokens, st1.prefill_ms, st1.generated_tokens,
                  st2_cached.prompt_tokens, st2_cached.cached_prefix_tokens, st2_cached.prefill_ms,
-                 cached_ids.size(), engine->tokenizer().decode(cached_ids, true).c_str(),
+                 cached_ids.size(),
                  st2_fresh.prompt_tokens, st2_fresh.cached_prefix_tokens, st2_fresh.prefill_ms,
                  fresh_ids.size(), cache_hit ? "YES" : "NO", exact_match ? "EXACT" : "DIFF");
     if (!cache_hit || !exact_match) return 4;

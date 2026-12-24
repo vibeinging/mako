@@ -1,0 +1,378 @@
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "md_gguf.h"
+
+namespace mdock {
+
+// ============================================================================
+// Frozen Cross-Module Contract for Mako MoE Autopilot:
+//   1. ExpertModelLayout  (real GGUF per-layer expert geometry & format buckets)
+//   2. ExpertProfile      (.eprof v1 zero-text daily-usage saliency & hits)
+//   3. ExpertCacheManager (Flash-MoE elastic bucketed GPU pool + NVMe hot-tier)
+//   4. ExpertPruner       (layer-adaptive REAP streaming GGUF slicer)
+// ============================================================================
+
+inline constexpr uint32_t kMaxExpertLayers = 41u;      // 40 trunk + 1 optional blk.40 MTP
+inline constexpr uint32_t kMaxTrunkExpertLayers = 40u; // trunk layers eligible for dynamic cache
+inline constexpr uint32_t kMaxExpertsPerLayer = 256u;
+inline constexpr uint32_t kMaxExpertBuckets = 4u;
+inline constexpr uint32_t kMaxTrapMissingIds = 64u;    // M=8 * top-8 = 64 max unique routed experts
+
+// Exact POD shared with Metal shaders (md_qwen4_kernels.metal).
+struct alignas(4) ExpertTrapState {
+  uint32_t epoch = 0u;
+  uint32_t tripped = 0u;        // 0 = all hit; 1 = first cache miss at miss_layer
+  uint32_t miss_layer = 0u;     // 0..39
+  uint32_t batch_size = 0u;     // 1..8
+  uint32_t required_count = 0u; // unique logical_eids needed by miss_layer (<= 64)
+  uint32_t missing_count = 0u;  // subset whose slot_table[eid] < 0 (<= 64)
+  uint32_t required_ids[kMaxTrapMissingIds] = {};
+  uint32_t missing_ids[kMaxTrapMissingIds] = {};
+};
+static_assert(sizeof(ExpertTrapState) == (6u + 2u * kMaxTrapMissingIds) * sizeof(uint32_t),
+              "ExpertTrapState layout must match Metal struct");
+
+// Compact GPU-to-CPU per-step observation for two-phase committed-token profiling.
+// GPU writes step_obs[layer * 8 * 8 + m * 8 + k]; CPU commits ONLY tokens m < commit_A.
+struct alignas(4) ExpertStepSlotObs {
+  uint32_t logical_eid = 0u;
+  float saliency = 0.0f; // exact w * ||y||_2 when available, else router weight w
+};
+static_assert(sizeof(ExpertStepSlotObs) == 8u, "ExpertStepSlotObs must be 8 bytes");
+
+enum class ExpertMemoryMode : uint32_t {
+  AUTO = 0u,   // Elastic autopilot: full if headroom allows, else auto-sized dynamic Flash-MoE
+  FULL = 1u,   // Force all routed experts resident in GPU memory (legacy full speed)
+  BUDGET = 2u, // Explicit total engine memory budget (bytes)
+};
+
+inline const char* expert_memory_mode_name(ExpertMemoryMode mode) {
+  switch (mode) {
+    case ExpertMemoryMode::FULL: return "full";
+    case ExpertMemoryMode::BUDGET: return "budget";
+    case ExpertMemoryMode::AUTO:
+    default: return "auto";
+  }
+}
+
+inline ExpertMemoryMode parse_expert_memory_mode(const std::string& s) {
+  if (s == "full" || s == "FULL") return ExpertMemoryMode::FULL;
+  if (s == "budget" || s == "BUDGET" || s == "dynamic") return ExpertMemoryMode::BUDGET;
+  return ExpertMemoryMode::AUTO;
+}
+
+// Quantization format index matching md_qwen4.mm's moe_quant_fmt():
+//   0 = Q4_K, 1 = Q5_K, 2 = Q6_K, 3 = Q8_0
+bool expert_quant_fmt(GgmlType t, uint32_t& out_fmt);
+
+struct ExpertBucketSpec {
+  uint32_t bucket_id = 0u;
+  GgmlType gu_type = GgmlType::Q4_K;
+  GgmlType down_type = GgmlType::Q4_K;
+  uint32_t gu_fmt = 0u;
+  uint32_t down_fmt = 0u;
+  uint64_t gate_exp_bytes = 0u;
+  uint64_t up_exp_bytes = 0u;
+  uint64_t down_exp_bytes = 0u;
+  uint64_t total_exp_bytes = 0u; // gate + up + down for 1 expert
+  uint32_t layer_count = 0u;
+  uint32_t total_logical_experts = 0u;
+};
+
+struct ExpertLayerLayout {
+  uint32_t layer_idx = 0u;    // 0..39 trunk, 40 = blk.40 MTP
+  bool is_mtp = false;
+  uint32_t n_experts = 256u;  // 8..256 (multiple of 8 for pruned models)
+  uint32_t bucket_id = 0u;
+  GgmlType gu_type = GgmlType::Q4_K;
+  GgmlType down_type = GgmlType::Q4_K;
+  uint32_t gu_fmt = 0u;
+  uint32_t down_fmt = 0u;
+
+  uint64_t router_file_off = 0u;
+  uint64_t router_bytes = 0u;
+  uint64_t gate_file_off = 0u;
+  uint64_t up_file_off = 0u;
+  uint64_t down_file_off = 0u;
+  uint64_t gate_exp_bytes = 0u;
+  uint64_t up_exp_bytes = 0u;
+  uint64_t down_exp_bytes = 0u;
+  uint64_t total_exp_bytes = 0u;
+  std::array<float, kMaxExpertsPerLayer> structural_prior{};
+};
+
+struct ExpertModelLayout {
+  uint64_t model_fingerprint = 0u;
+  uint64_t file_size = 0u;
+  bool is_external_volume = false;
+  bool is_pruned = false;
+  std::string source_model_name;
+
+  uint32_t n_trunk_layers = 0u; // 40
+  bool has_mtp = false;         // blk.40 present
+  uint32_t n_expert_used = 8u;
+  uint32_t hidden_dim = 2048u;
+  uint32_t moe_inter_dim = 512u;
+
+  uint64_t dense_gpu_bytes = 0u;     // all non-PLE, non-routed-expert tensors (incl. shared experts, router, attn, GDN, head)
+  uint64_t routed_expert_bytes = 0u; // trunk blk.0..39 routed gate+up+down
+  uint64_t mtp_expert_bytes = 0u;    // blk.40 routed gate+up+down
+  uint64_t ple_file_off = 0u;
+  uint64_t ple_bytes = 0u;
+
+  // Optional external shared PLE reference (used by --external-ple internal-SSD slim GGUFs)
+  bool has_external_ple = false;
+  std::string external_ple_path;
+  uint64_t external_ple_offset = 0u;
+  uint64_t external_ple_bytes = 0u;
+
+  std::vector<ExpertBucketSpec> buckets;  // trunk format-tuple buckets (<= 4)
+  std::vector<ExpertLayerLayout> layers;  // [0..n_trunk_layers-1] + optional MTP layer
+
+  // Sorted merged [file_offset, length] ranges excluding trunk routed experts and PLE,
+  // so md_serve WarmPlan warms ONLY resident dense tensors in dynamic Flash-MoE mode.
+  std::vector<std::pair<uint64_t, uint64_t>> non_dynamic_warm_ranges;
+};
+
+// Inspects a qwen4exp GGUF file and builds the unified expert layout & WarmPlan ranges.
+bool inspect_qwen4_expert_layout(const GgufFile& gguf, ExpertModelLayout& out, std::string& err);
+
+// Resolves ~/Library/Application Support/Mako/models (or $MAKO_MODELS_DIR) and ensures 0700.
+std::string resolve_mako_models_dir();
+
+// Resolves $MAKO_DATA_DIR/profiles/<hex-fp>.eprof (or ~/Library/Application Support/Mako/profiles/...).
+std::string resolve_expert_profile_path(uint64_t model_fingerprint);
+
+// Resolves <dir>/<hex-fp>.anchor.eprof (sibling of user_profile_path when provided, else profiles dir).
+std::string resolve_anchor_profile_path(uint64_t model_fingerprint,
+                                        const std::string& user_profile_path = "");
+
+// ============================================================================
+// ExpertProfile (.eprof v1): Zero-Text Daily-Usage Saliency & Frequency Store
+// ============================================================================
+
+struct SlimReadiness {
+  bool ready = false;
+  uint64_t observed_tokens = 0u;
+  uint64_t min_required_tokens = 16384u;
+  double retained_coverage = 0.0;        // mean normalized saliency retained at balanced 50%
+  double target_keep_ratio = 0.50;
+  uint64_t current_gpu_bytes = 0u;
+  uint64_t est_slim_gpu_bytes = 0u;      // non-PLE weight memory after balanced pruning
+  uint64_t est_standalone_file_bytes = 0u;
+  uint64_t est_ext_ple_file_bytes = 0u;
+};
+
+class ExpertProfile {
+ public:
+  ExpertProfile() = default;
+
+  void reset(uint64_t model_fingerprint, uint32_t n_layers, const uint32_t* layer_experts = nullptr);
+  bool load_from_file(const std::string& path, uint64_t expected_fingerprint);
+  bool save_to_file(const std::string& path) const;
+  bool flush_if_needed(const std::string& path, bool force = false);
+
+  // Commits ONLY accepted tokens (never rejected speculative drafts!).
+  // obs layout: [n_layers][max_batch_stride][8] where only m in [0..committed_tokens-1] are read.
+  // exact_saliency == true when obs.saliency is exact w * ||y||_2 (Prefill/Verify/Calibrate);
+  // false when obs.saliency is router-weight proxy w (fast M=1 decode).
+  void record_committed_batch(uint32_t n_layers,
+                              uint32_t committed_tokens,
+                              uint32_t batch_stride,
+                              const ExpertStepSlotObs* obs,
+                              bool exact_saliency);
+
+  // Single-layer convenience recorder (for tests / calibrators).
+  void record_layer_token(uint32_t layer,
+                          const uint32_t* eids,
+                          const float* weights_or_saliency,
+                          uint32_t k,
+                          bool exact_saliency);
+
+  uint64_t model_fingerprint() const { return fingerprint_; }
+  uint32_t n_layers() const { return n_layers_; }
+  uint64_t observed_tokens() const { return observed_tokens_; }
+  uint64_t exact_saliency_tokens() const { return exact_saliency_tokens_; }
+  uint64_t hits(uint32_t layer, uint32_t eid) const;
+  double saliency(uint32_t layer, uint32_t eid) const;
+
+  // Returns (layer, eid) pairs ranked by hotness for pre-warming a bucket.
+  std::vector<std::pair<uint32_t, uint32_t>> top_hot_experts_for_bucket(
+      const ExpertModelLayout& layout, uint32_t bucket_id, size_t max_count) const;
+
+  // Evaluates whether daily usage has matured enough to suggest 1-click slimming.
+  SlimReadiness evaluate_slim_readiness(const ExpertModelLayout& layout,
+                                        double target_keep_ratio = 0.50) const;
+
+ private:
+  uint64_t fingerprint_ = 0u;
+  uint32_t n_layers_ = kMaxTrunkExpertLayers;
+  uint64_t observed_tokens_ = 0u;
+  uint64_t exact_saliency_tokens_ = 0u;
+  uint64_t last_flushed_tokens_ = 0u;
+  uint32_t layer_experts_[kMaxExpertLayers] = {};
+  uint64_t hits_[kMaxExpertLayers][kMaxExpertsPerLayer] = {};
+  double saliency_[kMaxExpertLayers][kMaxExpertsPerLayer] = {};
+};
+
+// ============================================================================
+// Flash-MoE Elastic Bucketed Expert Cache Manager + Auto NVMe Hot-Tier Mirror
+// ============================================================================
+
+struct ExpertCacheStats {
+  bool active = false;             // true when running dynamic Flash-MoE mode
+  uint64_t capacity_bytes = 0u;    // total allocated GPU expert slot pool bytes
+  uint64_t resident_bytes = 0u;    // bytes currently populated with valid experts
+  uint64_t expert_hits = 0u;       // routed expert lookups satisfied in GPU cache
+  uint64_t expert_misses = 0u;     // routed expert lookups fetched from NVMe/SSD
+  uint64_t layer_hits = 0u;        // layers where all active experts hit
+  uint64_t layer_traps = 0u;       // Trap-and-Resume events resolved
+  uint64_t ssd_read_bytes = 0u;    // total bytes read via F_NOCACHE pread
+  uint64_t nvme_mirror_bytes = 0u; // bytes mirrored on fast internal NVMe hot-tier
+  double io_wait_ms = 0.0;         // cumulative pread wait time
+
+  double expert_hit_rate() const {
+    const uint64_t tot = expert_hits + expert_misses;
+    return tot > 0u ? (static_cast<double>(expert_hits) / static_cast<double>(tot)) : 0.0;
+  }
+  double layer_hit_rate() const {
+    const uint64_t tot = layer_hits + layer_traps;
+    return tot > 0u ? (static_cast<double>(layer_hits) / static_cast<double>(tot)) : 0.0;
+  }
+};
+
+// Computes whether to use dynamic Flash-MoE and how many bytes to allocate for the expert slot pool.
+// In AUTO mode, checks real-time macOS Mach VM headroom (HOST_VM_INFO64 + vm.swapusage).
+uint64_t compute_autopilot_expert_budget(const ExpertModelLayout& layout,
+                                         uint64_t extra_runtime_bytes,
+                                         ExpertMemoryMode mode,
+                                         uint64_t requested_total_budget_bytes,
+                                         bool& out_use_dynamic);
+
+class ExpertCacheManager {
+ public:
+  ExpertCacheManager();
+  ~ExpertCacheManager();
+  ExpertCacheManager(const ExpertCacheManager&) = delete;
+  ExpertCacheManager& operator=(const ExpertCacheManager&) = delete;
+
+  // Initializes format-tuple MTLBuffer buckets & slot_table[40][256] (`id<MTLDevice>` passed as void*).
+  // Pre-warms hottest experts from `profile` (if non-null) or round-robin seed up to budget.
+  bool init(void* mtl_device,
+            const std::string& gguf_path,
+            const ExpertModelLayout& layout,
+            uint64_t expert_pool_budget_bytes,
+            const ExpertProfile* profile,
+            std::string& err);
+
+  void shutdown();
+  bool active() const;
+
+  // Underlying id<MTLBuffer> handles (cast with (__bridge id<MTLBuffer>) in .mm files).
+  void* slot_table_buf() const;                     // int32_t[40 * 256], layer l at offset l*256*4
+  void* bucket_gate_buf(uint32_t bucket_id) const;  // [capacity_slots * gate_exp_bytes]
+  void* bucket_up_buf(uint32_t bucket_id) const;    // [capacity_slots * up_exp_bytes]
+  void* bucket_down_buf(uint32_t bucket_id) const;  // [capacity_slots * down_exp_bytes]
+  uint32_t bucket_capacity_slots(uint32_t bucket_id) const;
+
+  // Resolves a Trap at `layer`: pins ALL `required_eids[0..count-1]` so none evict each other,
+  // fetches missing experts in parallel (NVMe hot-tier mirror first, then GGUF fd via F_NOCACHE pread),
+  // updates slot_table[layer * 256 + eid], and records miss/IO metrics.
+  bool ensure_layer_experts(uint32_t layer,
+                            const uint32_t* required_eids,
+                            uint32_t count,
+                            std::string& err);
+
+  // Records a fast-path hit layer (called after a clean CB without traps for accurate hit rate telemetry).
+  void record_hit_layers(uint32_t n_hit_layers, uint32_t n_hit_experts);
+
+  // Records a clean-hit layer window [first_layer, end_layer), refreshing 2Q frequency/recency
+  // for every unique routed expert recorded in step_obs[layer * 64 + 0 .. batch_size * 8 - 1].
+  void record_hit_window(uint32_t first_layer,
+                         uint32_t end_layer,
+                         uint32_t batch_size,
+                         const ExpertStepSlotObs* step_obs);
+
+  // Releases unpinned cold slots and shrinks GPU bucket buffers under DISPATCH_MEMORYPRESSURE_WARN.
+  // Must be called when no GPU command buffer is actively reading the buckets (e.g. under infer_mu).
+  // Returns bytes freed.
+  uint64_t trim_under_pressure(double keep_fraction = 0.60);
+
+  // If model lives on an external drive, profile has >= 2048 tokens, and internal SSD has > 28 GiB free,
+  // asynchronously mirrors up to 4 GiB of top hot experts to ~/Library/Caches/Mako/hot_experts/.
+  void maybe_mirror_hot_experts_to_nvme(const ExpertProfile& profile);
+
+  ExpertCacheStats stats() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// ============================================================================
+// Layer-Adaptive REAP Static Pruner (Streaming GGUF Slicer)
+// ============================================================================
+
+struct PruneOptions {
+  std::string source_gguf;
+  std::string output_gguf;        // If empty, auto-placed under resolve_mako_models_dir()
+  std::string model_display_name; // Optional custom general.name
+  double target_keep_ratio = 0.50; // 0.75 conservative, 0.50 balanced, 0.375 aggressive, 0.25 extreme
+  uint64_t target_weight_bytes = 0u; // Optional override: target non-PLE weight bytes
+  uint32_t min_experts_per_layer = 32u; // Must be >= 8 and multiple of 8
+  bool uniform_width = false;     // If true, keep equal K across all trunk layers
+  bool external_ple = true;       // Omit 13.11 GiB PLE copy & link source PLE for ~11 GiB internal-SSD slim package
+  bool preserve_mtp = true;       // Keep blk.40 MTP intact (recommended)
+  std::string user_profile_path;   // Optional hint to auto-discover sibling <hex-fp>.anchor.eprof
+  std::string anchor_profile_path; // Optional explicit general-capability anchor .eprof path
+  double anchor_weight = 0.15;     // 0.0 disables anchor blending; adaptive boost when tokens < 4096
+  bool use_hit_frequency_only = false; // Ablation: rank by hits(l,e) instead of REAP saliency(l,e)
+  bool use_structural_prior = true;    // Ablation: tie-break unhit experts by router L2 norm
+  const std::atomic<bool>* cancel_flag = nullptr;
+};
+
+struct PruneLayerDecision {
+  uint32_t layer_idx = 0u;
+  uint32_t orig_experts = 256u;
+  uint32_t kept_experts = 128u;
+  double retained_coverage = 0.0;
+  std::vector<uint32_t> kept_ids; // Sorted ascending original expert IDs
+};
+
+struct PrunePlan {
+  uint64_t source_fingerprint = 0u;
+  uint64_t orig_file_bytes = 0u;
+  uint64_t orig_gpu_weight_bytes = 0u;
+  uint64_t est_output_file_bytes = 0u;
+  uint64_t est_output_gpu_weight_bytes = 0u;
+  double mean_retained_coverage = 0.0;
+  uint32_t avg_kept_experts = 0u;
+  bool external_ple = false;
+  std::vector<PruneLayerDecision> layers;
+};
+
+using PruneProgressFn = std::function<void(const std::string& stage, double progress_0_to_1)>;
+
+bool solve_reap_prune_plan(const ExpertModelLayout& layout,
+                           const ExpertProfile& profile,
+                           const PruneOptions& opts,
+                           PrunePlan& out_plan,
+                           std::string& err,
+                           const ExpertProfile* anchor_profile = nullptr);
+
+bool prune_qwen4_gguf(const PruneOptions& opts,
+                      const ExpertProfile& profile,
+                      PrunePlan& out_plan,
+                      std::string& err,
+                      const PruneProgressFn& on_progress = nullptr,
+                      const ExpertProfile* anchor_profile = nullptr);
+
+} // namespace mdock

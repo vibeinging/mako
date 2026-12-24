@@ -81,8 +81,8 @@ func dataDir() string {
 	return target
 }
 func run(args []string) error {
-	if len(args) == 0 {
-		fmt.Println("Mako " + dock.Version + "\n\nserve          启动本机服务\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println("Mako " + dock.Version + "\n\nserve          启动本机服务\nprune          --model <id> [--keep-ratio 0.625] [--standalone] 生成本机精简版\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
 		return nil
 	}
 	switch args[0] {
@@ -91,6 +91,8 @@ func run(args []string) error {
 		return nil
 	case "serve":
 		return serve(args[1:])
+	case "prune":
+		return prune(args[1:])
 	case "models":
 		v, e := models()
 		if e != nil {
@@ -114,6 +116,27 @@ func run(args []string) error {
 		return errors.New("未知命令，运行 mako 查看用法")
 	}
 }
+func prune(args []string) error {
+	const usage = "用法：mako prune --model <id> [--keep-ratio 0.625] [--standalone]\n推荐 0.625（高保真平衡）或 0.50（紧凑单一用途）；默认共享原模型词表，使用 --standalone 生成独立文件。"
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(usage)
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if resolved, e := filepath.EvalSymlinks(exe); e == nil {
+		exe = resolved
+	}
+	binary := filepath.Join(filepath.Dir(exe), "md_prune")
+	// Replace the CLI process so cancellation and the native exit status propagate.
+	if err := syscall.Exec(binary, append([]string{binary}, args...), os.Environ()); err != nil {
+		return fmt.Errorf("%s\n无法启动 md_prune，请确认它与 mako 位于同一目录并可执行：%w", usage, err)
+	}
+	return nil
+}
+
 func output(v any) error { e := json.NewEncoder(os.Stdout); e.SetIndent("", "  "); return e.Encode(v) }
 func serve(args []string) error {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)

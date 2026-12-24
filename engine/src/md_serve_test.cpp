@@ -654,9 +654,135 @@ void test_sse_error_propagation_mid_stream() {
   server.stop();
 }
 
+#ifdef MD_SERVE_MOCK_ONLY
+struct EngineClient {
+  int port;
+  int status = 0;
+  mdock::json::Value json;
+
+  bool request(const std::string& method, const std::string& path, const std::string& body = "") {
+    auto resp = http_roundtrip(port, method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                              "Content-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\n\r\n" + body);
+    status = resp.status;
+    std::string err;
+    return mdock::json::parse(resp.body, json, err) && json.is_object();
+  }
+
+  bool wait_for(const std::string& state) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (!request("GET", "/v1/engine/prune/status") || status != 200 || !json.get("state")) return false;
+      if (json.get("state")->as_string() == state) return true;
+      if (json.get("state")->as_string() != "running") return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  }
+};
+
+void test_autopilot_defaults_and_reload() {
+  mdock::ServeConfig cfg;
+  cfg.port = 0;
+  cfg.models_handler = [] {
+    mdock::LocalModelInfo item;
+    item.id = "test";
+    item.arch = "qwen4exp";
+    item.supported = true;
+    return std::vector<mdock::LocalModelInfo>{item};
+  };
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), "start autopilot server");
+  EngineClient c{server.bound_port(), 0, {}};
+  for (const auto* path : {"/health", "/v1/engine/status"}) {
+    CHECK(c.request("GET", path) && c.status == 200, "status endpoint");
+    CHECK(c.json.get("memory_mode") && c.json.get("memory_mode")->as_string() == "auto", "auto default");
+    CHECK(c.json.get("memory_budget_bytes") && c.json.get("memory_budget_bytes")->as_int(-1) == 0, "auto budget");
+    const auto* cache = c.json.get("expert_cache");
+    const auto* slim = c.json.get("slim");
+    CHECK(cache && cache->get("active") && !cache->get("active")->as_bool(true), "inactive cache");
+    for (auto key : {"capacity_bytes", "resident_bytes", "expert_hit_rate", "layer_hit_rate",
+                     "layer_traps", "ssd_read_bytes", "nvme_mirror_bytes", "io_wait_ms"}) {
+      CHECK(cache->get(key) && cache->get(key)->is_number() && cache->get(key)->as_double() == 0, key);
+    }
+    CHECK(slim && slim->get("ready") && !slim->get("ready")->as_bool(true), "not ready");
+    CHECK(slim->get("min_required_tokens") && slim->get("min_required_tokens")->as_int() == 16384, "threshold");
+    CHECK(slim->get("model_fingerprint") && slim->get("model_fingerprint")->as_string("missing").empty(), "no fingerprint");
+    for (auto key : {"observed_tokens", "retained_coverage", "current_gpu_bytes", "est_slim_gpu_bytes",
+                     "est_standalone_file_bytes", "est_ext_ple_file_bytes"}) {
+      CHECK(slim->get(key) && slim->get(key)->is_number() && slim->get(key)->as_double() == 0, key);
+    }
+  }
+  const std::string path = "/v1/engine/autopilot";
+  CHECK(c.request("POST", path, R"({"memory_mode":"budget","memory_budget_bytes":12884901888,"enable_expert_profile":false,"reload_if_loaded":true})")
+        && c.status == 200, "configure without resident model");
+  CHECK(c.json.get("memory_budget_bytes")->as_int() == 12884901888LL && !server.status().enable_expert_profile,
+        "64-bit budget and disabled profile");
+  for (auto bad : {R"({"memory_mode":"bad"})", R"({"memory_mode":"full","memory_budget_bytes":-1})",
+                   R"({"memory_budget_bytes":1.5})", R"({"enable_expert_profile":1})", R"({"reload_if_loaded":"yes"})"}) {
+    CHECK(c.request("POST", path, bad) && c.status == 400, "reject invalid autopilot option");
+  }
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"test","enable_mtp":false})") && c.status == 200,
+        "mock explicit load");
+  CHECK(server.status().memory_mode == "budget" && server.status().memory_budget_bytes == 12884901888ULL,
+        "load inherits budget");
+  CHECK(c.request("POST", path, R"({"memory_mode":"full","memory_budget_bytes":0,"reload_if_loaded":true})")
+        && c.status == 200, "reload resident model");
+  CHECK(server.status().loaded_model == "test" && !server.status().mtp_enabled &&
+        !server.status().enable_expert_profile && server.status().memory_mode == "full", "reload preserves options");
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"absent","memory_mode":"auto"})") &&
+        c.status == 404 && server.status().memory_mode == "full", "failed load preserves defaults");
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"test","memory_mode":"budget","memory_budget_bytes":8589934592,"enable_expert_profile":true})")
+        && c.status == 200, "load overrides defaults");
+  CHECK(c.request("POST", "/v1/engine/unload") && c.status == 200, "unload");
+  CHECK(c.request("GET", "/v1/engine/status") && c.json.get("memory_mode")->as_string() == "budget" &&
+        c.json.get("memory_budget_bytes")->as_int() == 8589934592LL && server.status().enable_expert_profile,
+        "defaults survive unload");
+}
+
+void test_prune_lifecycle() {
+  mdock::ServeConfig cfg;
+  cfg.port = 0;
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), "start prune server");
+  EngineClient c{server.bound_port(), 0, {}};
+  const std::string path = "/v1/engine/prune";
+  const std::string body = R"({"model":"mock","keep_ratio":0.5,"external_ple":false,"output_name":"test"})";
+  CHECK(c.wait_for("idle"), "initially idle");
+  for (auto bad : {"{}", R"({"model":"mock","keep_ratio":0})", R"({"model":"mock","keep_ratio":1.2})",
+                   R"({"model":"mock","output_name":"../escape"})", R"({"model":"mock","external_ple":0})"}) {
+    CHECK(c.request("POST", path, bad) && c.status == 400, "reject invalid prune");
+  }
+  CHECK(c.request("POST", path, body) && c.status == 202, "prune accepted");
+  CHECK(c.json.get("id") && c.json.get("id")->as_string() == "prune-1" &&
+        c.json.get("state")->as_string() == "running" && c.json.get("stage")->as_string() == "planning" &&
+        c.json.get("source_model")->as_string() == "mock" && !c.json.get("external_ple")->as_bool(), "job snapshot");
+  CHECK(c.request("POST", path, body) && c.status == 409, "reject overlapping job");
+  CHECK(c.request("DELETE", path) && c.status == 200 && c.json.get("id")->as_string() == "prune-1", "cancel");
+  CHECK(c.wait_for("cancelled") && c.json.get("output_model_id")->as_string().empty(), "cancel without output");
+  CHECK(c.request("POST", path, body) && c.status == 202, "restart");
+  CHECK(c.wait_for("done") && c.json.get("id")->as_string() == "prune-2", "completed second job");
+  CHECK(c.json.get("progress")->as_double() == 1 && !c.json.get("output_model_id")->as_string().empty() &&
+        !c.json.get("output_path")->as_string().empty() && c.json.get("error")->as_string().empty(), "published output");
+  CHECK(c.json.get("orig_gpu_bytes")->as_int() == 2 * c.json.get("est_gpu_bytes")->as_int() &&
+        c.json.get("est_file_bytes")->as_int() > c.json.get("est_gpu_bytes")->as_int(), "standalone estimates");
+  CHECK(c.request("DELETE", path) && c.json.get("state")->as_string() == "done", "late cancel preserves done");
+  CHECK(c.request("POST", path, body) && c.status == 202, "start before shutdown");
+  server.stop();
+  CHECK(server.start(err), "restart after shutdown");
+  c.port = server.bound_port();
+  CHECK(c.wait_for("cancelled"), "shutdown joined active job");
+}
+#endif
+
 }  // namespace
 
 int main() {
+  char home[] = "/tmp/md_serve_test.XXXXXX";
+  if (!::mkdtemp(home) || ::setenv("HOME", home, 1) != 0 ||
+      ::setenv("MAKO_DATA_DIR", home, 1) != 0 || ::setenv("MAKO_MODELS_DIR", home, 1) != 0) return 1;
   RUN_TEST(test_json_parser_and_writer);
   RUN_TEST(test_think_splitter_starts_in_think_byte_by_byte);
   RUN_TEST(test_think_splitter_pre_think_random_chunks);
@@ -665,6 +791,11 @@ int main() {
   RUN_TEST(test_path_resolution);
   RUN_TEST(test_loopback_http_sse_and_cancel);
   RUN_TEST(test_sse_error_propagation_mid_stream);
+#ifdef MD_SERVE_MOCK_ONLY
+  RUN_TEST(test_autopilot_defaults_and_reload);
+  RUN_TEST(test_prune_lifecycle);
+#endif
+  std::filesystem::remove_all(home);
 
   std::printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;

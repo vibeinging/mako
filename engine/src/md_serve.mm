@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -958,6 +959,8 @@ bool send_str(int fd, std::string_view s) {
 const char* http_reason(int status) {
   switch (status) {
     case 200: return "OK";
+    case 202: return "Accepted";
+    case 409: return "Conflict";
     case 204: return "No Content";
     case 400: return "Bad Request";
     case 404: return "Not Found";
@@ -1240,6 +1243,38 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("mean_accept_len", json::Value::number(st.mean_accept_len));
   root.set("draft_accept_rate", json::Value::number(st.draft_accept_rate));
   root.set("memory_pressure", json::Value::string(st.memory_pressure));
+  using json::Value;
+  root.set("memory_mode", Value::string(st.memory_mode));
+  root.set("memory_budget_bytes", Value::integer(st.memory_budget_bytes));
+  root.set("enable_expert_profile", Value::boolean(st.enable_expert_profile));
+  const auto& cache = st.expert_cache;
+  Value experts = Value::object();
+  experts.set("active", Value::boolean(cache.active));
+  experts.set("capacity_bytes", Value::integer(cache.capacity_bytes));
+  experts.set("resident_bytes", Value::integer(cache.resident_bytes));
+  experts.set("expert_hit_rate", Value::number(cache.expert_hit_rate()));
+  experts.set("layer_hit_rate", Value::number(cache.layer_hit_rate()));
+  experts.set("layer_traps", Value::integer(cache.layer_traps));
+  experts.set("ssd_read_bytes", Value::integer(cache.ssd_read_bytes));
+  experts.set("nvme_mirror_bytes", Value::integer(cache.nvme_mirror_bytes));
+  experts.set("io_wait_ms", Value::number(cache.io_wait_ms));
+  root.set("expert_cache", std::move(experts));
+  const auto& r = st.slim;
+  Value slim = Value::object();
+  slim.set("ready", Value::boolean(r.ready));
+  slim.set("observed_tokens", Value::integer(r.observed_tokens));
+  slim.set("min_required_tokens", Value::integer(r.min_required_tokens));
+  slim.set("retained_coverage", Value::number(r.retained_coverage));
+  slim.set("current_gpu_bytes", Value::integer(r.current_gpu_bytes));
+  slim.set("est_slim_gpu_bytes", Value::integer(r.est_slim_gpu_bytes));
+  slim.set("est_standalone_file_bytes", Value::integer(r.est_standalone_file_bytes));
+  slim.set("est_ext_ple_file_bytes", Value::integer(r.est_ext_ple_file_bytes));
+  char fp[17] = {};
+  if (st.model_fingerprint) {
+    std::snprintf(fp, sizeof(fp), "%016llx", static_cast<unsigned long long>(st.model_fingerprint));
+  }
+  slim.set("model_fingerprint", Value::string(fp));
+  root.set("slim", std::move(slim));
   root.set("gpu_bytes", json::Value::integer(static_cast<int64_t>(st.gpu_bytes)));
   root.set("cpu_mmap_bytes", json::Value::integer(static_cast<int64_t>(st.cpu_mmap_bytes)));
   root.set("state_kv_bytes", json::Value::integer(static_cast<int64_t>(st.state_kv_bytes)));
@@ -1505,6 +1540,7 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
 // ============================================================================
 struct ServeServer::Impl {
   explicit Impl(ServeConfig cfg) : config(std::move(cfg)) {
+    publish_defaults();
     status.ok = true;
     status.engine = "mako-native-metal";
     status.memory_pressure = "normal";
@@ -1539,6 +1575,30 @@ struct ServeServer::Impl {
   std::string active_blob_path;
   bool active_enable_ngram = true;
 
+  uint32_t active_max_seq_len = 0;
+  bool active_enable_mtp = false;
+
+  void publish_defaults() {
+    status.memory_mode = config.memory_mode;
+    status.memory_budget_bytes = config.memory_budget_bytes;
+    status.enable_expert_profile = config.enable_expert_profile;
+  }
+
+#ifndef MD_SERVE_MOCK_ONLY
+  // Called under infer_mu. Keep profile evaluation outside the status lock.
+  void refresh_expert_status() {
+    if (!qwen4) return;
+    const auto cache = qwen4->expert_cache_stats();
+    const auto slim = qwen4->slim_readiness();
+    const auto& st = qwen4->stats();
+    std::lock_guard<std::mutex> lk(status_mu);
+    status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes;
+    status.expert_cache = cache;
+    status.slim = slim;
+    status.model_fingerprint = st.model_fingerprint;
+  }
+#endif
+
   // Background page warmer
   std::atomic<bool> stop_warmer_flag{false};
   std::thread warmer_thread;
@@ -1568,6 +1628,234 @@ struct ServeServer::Impl {
 
   std::atomic<uint64_t> req_seq{0};
 
+  struct PruneJob {
+    std::string id, state = "idle", stage = "idle";
+    double progress = 0;
+    std::string source_model, output_path, output_model_id;
+    uint64_t orig_gpu_bytes = 0, est_gpu_bytes = 0, est_file_bytes = 0;
+    bool external_ple = true;
+    std::string error;
+
+    json::Value to_json() const {
+      using json::Value;
+      Value obj = Value::object();
+      obj.set("id", Value::string(id));
+      obj.set("state", Value::string(state));
+      obj.set("stage", Value::string(stage));
+      obj.set("progress", Value::number(progress));
+      obj.set("source_model", Value::string(source_model));
+      obj.set("output_path", Value::string(output_path));
+      obj.set("output_model_id", Value::string(output_model_id));
+      obj.set("orig_gpu_bytes", Value::integer(orig_gpu_bytes));
+      obj.set("est_gpu_bytes", Value::integer(est_gpu_bytes));
+      obj.set("est_file_bytes", Value::integer(est_file_bytes));
+      obj.set("external_ple", Value::boolean(external_ple));
+      obj.set("error", Value::string(error));
+      return obj;
+    }
+  };
+
+  std::mutex prune_mu;
+  PruneJob prune_job;
+  uint64_t prune_seq = 0;
+  std::atomic<bool> prune_cancel{false};
+  std::thread prune_thread;
+
+  void handle_prune_start(int fd, const std::string& body) {
+    json::Value obj;
+    std::string err;
+    if (!json::parse(body, obj, err) || !obj.is_object()) {
+      send_error_response(fd, 400, "expected JSON object", "invalid_request_error");
+      return;
+    }
+    const auto* model = obj.get("model");
+    const auto* ratio = obj.get("keep_ratio");
+    const auto* ext = obj.get("external_ple");
+    const auto* name = obj.get("output_name");
+    if (!model || !model->is_string() || model->s.empty() || model->s.find('\0') != std::string::npos ||
+        (ratio && (!ratio->is_number() || !(ratio->as_double() > 0 && ratio->as_double() <= 1))) ||
+        (ext && !ext->is_bool()) ||
+        (name && (!name->is_string() || name->s.size() > 240 || name->s.starts_with('.') ||
+                  name->s.find_first_of("/\\:") != std::string::npos ||
+                  std::any_of(name->s.begin(), name->s.end(), [](unsigned char c) { return c < 32; })))) {
+      send_error_response(fd, 400, "invalid prune options", "invalid_request_error");
+      return;
+    }
+
+    std::unique_lock<std::mutex> lk(prune_mu);
+    if (prune_job.state == "running") {
+      lk.unlock();
+      send_error_response(fd, 409, "prune already running", "conflict_error");
+      return;
+    }
+    // A terminal worker has released prune_mu for the last time.
+    if (prune_thread.joinable()) prune_thread.join();
+    prune_cancel.store(false);
+    PruneJob job;
+    job.id = "prune-" + std::to_string(++prune_seq);
+    job.state = "running";
+    job.stage = "planning";
+    job.source_model = model->s;
+    job.external_ple = !ext || ext->b;
+    PruneOptions opts;
+    opts.external_ple = job.external_ple;
+    opts.cancel_flag = &prune_cancel;
+    if (ratio) opts.target_keep_ratio = ratio->as_double();
+    if (name) opts.model_display_name = name->s;
+    try {
+      prune_thread = std::thread([this, job, opts]() mutable {
+        @autoreleasepool {
+          bool ok = false;
+          try {
+            ok = run_prune(job, opts);
+          } catch (...) {
+            job.error = "pruning failed unexpectedly";
+          }
+          std::lock_guard<std::mutex> guard(prune_mu);
+          if (ok) {
+            job.progress = 1;
+            job.state = "done";
+          } else {
+            job.progress = prune_job.progress;
+            job.state = prune_cancel.load() ? "cancelled" : "error";
+            if (job.state == "cancelled") job.error.clear();
+            else if (job.error.empty()) job.error = "pruning failed";
+          }
+          job.stage = job.state;
+          prune_job = std::move(job);
+        }
+      });
+    } catch (const std::system_error&) {
+      lk.unlock();
+      send_error_response(fd, 500, "cannot start prune worker", "server_error");
+      return;
+    }
+    prune_job = job;
+    lk.unlock();
+    send_json_response(fd, 202, json::stringify(job.to_json()));
+  }
+
+  bool run_prune(PruneJob& job, PruneOptions& opts) {
+    auto progress = [this](const std::string& stage, double value) {
+      std::lock_guard<std::mutex> lk(prune_mu);
+      if (prune_cancel.load()) return;
+      prune_job.stage = stage;
+      if (std::isfinite(value)) prune_job.progress = std::clamp(value, prune_job.progress, 1.0);
+    };
+#ifdef MD_SERVE_MOCK_ONLY
+    for (int i = 1; i <= 20; ++i) {
+      if (prune_cancel.load()) return false;
+      progress("writing", i / 21.0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (prune_cancel.load()) return false;
+    job.orig_gpu_bytes = 20ULL << 30;
+    job.est_gpu_bytes = static_cast<uint64_t>(job.orig_gpu_bytes * opts.target_keep_ratio);
+    job.est_file_bytes = job.est_gpu_bytes + (opts.external_ple ? 0 : (13ULL << 30));
+    job.output_model_id = "mock-" + job.id;
+    job.output_path = "/tmp/" + job.output_model_id + ".gguf";
+#else
+    namespace fs = std::filesystem;
+    auto profile = std::make_unique<ExpertProfile>();
+    ExpertModelLayout layout;
+    {
+      // Copy mutable profiling data only between requests. Never hold infer_mu during file I/O.
+      std::unique_lock<std::mutex> lk(infer_mu, std::defer_lock);
+      while (!lk.try_lock()) {
+        if (prune_cancel.load()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (qwen4 && active_model == job.source_model) {
+        opts.source_gguf = active_blob_path;
+        *profile = qwen4->expert_profile();
+        layout = qwen4->expert_layout();
+        if (!layout.is_pruned && !prune_cancel.load()) {
+          std::string anc_err;
+          qwen4->ensure_anchor_profile(&prune_cancel, anc_err);
+        }
+      }
+    }
+    if (opts.source_gguf.empty()) {
+      std::string arch;
+      if (!peek_gguf_arch(job.source_model, arch, opts.source_gguf, job.error)) return false;
+      GgufFile file;
+      if (!file.open(opts.source_gguf, job.error) ||
+          !inspect_qwen4_expert_layout(file, layout, job.error)) return false;
+    }
+    if (prune_cancel.load()) return false;
+    opts.user_profile_path = resolve_expert_profile_path(layout.model_fingerprint);
+    if (profile->model_fingerprint() != layout.model_fingerprint || !profile->observed_tokens()) {
+      if (!profile->load_from_file(opts.user_profile_path,
+                                   layout.model_fingerprint) || !profile->observed_tokens()) {
+        job.error = "no matching expert profile with committed tokens";
+        return false;
+      }
+    }
+    PrunePlan plan;
+    if (!solve_reap_prune_plan(layout, *profile, opts, plan, job.error)) return false;
+    {
+      std::lock_guard<std::mutex> lk(prune_mu);
+      job.orig_gpu_bytes = prune_job.orig_gpu_bytes = plan.orig_gpu_weight_bytes;
+      job.est_gpu_bytes = prune_job.est_gpu_bytes = plan.est_output_gpu_weight_bytes;
+      job.est_file_bytes = prune_job.est_file_bytes = plan.est_output_file_bytes;
+    }
+    if (prune_cancel.load()) return false;
+    const fs::path dir = resolve_mako_models_dir();
+    if (dir.empty()) {
+      job.error = "models directory unavailable";
+      return false;
+    }
+    const bool has_custom_name = !opts.model_display_name.empty();
+    std::string filename = opts.model_display_name;
+    if (!has_custom_name) {
+      std::string slug;
+      for (unsigned char c : job.source_model) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+          slug.push_back(static_cast<char>(c));
+        } else if (!slug.empty() && slug.back() != '-') {
+          slug.push_back('-');
+        }
+      }
+      while (!slug.empty() && slug.back() == '-') slug.pop_back();
+      if (slug.empty()) slug = "qwen4";
+      std::string base = slug + "-slim-" + std::to_string(plan.avg_kept_experts) + "e";
+      filename = base + ".gguf";
+      for (int suffix = 2; fs::exists(dir / filename) && suffix < 100; ++suffix) {
+        filename = base + "-" + std::to_string(suffix) + ".gguf";
+      }
+      if (fs::exists(dir / filename)) {
+        filename = base + "-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".gguf";
+      }
+      opts.model_display_name =
+          layout.source_model_name + " Slim (" + std::to_string(plan.avg_kept_experts) + "e)";
+    }
+    if (!filename.ends_with(".gguf")) filename += ".gguf";
+    const fs::path output = dir / filename;
+    // Publish atomically without replacing an existing file, even if another writer races us.
+    if (fs::exists(output)) {
+      job.error = "output model already exists";
+      return false;
+    }
+    const fs::path staging = dir / (".mako-" + std::to_string(::getpid()) + "-" + job.id +
+                                    "-" + std::to_string(arc4random()) + ".partial");
+    struct Cleanup {
+      const fs::path& path;
+      ~Cleanup() { ::unlink(path.c_str()); }
+    } cleanup{staging};
+    opts.output_gguf = staging.string();
+    if (!prune_qwen4_gguf(opts, *profile, plan, job.error, progress) || prune_cancel.load()) return false;
+    if (::link(staging.c_str(), output.c_str()) != 0) {
+      job.error = std::string("cannot publish slim model: ") + std::strerror(errno);
+      return false;
+    }
+    job.output_path = output.string();
+    // Match list_local_gguf_models() without scanning every local model.
+    job.output_model_id = "mako/" + output.stem().string();
+#endif
+    return true;
+  }
+
   void stop_warmer() {
     stop_warmer_flag.store(true, std::memory_order_release);
     if (warmer_thread.joinable()) {
@@ -1577,15 +1865,18 @@ struct ServeServer::Impl {
 
   void start_warmer(const std::string& blob_path,
                     const uint8_t* map_base = nullptr, uint64_t map_size = 0,
-                    uint64_t defer_off = 0, uint64_t defer_len = 0) {
+                    uint64_t defer_off = 0, uint64_t defer_len = 0,
+                    bool restricted = false,
+                    const std::vector<std::pair<uint64_t, uint64_t>>& custom_ranges = {}) {
     stop_warmer();
-    if (!config.enable_page_warmer || blob_path.empty()) return;
+    if (!config.enable_page_warmer || blob_path.empty() || (restricted && custom_ranges.empty())) return;
     stop_warmer_flag.store(false, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lk(status_mu);
       status.warming = true;
     }
-    warmer_thread = std::thread([this, blob_path, map_base, map_size, defer_off, defer_len]() {
+    warmer_thread = std::thread([this, blob_path, map_base, map_size, defer_off, defer_len,
+                                 restricted, custom_ranges]() {
       struct WarmGuard {
         Impl* self;
         ~WarmGuard() {
@@ -1597,7 +1888,7 @@ struct ServeServer::Impl {
       pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
       int fd = ::open(blob_path.c_str(), O_RDONLY);
       if (fd < 0) return;
-      ::fcntl(fd, F_RDAHEAD, 1);
+      ::fcntl(fd, F_RDAHEAD, restricted ? 0 : 1);
       struct stat st {};
       if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
         ::close(fd);
@@ -1634,7 +1925,7 @@ struct ServeServer::Impl {
           for (size_t p = 0; p < n_pages; ++p) {
             if ((core_vec[p] & 1) != 0) {
               const uint64_t byte_off = aligned + static_cast<uint64_t>(p) * page_sz;
-              if (byte_off < map_size) acc ^= map_base[byte_off];
+              acc ^= map_base[std::max(off, byte_off)];
             }
           }
           touch_sink = static_cast<uint8_t>(touch_sink ^ acc);
@@ -1688,7 +1979,7 @@ struct ServeServer::Impl {
                 uint8_t acc = 0;
                 for (size_t p = 0; p < n_pages; ++p) {
                   const uint64_t byte_off = aligned + static_cast<uint64_t>(p) * page_sz;
-                  if (byte_off < map_size) acc ^= map_base[byte_off];
+                  acc ^= map_base[std::max(off, byte_off)];
                 }
                 touch_sink = static_cast<uint8_t>(touch_sink ^ acc);
                 continue;
@@ -1702,8 +1993,15 @@ struct ServeServer::Impl {
 
       // Pass 1: Sequentially warm all hot GPU tensors first (skipping deferred CPU PLE range).
       const uint64_t d_start = std::min<uint64_t>(defer_off, total);
-      const uint64_t d_end = std::min<uint64_t>(d_start + defer_len, total);
-      if (d_end > d_start) {
+      const uint64_t d_end = d_start + std::min(defer_len, total - d_start);
+      auto for_each_range = [&](auto visit) {
+        for (const auto& [start, length] : custom_ranges) {
+          if (start < total && length) visit(start, start + std::min(length, total - start));
+        }
+      };
+      if (restricted) {
+        for_each_range([&](uint64_t start, uint64_t end) { warm_range(start, end, true); });
+      } else if (d_end > d_start) {
         warm_range(0, d_start, false);
         warm_range(d_end, total, false);
         // Pass 2: ONLY warm the 13.11 GiB CPU PLE table when real-time Mach VM headroom
@@ -1734,7 +2032,9 @@ struct ServeServer::Impl {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
           }
-          if (d_end > d_start) {
+          if (restricted) {
+            for_each_range(touch_resident_range);
+          } else if (d_end > d_start) {
             touch_resident_range(0, d_start);
             touch_resident_range(d_end, total);
           } else {
@@ -1767,6 +2067,9 @@ struct ServeServer::Impl {
     status.gpu_bytes = 0;
     status.cpu_mmap_bytes = 0;
     status.state_kv_bytes = 0;
+    status.expert_cache = {};
+    status.slim = {};
+    status.model_fingerprint = 0;
   }
 
   bool load_model_locked(const std::string& model, uint32_t max_seq_len, bool enable_mtp,
@@ -1779,8 +2082,23 @@ struct ServeServer::Impl {
     }
 
 #ifdef MD_SERVE_MOCK_ONLY
-    (void)max_seq_len;
-    (void)enable_mtp;
+    if (config.models_handler) {
+      for (const auto& item : config.models_handler()) {
+        if (item.id != model || !item.supported) continue;
+        unload_locked();
+        active_model = model;
+        active_max_seq_len = max_seq_len;
+        active_enable_mtp = enable_mtp;
+        std::lock_guard<std::mutex> lk(status_mu);
+        status.loaded_model = model;
+        status.arch = item.arch;
+        status.mtp_enabled = enable_mtp;
+        return true;
+      }
+      out_http_status = 404;
+      err = "mock model not found";
+      return false;
+    }
     out_http_status = 500;
     err = "native Metal engine disabled in MD_SERVE_MOCK_ONLY build";
     return false;
@@ -1807,9 +2125,14 @@ struct ServeServer::Impl {
 
     const uint32_t seq_len = (max_seq_len > 0) ? max_seq_len : config.default_max_seq_len;
 
+    active_max_seq_len = seq_len;
+    active_enable_mtp = enable_mtp;
     if (is_qwen4) {
       auto eng = std::make_unique<Qwen4Engine>();
       Qwen4LoadOptions opts;
+      opts.memory_mode = parse_expert_memory_mode(config.memory_mode);
+      opts.memory_budget_bytes = config.memory_budget_bytes;
+      opts.enable_expert_profile = config.enable_expert_profile;
       opts.max_seq_len = seq_len;
       opts.repack_q4k_dense = true;
       opts.enable_mtp = enable_mtp;
@@ -1867,14 +2190,18 @@ struct ServeServer::Impl {
         status.spec_mode = compute_spec_mode(st.dflash_enabled, opts.enable_ngram, st.mtp_enabled);
         status.mean_accept_len = 0.0;
         status.draft_accept_rate = 0.0;
-        status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes;
+        status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + st.expert_cache.capacity_bytes;
+        status.expert_cache = st.expert_cache;
+        status.slim = st.slim_readiness;
+        status.model_fingerprint = st.model_fingerprint;
         status.cpu_mmap_bytes = st.cpu_ple_mmap_bytes;
         status.state_kv_bytes = st.state_kv_bytes;
       }
       // Warm GPU tensors first, skipping already-resident pages via mincore(), and only warm
       // the 13.11 GiB CPU PLE table when Mach VM headroom comfortably fits the full model.
       start_warmer(blob_path, qwen4->mapped_base(), qwen4->mapped_size(),
-                   st.cpu_ple_file_offset, st.cpu_ple_mmap_bytes);
+                   st.cpu_ple_file_offset, st.cpu_ple_mmap_bytes,
+                   st.expert_cache.active, st.non_dynamic_warm_ranges);
       return true;
     }
 
@@ -1912,7 +2239,23 @@ struct ServeServer::Impl {
 #endif
   }
 
+#ifndef MD_SERVE_MOCK_ONLY
+  dispatch_queue_t trim_queue = nil;
+  std::atomic<bool> pending_trim{false};
+
+  void trim_if_pending() {
+    if (pending_trim.exchange(false) && qwen4) {
+      qwen4->clear_prefix_cache();
+      qwen4->trim_expert_cache(0.60);
+      refresh_expert_status();
+    }
+  }
+#endif
+
   void install_memory_pressure_monitor() {
+#ifndef MD_SERVE_MOCK_ONLY
+    trim_queue = dispatch_queue_create("dev.mako.serve.trim", DISPATCH_QUEUE_SERIAL);
+#endif
     mp_queue = dispatch_queue_create("dev.mako.serve.mempressure", DISPATCH_QUEUE_SERIAL);
     mp_source = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
@@ -1948,9 +2291,12 @@ struct ServeServer::Impl {
           self->status.memory_pressure = "warn";
         }
 #ifndef MD_SERVE_MOCK_ONLY
-        std::unique_lock<std::mutex> lk(self->infer_mu, std::try_to_lock);
-        if (lk.owns_lock() && self->qwen4) {
-          self->qwen4->clear_prefix_cache();
+        // Wait for the GPU to finish without blocking delivery of critical pressure events.
+        if (!self->pending_trim.exchange(true)) {
+          dispatch_async(self->trim_queue, ^{
+            std::lock_guard<std::mutex> lk(self->infer_mu);
+            if (!self->stop_requested.load()) self->trim_if_pending();
+          });
         }
 #endif
       } else if (flags & DISPATCH_MEMORYPRESSURE_NORMAL) {
@@ -1971,6 +2317,12 @@ struct ServeServer::Impl {
       mp_source = nil;
     }
     mp_queue = nil;
+#ifndef MD_SERVE_MOCK_ONLY
+    // No more WARN callbacks can enqueue work once mp_queue has drained.
+    if (trim_queue) dispatch_sync(trim_queue, ^{});
+    trim_queue = nil;
+    pending_trim.store(false);
+#endif
   }
 
   void wake_accept_loop() {
@@ -2137,6 +2489,8 @@ struct ServeServer::Impl {
       conn_cv.wait(lk, [this]() { return active_conns == 0; });
     }
 
+    prune_cancel.store(true);
+    if (prune_thread.joinable()) prune_thread.join();
     teardown_memory_pressure_monitor();
 
     if (was_started) {
@@ -2248,7 +2602,32 @@ struct ServeServer::Impl {
     }
 
     if (req.method == "POST" && req.path == "/v1/engine/load") {
-      handle_engine_load(fd, req.body);
+      handle_engine_load(fd, req.body, false);
+      return;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/engine/autopilot") {
+      handle_engine_load(fd, req.body, true);
+      return;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/engine/prune") {
+      handle_prune_start(fd, req.body);
+      return;
+    }
+
+    if ((req.method == "GET" && req.path == "/v1/engine/prune/status") ||
+        (req.method == "DELETE" && req.path == "/v1/engine/prune")) {
+      PruneJob snapshot;
+      {
+        std::lock_guard<std::mutex> lk(prune_mu);
+        if (req.method == "DELETE" && prune_job.state == "running") {
+          prune_cancel.store(true);
+          prune_job.stage = "cancelling";
+        }
+        snapshot = prune_job;
+      }
+      send_json_response(fd, 200, json::stringify(snapshot.to_json()));
       return;
     }
 
@@ -2299,53 +2678,70 @@ struct ServeServer::Impl {
     send_json_response(fd, 200, json::stringify(root));
   }
 
-  void handle_engine_load(int fd, const std::string& body) {
+  // Both endpoints update the defaults used by load_model_locked, including chat wakeups.
+  void handle_engine_load(int fd, const std::string& body, bool autopilot) {
     json::Value parsed;
     std::string err;
     if (!json::parse(body, parsed, err) || !parsed.is_object()) {
-      send_error_response(fd, 400, "invalid JSON: " + err, "invalid_request_error");
+      send_error_response(fd, 400, "expected JSON object", "invalid_request_error");
       return;
     }
     const auto* mv = parsed.get("model");
-    if (!mv || !mv->is_string() || mv->s.empty()) {
+    const auto* mode = parsed.get("memory_mode");
+    const auto* budget = parsed.get("memory_budget_bytes");
+    const auto* profile = parsed.get("enable_expert_profile");
+    const auto* reload = parsed.get("reload_if_loaded");
+    if (!autopilot && (!mv || !mv->is_string() || mv->s.empty())) {
       send_error_response(fd, 400, "missing required string field: model", "invalid_request_error");
       return;
     }
-    uint32_t max_seq_len = config.default_max_seq_len;
-    if (const auto* sv = parsed.get("max_seq_len"); sv && sv->is_number()) {
-      max_seq_len = static_cast<uint32_t>(std::max<int64_t>(256, sv->as_int(max_seq_len)));
-    }
-    bool enable_mtp = config.default_enable_mtp;
-    if (const auto* ev = parsed.get("enable_mtp"); ev && ev->is_bool()) {
-      enable_mtp = ev->b;
+    if ((mode && (!mode->is_string() || (mode->s != "auto" && mode->s != "full" && mode->s != "budget"))) ||
+        (budget && (!budget->is_int() || budget->i < 0)) ||
+        (profile && !profile->is_bool()) || (reload && !reload->is_bool())) {
+      send_error_response(fd, 400, "invalid autopilot settings", "invalid_request_error");
+      return;
     }
 
+    std::unique_lock<std::mutex> lk(infer_mu);
+    const bool load = !autopilot || (reload && reload->b && !active_model.empty());
+    // Copy before unloading, which clears active_model.
+    const std::string model = autopilot ? active_model : mv->s;
+    uint32_t max_seq_len = autopilot ? active_max_seq_len : config.default_max_seq_len;
+    bool enable_mtp = autopilot ? active_enable_mtp : config.default_enable_mtp;
+    if (!autopilot) {
+      if (const auto* sv = parsed.get("max_seq_len"); sv && sv->is_number()) {
+        max_seq_len = static_cast<uint32_t>(std::max<int64_t>(256, sv->as_int(max_seq_len)));
+      }
+      if (const auto* ev = parsed.get("enable_mtp"); ev && ev->is_bool()) enable_mtp = ev->b;
+    }
+    if (mode) config.memory_mode = mode->s;
+    if (budget) config.memory_budget_bytes = budget->i;
+    if (profile) config.enable_expert_profile = profile->b;
+    if (load) {
+      std::lock_guard<std::mutex> slk(status_mu);
+      status.busy = true;
+    }
     int http_status = 500;
-    std::string load_err;
+    const bool ok = !load || load_model_locked(model, max_seq_len, enable_mtp, http_status, err);
+    EngineStatus snapshot;
     {
-      std::lock_guard<std::mutex> lk(infer_mu);
-      {
-        std::lock_guard<std::mutex> slk(status_mu);
-        status.busy = true;
+      std::lock_guard<std::mutex> slk(status_mu);
+      status.busy = false;
+      if (ok) {
+        publish_defaults();
+      } else {
+        config.memory_mode = status.memory_mode;
+        config.memory_budget_bytes = status.memory_budget_bytes;
+        config.enable_expert_profile = status.enable_expert_profile;
       }
-      bool ok = load_model_locked(mv->s, max_seq_len, enable_mtp, http_status, load_err);
-      {
-        std::lock_guard<std::mutex> slk(status_mu);
-        status.busy = false;
-      }
-      if (!ok) {
-        send_error_response(fd, http_status, load_err,
-                            http_status == 500 ? "server_error" : "invalid_request_error");
-        return;
-      }
+      snapshot = status;
     }
-
-    EngineStatus st;
-    {
-      std::lock_guard<std::mutex> lk(status_mu);
-      st = status;
+    lk.unlock();
+    if (!ok) {
+      send_error_response(fd, http_status, err, http_status == 500 ? "server_error" : "invalid_request_error");
+      return;
     }
-    send_json_response(fd, 200, json::stringify(status_to_json(st)));
+    send_json_response(fd, 200, json::stringify(status_to_json(snapshot)));
   }
 
   void handle_engine_unload(int fd) {
@@ -2560,6 +2956,9 @@ struct ServeServer::Impl {
       }
     }
 
+#ifndef MD_SERVE_MOCK_ONLY
+    trim_if_pending();
+#endif
     // Mark engine busy with RAII restore + deferred critical memory unload check.
     {
       std::lock_guard<std::mutex> slk(status_mu);
@@ -2571,6 +2970,9 @@ struct ServeServer::Impl {
         if (self->pending_critical_unload.exchange(false, std::memory_order_acq_rel)) {
           self->unload_locked();
         }
+#ifndef MD_SERVE_MOCK_ONLY
+        self->trim_if_pending();
+#endif
         std::lock_guard<std::mutex> slk(self->status_mu);
         self->status.busy = false;
       }
@@ -2773,6 +3175,9 @@ struct ServeServer::Impl {
 #endif
     }
 
+#ifndef MD_SERVE_MOCK_ONLY
+    refresh_expert_status();
+#endif
     // Record latest engine stats even on partial/cancelled runs if any work happened.
     if (stats.prompt_tokens > 0 || stats.generated_tokens > 0) {
       std::lock_guard<std::mutex> slk(status_mu);

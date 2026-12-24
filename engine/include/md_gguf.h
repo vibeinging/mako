@@ -67,6 +67,9 @@ struct GgufValue {
   uint64_t array_len = 0;
   uint32_t array_elem_type = 0;
   uint64_t array_data_offset = 0;
+  // Original encoded KV record, including its key and type, for lossless streaming.
+  uint64_t record_offset = 0;
+  uint64_t record_bytes = 0;
 };
 
 class GgufFile {
@@ -122,7 +125,7 @@ struct LocalModelInfo {
   std::string blob_path;   // primary GGUF file path
   std::string arch;        // general.architecture (e.g. "qwen4exp", "qwen3", "llama")
   std::string size_label;  // general.size_label (e.g. "35B-A3B")
-  std::string source;      // "ollama" or "lmstudio"
+  std::string source;      // "ollama", "lmstudio" or "mako"
   uint64_t size_bytes = 0; // stat file size
   bool supported = false;  // true if arch in {"qwen4exp", "llama", "qwen2", "qwen3"}
 };
@@ -133,7 +136,7 @@ bool resolve_ollama_model_blobs(const std::string& model_or_path,
                                 std::vector<std::string>& out_paths,
                                 std::string& err);
 
-// Scans $OLLAMA_MODELS, ~/.ollama/models manifests, and ~/.lmstudio/models/*.gguf
+// Scans Mako model directories, $OLLAMA_MODELS, ~/.ollama/models manifests, and ~/.lmstudio/models/*.gguf
 // reading only GGUF header metadata (zero tensor copy/read).
 std::vector<LocalModelInfo> list_local_gguf_models();
 

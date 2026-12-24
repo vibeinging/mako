@@ -109,6 +109,59 @@
     return '首条原生推理后更新';
   }
 
+  const GiB = 1024 ** 3;
+
+  function formatFraction(value) {
+    return Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : '—';
+  }
+
+  function memorySettings(value) {
+    const parsed = Number(value);
+    const budget = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * GiB) : 0;
+    return {
+      memory_mode: budget ? 'budget' : value === 'full' ? 'full' : 'auto',
+      memory_budget_bytes: budget,
+      reload_if_loaded: true,
+    };
+  }
+
+  function slimSummary(slim = {}) {
+    return {
+      ready: slim.ready === true,
+      observedTokens: Number.isSafeInteger(slim.observed_tokens) && slim.observed_tokens > 0 ? slim.observed_tokens : 0,
+      currentGpuLabel: formatBytesGiB(slim.current_gpu_bytes),
+      estGpuLabel: formatBytesGiB(slim.est_slim_gpu_bytes),
+      estExtPleLabel: formatBytesGiB(slim.est_ext_ple_file_bytes),
+      estStandaloneLabel: formatBytesGiB(slim.est_standalone_file_bytes),
+      coverageLabel: formatFraction(slim.retained_coverage),
+    };
+  }
+
+  function estimateSlimPreset(rawSlim = {}, keepRatio = 0.625, externalPle = true) {
+    const r = Number.isFinite(Number(keepRatio)) && Number(keepRatio) > 0 && Number(keepRatio) < 1
+      ? Number(keepRatio)
+      : 0.625;
+    const curGpu = Number(rawSlim.current_gpu_bytes) || 0;
+    const baseGpu = Number(rawSlim.est_slim_gpu_bytes) || 0;
+    const baseRatioRaw = Number(rawSlim.target_keep_ratio);
+    const baseRatio = Number.isFinite(baseRatioRaw) && baseRatioRaw > 0 && baseRatioRaw < 1 ? baseRatioRaw : 0.5;
+    const baseFile = Number(externalPle ? rawSlim.est_ext_ple_file_bytes : rawSlim.est_standalone_file_bytes) || 0;
+    if (curGpu > baseGpu && baseGpu > 0) {
+      const routedBytes = (curGpu - baseGpu) / (1 - baseRatio);
+      const delta = (r - baseRatio) * routedBytes;
+      const estGpu = Math.max(1, Math.round(baseGpu + delta));
+      const estFile = baseFile > 0 ? Math.max(1, Math.round(baseFile + delta)) : 0;
+      return {
+        gpuLabel: formatBytesGiB(estGpu),
+        fileLabel: formatBytesGiB(estFile),
+      };
+    }
+    return {
+      gpuLabel: formatBytesGiB(baseGpu),
+      fileLabel: formatBytesGiB(baseFile),
+    };
+  }
+
   function residencySummary(statusData) {
     if (!statusData || typeof statusData !== 'object' || !statusData.running) return null;
     const st = statusData.status;
@@ -118,6 +171,13 @@
     return {
       model,
       gpuLabel: formatBytesGiB(st.gpu_bytes),
+      expertCache: {
+        dynamic: st.expert_cache?.active === true,
+        hitRateLabel: formatFraction(st.expert_cache?.expert_hit_rate),
+        memoryMode: st.memory_mode || 'auto',
+        memoryBudgetBytes: Number(st.memory_budget_bytes) || 0,
+      },
+      slim: slimSummary(st.slim || {}),
       busy: Boolean(st.busy),
       warming: Boolean(st.warming),
       pressure: memoryPressureBadge(st.memory_pressure),
@@ -136,18 +196,208 @@
       specBadge,
       formatSpecFoot,
       residencySummary,
+      slimSummary,
+      estimateSlimPreset,
+      formatFraction,
+      memorySettings,
     };
     return;
   }
 
   let data = null;
   let busyAction = '';
+  const profiles = new Map();
+  const rawProfiles = new Map();
+
+  function acceptStatus(next) {
+    data = next;
+    const info = residencySummary(data);
+    if (info) {
+      if (info.slim.ready || info.slim.observedTokens) {
+        profiles.set(info.model, info.slim);
+        rawProfiles.set(info.model, next?.status?.slim || {});
+      } else {
+        profiles.delete(info.model);
+        rawProfiles.delete(info.model);
+      }
+    }
+    syncSlots();
+  }
 
   async function fetchStatusLite() {
     const res = await api('native/status?models=0');
-    data = res;
-    syncSlots();
+    acceptStatus(res);
     return res;
+  }
+
+  function slimButtonHtml(model, manual = false) {
+    const slim = profiles.get(model);
+    if (!slim || (!manual && !slim.ready)) return '';
+    return `<button type="button" class="button small native-slim" data-native-action="slim"
+      data-model="${escapeHtml(model)}" title="${escapeHtml(model)}" ${busyAction ? 'disabled' : ''}>
+      ${slim.ready ? '已学习日常习惯 · 生成精简版' : '生成精简版'}</button>`;
+  }
+
+  function memoryControlsHtml(accountCard = false) {
+    const st = data?.status;
+    const info = residencySummary(data);
+    const selected = st?.memory_mode === 'budget' ? String(st.memory_budget_bytes / GiB) : st?.memory_mode || 'auto';
+    const options = [['auto', '自动（推荐）'], ['8', '极限省内存 8 GiB'], ['12', '均衡 12 GiB'], ['16', '宽裕 16 GiB'], ['full', '完整常驻']];
+    if (st?.memory_mode === 'budget' && !options.some(([key]) => key === selected)) {
+      options.push([selected, formatBytesGiB(st.memory_budget_bytes)]);
+    }
+    const cache = info?.expertCache;
+    const model = profiles.has(info?.model) ? info.model :
+      data?.imported_models?.find(route => profiles.has(route.model))?.model;
+    return `<div class="native-memory">
+      <select aria-label="内存模式" data-native-memory ${busyAction || st?.busy ? 'disabled' : ''}>
+        ${options.map(([key, label]) => `<option value="${escapeHtml(key)}" ${selected === key ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
+      </select>
+      ${busyAction === 'memory' ? '<small>应用中…</small>' : cache?.dynamic && cache.hitRateLabel !== '—' ? `<small>命中 ${cache.hitRateLabel}</small>` : ''}
+      ${accountCard ? slimButtonHtml(model, true) : ''}
+    </div>`;
+  }
+
+  document.addEventListener('change', async event => {
+    const el = event.target.closest('[data-native-memory]');
+    if (!el || busyAction) return;
+    busyAction = 'memory';
+    const settings = memorySettings(el.value);
+    rerenderActiveViews();
+    try {
+      const status = await api('native/autopilot', 'POST', settings);
+      acceptStatus({ ...data, running: true, status });
+      toast('内存模式已更新');
+    } catch (err) {
+      toast(err.message);
+      await fetchStatusLite().catch(() => null);
+    } finally {
+      busyAction = '';
+      rerenderActiveViews();
+    }
+  });
+
+  function openSlimDialog(model) {
+    const slim = profiles.get(model);
+    const rawSlim = rawProfiles.get(model) || {};
+    if (!slim || document.querySelector('.native-slim-dialog')) return;
+    const initialEst = estimateSlimPreset(rawSlim, 0.625, true);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'native-slim-dialog';
+    dialog.setAttribute('aria-labelledby', 'native-slim-title');
+    dialog.innerHTML = `<div class="dialog-head"><h2 id="native-slim-title">生成精简版</h2></div>
+      <div class="dialog-fields">
+        <strong>${escapeHtml(model)}</strong>
+        <label class="field"><span>精简档位</span>
+          <select aria-label="精简档位" data-keep-ratio>
+            <option value="0.625" selected>均衡高保真（推荐 · 保留 62.5%，跨领域更稳）</option>
+            <option value="0.5">紧凑省显存（保留 50%，适合固定单一用途）</option>
+          </select>
+        </label>
+        <table><thead><tr><th>对比</th><th>原模型</th><th>精简版（预计）</th></tr></thead>
+          <tbody><tr><th>运行显存</th><td>${slim.currentGpuLabel}</td><td data-est-gpu>${initialEst.gpuLabel}</td></tr>
+          <tr><th>文件体积</th><td data-original>—</td><td data-estimate>${initialEst.fileLabel}</td></tr></tbody>
+        </table>
+        <label class="check-field"><input type="checkbox" checked>共享原模型词表（<span data-share-hint>${initialEst.fileLabel === '—' ? '节省空间' : '仅占约 ' + initialEst.fileLabel + ' 内置盘空间'}</span>，推荐）</label>
+        <p data-dependency>使用精简版时，原模型文件需保留在原位置。</p>
+        <p>${slim.ready ? '' : '日常使用记录还较少。'}精简后跨领域质量可能下降，原模型不受影响。</p>
+        <progress max="1" hidden aria-label="生成进度"></progress>
+        <p role="status" aria-live="polite"></p>
+      </div>
+      <div class="dialog-footer"><button class="button" data-dismiss>关闭</button>
+        <button class="button primary" data-start>生成精简版</button></div>`;
+    document.body.append(dialog);
+    const find = selector => dialog.querySelector(selector);
+    const ratioSelect = find('[data-keep-ratio]');
+    const share = find('input');
+    const start = find('[data-start]');
+    const dismiss = find('[data-dismiss]');
+    const message = find('[role=status]');
+    const progress = find('progress');
+    let jobId = '';
+    let pending = false;
+    let timer;
+    function refreshEstimate() {
+      const ratio = Number(ratioSelect.value) || 0.625;
+      const est = estimateSlimPreset(rawSlim, ratio, share.checked);
+      const extEst = estimateSlimPreset(rawSlim, ratio, true);
+      find('[data-est-gpu]').textContent = est.gpuLabel;
+      find('[data-estimate]').textContent = est.fileLabel;
+      find('[data-share-hint]').textContent = extEst.fileLabel === '—'
+        ? '节省空间'
+        : `仅占约 ${extEst.fileLabel} 内置盘空间`;
+      find('[data-dependency]').hidden = !share.checked;
+    }
+    share.onchange = refreshEstimate;
+    ratioSelect.onchange = refreshEstimate;
+
+    function reset(text) {
+      jobId = '';
+      ratioSelect.disabled = share.disabled = start.disabled = dismiss.disabled = false;
+      start.hidden = false;
+      start.textContent = '生成精简版';
+      progress.hidden = true;
+      dismiss.textContent = '关闭';
+      message.textContent = text;
+    }
+
+    async function update(method) {
+      if (pending || !dialog.open) return;
+      pending = true;
+      clearTimeout(timer);
+      start.disabled = share.disabled = ratioSelect.disabled = true;
+      dismiss.disabled = true;
+      if (method === 'POST') message.textContent = '正在准备…';
+      try {
+        const job = await api('native/prune', method, method === 'POST'
+          ? { model, keep_ratio: Number(ratioSelect.value) || 0.625, external_ple: share.checked, output_name: '' } : undefined);
+        if (!dialog.open) return;
+        if ((jobId && job.id !== jobId) || (job.source_model && job.source_model !== model)) {
+          reset('任务已变更，请重新确认。');
+        } else if (job.state === 'running' || (job.state === 'done' && method !== 'GET')) {
+          jobId = job.id;
+          start.hidden = true;
+          const cancelling = method === 'DELETE' || job.stage === 'cancelling';
+          dismiss.disabled = cancelling;
+          dismiss.textContent = cancelling ? '取消中…' : '取消生成';
+          progress.hidden = false;
+          progress.value = Math.min(1, Math.max(0, Number(job.progress) || 0));
+          message.textContent = cancelling ? '正在取消…' : `正在生成 · ${formatFraction(progress.value)}`;
+          timer = setTimeout(() => update('GET'), 1000);
+        } else if (job.state === 'done' && job.output_model_id) {
+          jobId = '';
+          dialog.close();
+          toast('精简版已加入模型库');
+          await load(true);
+        } else {
+          reset(['cancelled', 'canceled'].includes(job.state) ? '已取消生成' : job.error || '未能生成精简版，请重试。');
+        }
+      } catch (err) {
+        if (jobId) {
+          message.textContent = method === 'DELETE' ? '未确认取消，请刷新进度。' : '进度暂时不可用，请重试。';
+          dismiss.textContent = '关闭';
+          start.hidden = start.disabled = dismiss.disabled = false;
+          start.textContent = '刷新进度';
+        } else reset(err.message);
+      } finally {
+        pending = false;
+      }
+    }
+
+    start.onclick = () => update(jobId ? 'GET' : 'POST');
+    dismiss.onclick = () => jobId && start.hidden ? update('DELETE') : dialog.close();
+    dialog.oncancel = event => {
+      if (pending || (jobId && start.hidden)) event.preventDefault();
+    };
+    dialog.onclose = () => {
+      clearTimeout(timer);
+      dialog.remove();
+    };
+    dialog.showModal();
+    api('native/status').then(result => {
+      const source = [...(result.models || []), ...(result.all_local || [])].find(item => item.id === model);
+      find('[data-original]').textContent = formatBytesGiB(source?.size_bytes);
+    }).catch(() => { /* File size is optional on older engines. */ });
   }
 
   function sidebarCardHtml() {
@@ -165,6 +415,7 @@
         <small class="mono" title="${escapeHtml(info.model)}">${escapeHtml(info.model)}</small>
       </div>
       <button type="button" class="button small native-resident-btn" data-native-action="unload" ${info.busy || Boolean(busyAction) ? 'disabled' : ''} title="${escapeHtml(titleTip)}">${btnText}</button>
+      ${memoryControlsHtml()}
     </div>`;
   }
 
@@ -191,7 +442,11 @@
   function syncSlots() {
     const sideSlot = typeof $ === 'function' ? $('native-residency-slot') : null;
     if (sideSlot) {
-      sideSlot.innerHTML = sidebarCardHtml();
+      const markup = sidebarCardHtml();
+      if (sideSlot.dataset.markup !== markup) {
+        sideSlot.innerHTML = markup;
+        sideSlot.dataset.markup = markup;
+      }
     }
     const chatSlot = typeof $ === 'function' ? $('chat-native-slot') : null;
     if (chatSlot) {
@@ -210,6 +465,11 @@
   async function handleAction(el) {
     const action = el.dataset.nativeAction;
     if (!action) return;
+
+    if (action === 'slim') {
+      if (!busyAction) openSlimDialog(el.dataset.model);
+      return;
+    }
 
     if (action === 'bootstrap') {
       if (busyAction) return;
@@ -256,10 +516,7 @@
 
   window.MakoNative = {
     fetchLite: fetchStatusLite,
-    accept: next => {
-      data = next;
-      syncSlots();
-    },
+    accept: acceptStatus,
     refresh: async () => {
       try {
         await fetchStatusLite();
@@ -270,6 +527,8 @@
     residencyInfo: () => residencySummary(data),
     busyKind: () => busyAction,
     sidebarCardHtml,
+    memoryControlsHtml,
+    slimButtonHtml,
     chatPillHtml,
     syncButtonHtml,
   };

@@ -10,6 +10,7 @@ if [ -f "$APP/Contents/MacOS/mako" ]; then rm "$APP/Contents/MacOS/mako"; fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/metal" "$ROOT/build/icons" "$ROOT/build/AppIcon.iconset"
 bash "$ROOT/engine/build.sh"
 cp "$ROOT/build/engine/md_serve" "$APP/Contents/MacOS/md_serve"
+cp "$ROOT/build/engine/md_prune" "$APP/Contents/MacOS/md_prune"
 cp "$ROOT/engine/metal/md_qwen4_kernels.metal" "$APP/Contents/Resources/metal/md_qwen4_kernels.metal"
 cp "$ROOT/engine/metal/md_dflash2_kernels.metal" "$APP/Contents/Resources/metal/md_dflash2_kernels.metal"
 cp "$ROOT/engine/metal/md_llm_kernels.metal" "$APP/Contents/Resources/metal/md_llm_kernels.metal"
@@ -28,6 +29,7 @@ for SIZE in 16 32 128 256 512; do
 done
 iconutil -c icns "$ROOT/build/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$APP/Contents/MacOS/md_serve"
+codesign --force --sign - "$APP/Contents/MacOS/md_prune"
 codesign --force --sign - "$APP/Contents/MacOS/mako-service"
 codesign --force --sign - "$APP"
 echo "Built: $APP"

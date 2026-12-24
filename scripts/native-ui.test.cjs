@@ -227,6 +227,11 @@ test('chat.js formatNativeStats renders compact DFlash2 telemetry and stays unob
     {
       model: 'qwen4:35b-a3b-uncensored',
       gpuLabel: '22.8 GiB',
+      expertCache: { dynamic: false, hitRateLabel: '—', memoryMode: 'auto', memoryBudgetBytes: 0 },
+      slim: {
+        ready: false, observedTokens: 0, currentGpuLabel: '—', estGpuLabel: '—',
+        estExtPleLabel: '—', estStandaloneLabel: '—', coverageLabel: '—',
+      },
       busy: false,
       warming: false,
       pressure: { label: '内存正常', tone: 'success' },
@@ -249,4 +254,99 @@ test('chat.js formatNativeStats renders compact DFlash2 telemetry and stays unob
     }),
     '48.0 tok/s · 首字 60 ms'
   );
+});
+
+test('native residency shows actual hit rate and both file size estimates', () => {
+  const GiB = 1024 ** 3;
+  const info = nativeUI.residencySummary({
+    running: true,
+    status: {
+      loaded_model: 'local',
+      memory_mode: 'budget',
+      memory_budget_bytes: 12 * GiB,
+      expert_cache: { active: true, expert_hit_rate: 0.978, layer_hit_rate: 0.7 },
+      slim: {
+        ready: true, observed_tokens: 17001, retained_coverage: 0.932,
+        current_gpu_bytes: 21 * GiB, est_slim_gpu_bytes: 11 * GiB,
+        est_ext_ple_file_bytes: Math.round(11.4 * GiB), est_standalone_file_bytes: 24 * GiB,
+      },
+    },
+  });
+  assert.deepEqual(info.expertCache, {
+    dynamic: true, hitRateLabel: '98%', memoryMode: 'budget', memoryBudgetBytes: 12 * GiB,
+  });
+  assert.deepEqual(info.slim, {
+    ready: true, observedTokens: 17001, currentGpuLabel: '21.0 GiB', estGpuLabel: '11.0 GiB',
+    estExtPleLabel: '11.4 GiB', estStandaloneLabel: '24.0 GiB', coverageLabel: '93%',
+  });
+});
+
+test('native memory settings use binary GiB and clear the cap for auto and full', () => {
+  for (const value of ['8', '10', '12', '16', 'auto', 'full']) {
+    const budget = Number(value) || 0;
+    assert.deepEqual(nativeUI.memorySettings(value), {
+      memory_mode: budget ? 'budget' : value,
+      memory_budget_bytes: budget * 1024 ** 3,
+      reload_if_loaded: true,
+    });
+  }
+  assert.equal(nativeUI.formatFraction(0), '0%');
+  assert.equal(nativeUI.formatFraction(1), '100%');
+  for (const value of [null, undefined, NaN, -1, 98, Infinity]) {
+    assert.equal(nativeUI.formatFraction(value), '—');
+  }
+  const early = nativeUI.slimSummary({ observed_tokens: 12, retained_coverage: 0.99 });
+  assert.equal(early.ready, false);
+  assert.equal(early.observedTokens, 12);
+
+  const rawSlim = {
+    current_gpu_bytes: 21 * 1024 ** 3,
+    est_slim_gpu_bytes: 11 * 1024 ** 3,
+    est_ext_ple_file_bytes: Math.round(11.4 * 1024 ** 3),
+    est_standalone_file_bytes: Math.round(24.5 * 1024 ** 3),
+    target_keep_ratio: 0.5,
+  };
+  assert.deepEqual(nativeUI.estimateSlimPreset(rawSlim, 0.5, true), {
+    gpuLabel: '11.0 GiB',
+    fileLabel: '11.4 GiB',
+  });
+  assert.deepEqual(nativeUI.estimateSlimPreset(rawSlim, 0.625, true), {
+    gpuLabel: '13.5 GiB',
+    fileLabel: '13.9 GiB',
+  });
+  assert.deepEqual(nativeUI.estimateSlimPreset(rawSlim, 0.625, false), {
+    gpuLabel: '13.5 GiB',
+    fileLabel: '27.0 GiB',
+  });
+});
+
+test('native controls scope suggestions to the profiled model and keep early access on the card', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const context = { window: {}, document: { addEventListener() {} } };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../ui/native.js'), 'utf8'), context);
+  const controls = context.window.MakoNative;
+  const model = 'local"<test>';
+  const status = {
+    loaded_model: model,
+    memory_mode: 'budget', memory_budget_bytes: 12 * 1024 ** 3,
+    expert_cache: { active: true, expert_hit_rate: 0.98 },
+    slim: { ready: false, observed_tokens: 1 },
+  };
+  controls.accept({ running: true, status });
+  const sidebar = controls.sidebarCardHtml();
+  assert.match(sidebar, /命中 98%/);
+  assert.match(sidebar, /value="12" selected/);
+  assert.doesNotMatch(sidebar, /<test>|生成精简版|Trap|Slot|REAP|LFU/i);
+  assert.equal(controls.slimButtonHtml(model), '');
+  assert.match(controls.memoryControlsHtml(true), /生成精简版/);
+  assert.doesNotMatch(controls.memoryControlsHtml(true), /已学习日常习惯/);
+  status.slim.ready = true;
+  controls.accept({ running: true, status });
+  assert.match(controls.slimButtonHtml(model), /已学习日常习惯 · 生成精简版/);
+  assert.match(controls.slimButtonHtml(model), /local&quot;&lt;test&gt;/);
+  assert.equal(controls.slimButtonHtml('other'), '');
+  controls.accept({ running: true, status: {}, imported_models: [{ model }] });
+  assert.equal(controls.sidebarCardHtml(), '');
+  assert.match(controls.memoryControlsHtml(true), /生成精简版/);
 });
