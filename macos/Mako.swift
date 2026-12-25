@@ -33,7 +33,7 @@ enum MakoApp {
 
         let config = DesktopShellConfig(
             appDisplayName: appDisplayName,
-            version: "0.4.0",
+            version: "0.5.0",
             aboutCredits: "原生 macOS 本地模型网关与 Metal 4 推理引擎。\n凭证只保存在本机。",
             serviceExecutableRelativePath: "Contents/MacOS/mako-service",
             serviceArguments: [

@@ -2,7 +2,7 @@
 
 **Run large MoE models faster on memory-constrained Macs — saving `13.11 GiB` of GPU memory and outperforming local Ollama by `17%` in sustained 35B decoding, with lossless external-SSD paging and profile-driven adaptive expert pruning — while routing local and cloud models into Claude Code and Codex through a Keychain-isolated gateway.**
 
-**English** · [简体中文](README.zh-CN.md) · `macOS 13+ Apple Silicon` · [**Metal 4 Engine**](#1-native-metal-4-engine) · [**Agent Gateway**](#2-local-agent-gateway) · [**MIT License**](LICENSE) · [**Release v0.4.0**](https://github.com/vibeinging/mako/releases/tag/v0.4.0)
+**English** · [简体中文](README.zh-CN.md) · `macOS 13+ Apple Silicon` · [**Metal 4 Engine**](#1-native-metal-4-engine) · [**Agent Gateway**](#2-local-agent-gateway) · [**MIT License**](LICENSE) · [**Release v0.5.0**](https://github.com/vibeinging/mako/releases/tag/v0.5.0)
 
 - **Lower Memory, Faster MoE Decode**: Offloads `13.11 GiB` PLE of `Qwen4-35B` to CPU (`0 GiB` GPU) and cuts default `State+KV` to `329.7 MiB` (`-62.9%`, lazy `DFlash2`); fused `M=2 MTP` averages **`55.0 tok/s`** decode (`+17.0%` over local Ollama) with **`345–361 tok/s`** full-FP32 `B=256` prefill (`87%–93%` of Ollama on `192` / `6.8k` prompts).
 - **MoE Autopilot (3-Tier Paging + REAP Pruning)**: Runs `35B` bit-exact in `16 GiB` RAM from external SSD at **`33.7–38.8 tok/s`** via an exclusive internal-NVMe L2 cache with bounded Clock slot recycling, or prunes cold experts from zero-text `.eprof` profiles (`13.18 GiB` GPU, **`~52 tok/s`**).
@@ -100,9 +100,9 @@ Requires **macOS 13+ on Apple Silicon** (building from source also requires Xcod
 ### Install
 
 ```bash
-# Option A: Prebuilt release (v0.4.0 from https://github.com/vibeinging/mako/releases/tag/v0.4.0)
-shasum -a 256 -c Mako-0.4.0-macos-arm64.zip.sha256
-unzip -q Mako-0.4.0-macos-arm64.zip -d /Applications/
+# Option A: Prebuilt release (v0.5.0 from https://github.com/vibeinging/mako/releases/tag/v0.5.0)
+shasum -a 256 -c Mako-0.5.0-macos-arm64.zip.sha256
+unzip -q Mako-0.5.0-macos-arm64.zip -d /Applications/
 xattr -dr com.apple.quarantine /Applications/Mako.app   # Ad-hoc signed open-source build
 open /Applications/Mako.app
 
@@ -186,18 +186,20 @@ Listens only on IPv4 loopback (`127.0.0.1:17321` / `17322`), blocks browser `Ori
 
 ```text
 mako/
-├── cmd/mako/       # Go CLI & daemon (serve / prune / models / resolve / connect / mcp / version)
-├── internal/       # dock (gateway, Anthropic↔OpenAI bridge, stats, SQLite) & vault (Keychain AES-GCM)
-├── macos/ · ui/    # Swift AppKit/WKWebView shell & zero-framework UI
+├── cmd/mako/       # Go CLI & daemon (serve [--headless] / prune / models / resolve / connect / mcp / version)
+├── pkg/            # Headless reusable packages: makocore (gateway, Anthropic↔OpenAI bridge, stats, SQLite) & makovault (Keychain AES-GCM)
+├── macos/ · ui/    # DesktopShellKit.swift + Mako.swift shell; ui/kit/ (reusable desktop-tool UI kit) & ui/app/ (workbench views)
 ├── engine/         # Standalone C++20 / Obj-C++ / Metal 4 engine (include/, metal/, src/, build.sh)
-├── scripts/ · skills/mako/ · docs/   # Packaging, UI/acceptance tests, specs, benchmarks
+├── scripts/ · skills/mako/ · docs/   # Packaging, UI/acceptance tests, architecture & benchmark reports
 ```
+
+See [`docs/architecture-decoupling.md`](docs/architecture-decoupling.md) for the three-layer reuse boundaries (`engine/`, `pkg/{makocore,makovault}`, and `ui/kit/` + `DesktopShellKit.swift`).
 
 ```bash
 ./scripts/build.sh
 ./build/engine/md_expert_test && ./build/engine/md_dflash2_test && ./build/engine/md_serve_test && ./build/engine/md_llm_test
 GOARCH=arm64 CGO_ENABLED=1 go test -count=1 -race ./... && GOARCH=arm64 CGO_ENABLED=1 go vet ./...
-node --check ui/app.js && node --check ui/native.js && node --test scripts/*.test.cjs
+node --check ui/app/app.js && node --check ui/app/native.js && node --test scripts/*.test.cjs
 # Isolated mock end-to-end acceptance (no paid upstream calls):
 # python3 scripts/mock_provider.py  |  MAKO_DATA_DIR="$PWD/.local/acceptance" build/Mako.app/Contents/MacOS/Mako &  |  python3 scripts/acceptance.py --data-dir .local/acceptance
 ```

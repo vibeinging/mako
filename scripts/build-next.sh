@@ -30,7 +30,7 @@ cp "$ROOT/engine/metal/md_llm_kernels.metal" "$APP/Contents/Resources/metal/md_l
 CGO_ENABLED=1 GOARCH="$GO_ARCH" go build -trimpath -ldflags='-s -w' -o "$APP/Contents/MacOS/mako-service" ./cmd/mako
 swiftc -swift-version 5 -O -parse-as-library -target "$ARCH-apple-macos13.0" -framework AppKit -framework WebKit macos/DesktopShellKit.swift macos/Mako.swift -o "$APP/Contents/MacOS/${EXEC_NAME}"
 
-if [ "$("$APP/Contents/MacOS/mako-service" version)" != "0.4.0" ]; then
+if [ "$("$APP/Contents/MacOS/mako-service" version)" != "0.5.0" ]; then
   echo "Service executable validation failed" >&2
   exit 1
 fi
@@ -44,8 +44,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <key>CFBundleName</key><string>${APP_NAME}</string>
 <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.0</string>
-<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleShortVersionString</key><string>0.5.0</string>
+<key>CFBundleVersion</key><string>11</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>

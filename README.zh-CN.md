@@ -2,7 +2,7 @@
 
 **让有限内存的 Mac 更快跑动 MoE 大模型——35B 少占 `13.11 GiB` GPU 显存、持续生成比同机 Ollama 快 `17%`，支持外置盘无损换页与面向用户画像的自适应专家裁剪；同时内置钥匙串加密网关，把本地与云端模型统一接入 Claude Code 和 Codex。**
 
-[English](README.md) · **简体中文** · `macOS 13+ Apple Silicon` · [**Metal 4 引擎**](#1-原生-metal-4-推理引擎) · [**Agent 网关**](#2-本机-agent-安全网关) · [**MIT License**](LICENSE) · [**Release v0.4.0**](https://github.com/vibeinging/mako/releases/tag/v0.4.0)
+[English](README.md) · **简体中文** · `macOS 13+ Apple Silicon` · [**Metal 4 引擎**](#1-原生-metal-4-推理引擎) · [**Agent 网关**](#2-本机-agent-安全网关) · [**MIT License**](LICENSE) · [**Release v0.5.0**](https://github.com/vibeinging/mako/releases/tag/v0.5.0)
 
 - **低显存更快解码**：`Qwen4-35B` 将 `13.11 GiB` 词嵌入卸载至 CPU（`0 GiB` GPU 占用）并将默认 `State+KV` 压至 `329.7 MiB`（`-62.9%`，按需挂载 `DFlash2`）；M4 Pro 上持续解码宏平均 **`55.0 tok/s`**（同机 Ollama `+17.0%`），全 FP32 `B=256` 预填充达 **`345–361 tok/s`**（`192` / `6.8k` 上下文达 Ollama 的 `87%–93%`）。
 - **MoE Autopilot（三级无损换页 + 画像裁剪）**：外置盘 `16 GiB` 预算借助带 Clock 槽位回收的内置 NVMe 排他 L2 无损跑出 **`33.7–38.8 tok/s`**；或按零文本 `.eprof` 画像流式裁剪冷门专家（`13.18 GiB` GPU，恢复 **`~52 tok/s`** 全常驻速度）。
@@ -100,9 +100,9 @@
 ### 安装
 
 ```bash
-# 方式一：下载预编译包（v0.4.0：https://github.com/vibeinging/mako/releases/tag/v0.4.0）
-shasum -a 256 -c Mako-0.4.0-macos-arm64.zip.sha256
-unzip -q Mako-0.4.0-macos-arm64.zip -d /Applications/
+# 方式一：下载预编译包（v0.5.0：https://github.com/vibeinging/mako/releases/tag/v0.5.0）
+shasum -a 256 -c Mako-0.5.0-macos-arm64.zip.sha256
+unzip -q Mako-0.5.0-macos-arm64.zip -d /Applications/
 xattr -dr com.apple.quarantine /Applications/Mako.app   # 本机 Ad-hoc 签名，首次打开移除隔离属性
 open /Applications/Mako.app
 
@@ -186,18 +186,20 @@ mako prune --model qwen4:35b-a3b-q4_K_M --keep-ratio 0.625   # 默认共享原�
 
 ```text
 mako/
-├── cmd/mako/       # Go 主入口（serve / prune / models / resolve / connect / mcp / version）
-├── internal/       # dock（网关、Anthropic↔OpenAI 桥接、统计、SQLite）与 vault（钥匙串 AES-GCM）
-├── macos/ · ui/    # Swift AppKit/WKWebView 壳与零框架原生前端
+├── cmd/mako/       # Go 主入口（serve [--headless] / prune / models / resolve / connect / mcp / version）
+├── pkg/            # 无头可复用包：makocore（网关、Anthropic↔OpenAI 桥接、统计、SQLite）与 makovault（钥匙串 AES-GCM）
+├── macos/ · ui/    # DesktopShellKit.swift + Mako.swift 原生壳；ui/kit/（通用桌面 UI 基座）与 ui/app/（工作台视图）
 ├── engine/         # 独立 C++20 / Obj-C++ / Metal 4 引擎（include/、metal/、src/、build.sh）
-├── scripts/ · skills/mako/ · docs/   # 打包、单测与模拟验收脚本、规格与基准报告
+├── scripts/ · skills/mako/ · docs/   # 打包、单测与模拟验收脚本、架构解耦说明与基准报告
 ```
+
+三层独立复用边界见 [`docs/architecture-decoupling.md`](docs/architecture-decoupling.md)（`engine/`、`pkg/{makocore,makovault}`、`ui/kit/` + `DesktopShellKit.swift`）。
 
 ```bash
 ./scripts/build.sh
 ./build/engine/md_expert_test && ./build/engine/md_dflash2_test && ./build/engine/md_serve_test && ./build/engine/md_llm_test
 GOARCH=arm64 CGO_ENABLED=1 go test -count=1 -race ./... && GOARCH=arm64 CGO_ENABLED=1 go vet ./...
-node --check ui/app.js && node --check ui/native.js && node --test scripts/*.test.cjs
+node --check ui/app/app.js && node --check ui/app/native.js && node --test scripts/*.test.cjs
 # 隔离目录模拟端到端验收（不调用真实付费厂商）：
 # python3 scripts/mock_provider.py  |  MAKO_DATA_DIR="$PWD/.local/acceptance" build/Mako.app/Contents/MacOS/Mako &  |  python3 scripts/acceptance.py --data-dir .local/acceptance
 ```
