@@ -1237,6 +1237,11 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("arch", json::Value::string(st.arch));
   root.set("busy", json::Value::boolean(st.busy));
   root.set("warming", json::Value::boolean(st.warming));
+  root.set("external_volume", json::Value::boolean(st.external_volume));
+  root.set("loading_model", json::Value::string(st.loading_model));
+  root.set("warm_done_bytes", json::Value::integer(static_cast<int64_t>(st.warm_done_bytes)));
+  root.set("warm_total_bytes", json::Value::integer(static_cast<int64_t>(st.warm_total_bytes)));
+  root.set("warm_bps", json::Value::integer(static_cast<int64_t>(st.warm_bps)));
   root.set("mtp_enabled", json::Value::boolean(st.mtp_enabled));
   root.set("dflash_enabled", json::Value::boolean(st.dflash_enabled));
   root.set("spec_mode", json::Value::string(st.spec_mode.empty() ? "none" : st.spec_mode));
@@ -1298,6 +1303,7 @@ json::Value model_info_to_json(const LocalModelInfo& m) {
   obj.set("size_bytes", json::Value::integer(static_cast<int64_t>(m.size_bytes)));
   obj.set("source", json::Value::string(m.source));
   obj.set("supported", json::Value::boolean(m.supported));
+  obj.set("external_volume", json::Value::boolean(m.external_volume));
   return obj;
 }
 
@@ -1349,10 +1355,18 @@ std::string build_sse_delta_chunk(const std::string& id, int64_t created, const 
   return out;
 }
 
+struct StageLoadMeta {
+  uint64_t done_bytes = 0;
+  uint64_t total_bytes = 0;
+  uint64_t read_bps = 0;
+  bool external_volume = false;
+};
+
 std::string build_sse_stage_chunk(const std::string& id, int64_t created, const std::string& model,
-                                  const char* phase, int64_t elapsed_ms, uint32_t prompt_tokens) {
+                                  const char* phase, int64_t elapsed_ms, uint32_t prompt_tokens,
+                                  const StageLoadMeta& load_meta = {}) {
   std::string out;
-  out.reserve(220 + id.size() + model.size());
+  out.reserve(320 + id.size() + model.size());
   out.append("data: {\"id\":");
   out.append(json::quote_string(id));
   out.append(",\"object\":\"chat.completion.chunk\",\"created\":");
@@ -1367,6 +1381,17 @@ std::string build_sse_stage_chunk(const std::string& id, int64_t created, const 
   if (prompt_tokens > 0u) {
     out.append(",\"prompt_tokens\":");
     out.append(std::to_string(prompt_tokens));
+  }
+  if (std::strcmp(phase, "loading") == 0 &&
+      (load_meta.total_bytes > 0u || load_meta.external_volume)) {
+    out.append(",\"done_bytes\":");
+    out.append(std::to_string(load_meta.done_bytes));
+    out.append(",\"total_bytes\":");
+    out.append(std::to_string(load_meta.total_bytes));
+    out.append(",\"read_bps\":");
+    out.append(std::to_string(load_meta.read_bps));
+    out.append(",\"external_volume\":");
+    out.append(load_meta.external_volume ? "true" : "false");
   }
   out.append("}}\n\n");
   return out;
@@ -2064,6 +2089,11 @@ struct ServeServer::Impl {
     std::lock_guard<std::mutex> lk(status_mu);
     status.loaded_model.clear();
     status.arch.clear();
+    status.external_volume = false;
+    status.loading_model.clear();
+    status.warm_done_bytes = 0;
+    status.warm_total_bytes = 0;
+    status.warm_bps = 0;
     status.mtp_enabled = config.default_enable_mtp;
     status.dflash_enabled = false;
     status.spec_mode = "none";
@@ -2078,7 +2108,8 @@ struct ServeServer::Impl {
   }
 
   bool load_model_locked(const std::string& model, uint32_t max_seq_len, bool enable_mtp,
-                         int& out_http_status, std::string& err) {
+                         int& out_http_status, std::string& err,
+                         const std::atomic<bool>* cancel_flag = nullptr) {
     out_http_status = 500;
     if (model.empty()) {
       out_http_status = 400;
@@ -2087,6 +2118,11 @@ struct ServeServer::Impl {
     }
 
 #ifdef MD_SERVE_MOCK_ONLY
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      out_http_status = 499;
+      err = "model load cancelled";
+      return false;
+    }
     if (config.models_handler) {
       for (const auto& item : config.models_handler()) {
         if (item.id != model || !item.supported) continue;
@@ -2097,6 +2133,7 @@ struct ServeServer::Impl {
         std::lock_guard<std::mutex> lk(status_mu);
         status.loaded_model = model;
         status.arch = item.arch;
+        status.external_volume = item.external_volume;
         status.mtp_enabled = enable_mtp;
         return true;
       }
@@ -2108,6 +2145,11 @@ struct ServeServer::Impl {
     err = "native Metal engine disabled in MD_SERVE_MOCK_ONLY build";
     return false;
 #else
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      out_http_status = 499;
+      err = "model load cancelled";
+      return false;
+    }
     std::string arch;
     std::string blob_path;
     std::string peek_err;
@@ -2128,6 +2170,38 @@ struct ServeServer::Impl {
     // Always destroy the previous engine first to release Metal buffers before allocating new ones.
     unload_locked();
 
+    const bool is_ext_vol = is_external_volume_path(blob_path);
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.loading_model = model;
+      status.external_volume = is_ext_vol;
+      status.warm_done_bytes = 0;
+      status.warm_total_bytes = 0;
+      status.warm_bps = 0;
+    }
+    struct LoadStatusGuard {
+      Impl* self;
+      bool succeeded = false;
+      ~LoadStatusGuard() {
+        std::lock_guard<std::mutex> lk(self->status_mu);
+        self->status.loading_model.clear();
+        if (!succeeded) {
+          self->status.external_volume = false;
+          self->status.warm_done_bytes = 0;
+          self->status.warm_total_bytes = 0;
+          self->status.warm_bps = 0;
+        }
+      }
+    } load_guard{this};
+
+    auto on_load_progress = [this](uint64_t done, uint64_t total, uint64_t bps, bool ext) {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.warm_done_bytes = done;
+      status.warm_total_bytes = total;
+      status.warm_bps = bps;
+      status.external_volume = ext;
+    };
+
     const uint32_t seq_len = (max_seq_len > 0) ? max_seq_len : config.default_max_seq_len;
 
     active_max_seq_len = seq_len;
@@ -2143,6 +2217,8 @@ struct ServeServer::Impl {
       opts.enable_mtp = enable_mtp;
       opts.enable_dflash = true;
       opts.enable_ngram = true;
+      opts.cancel_flag = cancel_flag;
+      opts.progress_cb = on_load_progress;
       auto getenv_compat = [](const char* primary, const char* legacy) -> const char* {
         if (const char* v = std::getenv(primary); v && v[0] != '\0') return v;
         if (const char* v = std::getenv(legacy); v && v[0] != '\0') return v;
@@ -2177,7 +2253,7 @@ struct ServeServer::Impl {
           (std::filesystem::path(opts.cache_path).parent_path() / "md_dflash2_kernels.binarchive")
               .string();
       if (!eng->load(blob_path, opts, err)) {
-        out_http_status = 500;
+        out_http_status = (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ? 499 : 500;
         return false;
       }
       const auto& st = eng->stats();
@@ -2186,10 +2262,15 @@ struct ServeServer::Impl {
       active_arch = arch;
       active_blob_path = blob_path;
       active_enable_ngram = opts.enable_ngram;
+      load_guard.succeeded = true;
       {
         std::lock_guard<std::mutex> lk(status_mu);
         status.loaded_model = model;
         status.arch = arch;
+        status.external_volume = st.external_volume;
+        status.warm_done_bytes = st.prewarm_target_bytes;
+        status.warm_total_bytes = st.prewarm_target_bytes;
+        status.warm_bps = static_cast<uint64_t>(st.prewarm_read_bps);
         status.mtp_enabled = st.mtp_enabled;
         status.dflash_enabled = st.dflash_enabled;
         status.spec_mode = compute_spec_mode(st.dflash_enabled, opts.enable_ngram, st.mtp_enabled);
@@ -2216,8 +2297,10 @@ struct ServeServer::Impl {
     opts.repack_q4k = true;
     opts.shader_path = shader_dir + "/md_llm_kernels.metal";
     opts.cache_path = cache_dir + "/md_llm_kernels.binarchive";
+    opts.cancel_flag = cancel_flag;
+    opts.progress_cb = on_load_progress;
     if (!eng->load(blob_path, opts, err)) {
-      out_http_status = 500;
+      out_http_status = (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ? 499 : 500;
       return false;
     }
     const auto& st = eng->stats();
@@ -2226,10 +2309,15 @@ struct ServeServer::Impl {
     active_arch = arch;
     active_blob_path = blob_path;
     active_enable_ngram = false;
+    load_guard.succeeded = true;
     {
       std::lock_guard<std::mutex> lk(status_mu);
       status.loaded_model = model;
       status.arch = arch;
+      status.external_volume = st.external_volume;
+      status.warm_done_bytes = st.prewarm_target_bytes;
+      status.warm_total_bytes = st.prewarm_target_bytes;
+      status.warm_bps = static_cast<uint64_t>(st.prewarm_read_bps);
       status.mtp_enabled = false;
       status.dflash_enabled = false;
       status.spec_mode = "none";
@@ -2866,12 +2954,13 @@ struct ServeServer::Impl {
     struct StageHeartbeat {
       std::atomic<bool> done{false};
       std::thread th;
-      void start(bool enabled, std::function<bool(int64_t)> tick_fn) {
+      void start(bool enabled, std::function<bool(int64_t)> tick_fn, int interval_ms = 1000) {
         if (!enabled) return;
-        th = std::thread([this, fn = std::move(tick_fn)]() {
+        const int ticks = std::max(1, interval_ms / 50);
+        th = std::thread([this, fn = std::move(tick_fn), ticks]() {
           auto t0 = std::chrono::steady_clock::now();
           while (!done.load(std::memory_order_acquire)) {
-            for (int i = 0; i < 20 && !done.load(std::memory_order_acquire); ++i) {
+            for (int i = 0; i < ticks && !done.load(std::memory_order_acquire); ++i) {
               std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             if (done.load(std::memory_order_acquire)) break;
@@ -2934,21 +3023,39 @@ struct ServeServer::Impl {
         }
         StageHeartbeat load_hb;
         if (req.stream) {
-          send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", 0, 0));
-          load_hb.start(true, [&](int64_t ms) -> bool {
-            if (cancel_flag->load(std::memory_order_acquire)) return false;
-            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", ms, 0));
-          });
+          auto read_load_meta = [&]() -> StageLoadMeta {
+            std::lock_guard<std::mutex> slk(status_mu);
+            return StageLoadMeta{
+                status.warm_done_bytes,
+                status.warm_total_bytes,
+                status.warm_bps,
+                status.external_volume,
+            };
+          };
+          send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", 0, 0,
+                                          read_load_meta()));
+          load_hb.start(
+              true,
+              [&](int64_t ms) -> bool {
+                if (cancel_flag->load(std::memory_order_acquire)) return false;
+                return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", ms,
+                                                       0, read_load_meta()));
+              },
+              350);
         }
         int load_http_status = 500;
         std::string load_err;
         bool ok = load_model_locked(req.model, config.default_max_seq_len,
-                                    config.default_enable_mtp, load_http_status, load_err);
+                                    config.default_enable_mtp, load_http_status, load_err,
+                                    cancel_flag.get());
         load_hb.stop();
         if (!ok) {
           {
             std::lock_guard<std::mutex> slk(status_mu);
             status.busy = false;
+          }
+          if (cancel_flag->load(std::memory_order_acquire)) {
+            return;
           }
           if (req.stream) {
             send_safe(build_sse_error_chunk(load_err.empty() ? "model load failed" : load_err));

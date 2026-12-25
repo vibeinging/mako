@@ -24,6 +24,15 @@
     return `${n.toFixed(1)} tok/s`;
   }
 
+  function formatThroughput(bps) {
+    const n = Number(bps);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const mib = n / (1024 ** 2);
+    if (mib >= 1024) return `${(mib / 1024).toFixed(2)} GiB/s`;
+    if (mib >= 10) return `${Math.round(mib)} MiB/s`;
+    return `${mib.toFixed(1)} MiB/s`;
+  }
+
   function formatMs(ms) {
     const n = Number(ms);
     if (!Number.isFinite(n) || n <= 0) return '—';
@@ -184,11 +193,35 @@
     };
   }
 
+  function loadingSummary(statusData) {
+    if (!statusData || typeof statusData !== 'object' || !statusData.running) return null;
+    const st = statusData.status;
+    if (!st || typeof st !== 'object') return null;
+    const model = String(st.loading_model || '').trim();
+    if (!model) return null;
+    const totalBytes = Math.max(0, Number(st.warm_total_bytes) || 0);
+    const doneBytes = totalBytes > 0 ? Math.min(totalBytes, Math.max(0, Number(st.warm_done_bytes) || 0)) : 0;
+    const bps = Math.max(0, Number(st.warm_bps) || 0);
+    const externalVolume = Boolean(st.external_volume);
+    return {
+      model,
+      externalVolume,
+      doneBytes,
+      totalBytes,
+      doneLabel: formatBytesGiB(doneBytes),
+      totalLabel: formatBytesGiB(totalBytes),
+      progress: totalBytes > 0 ? Math.min(1, doneBytes / totalBytes) : 0,
+      speedLabel: formatThroughput(bps),
+      slowUsb: externalVolume && bps > 0 && bps < 150 * 1024 * 1024,
+    };
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       escapeHtml,
       formatBytesGiB,
       formatSpeed,
+      formatThroughput,
       formatMs,
       formatPercent,
       sourceLabel,
@@ -196,6 +229,7 @@
       specBadge,
       formatSpecFoot,
       residencySummary,
+      loadingSummary,
       slimSummary,
       estimateSlimPreset,
       formatFraction,
@@ -206,8 +240,22 @@
 
   let data = null;
   let busyAction = '';
+  let loadPollTimer = 0;
   const profiles = new Map();
   const rawProfiles = new Map();
+
+  function syncLoadingPoll() {
+    const active = Boolean(loadingSummary(data));
+    if (active && !loadPollTimer) {
+      loadPollTimer = setTimeout(() => {
+        loadPollTimer = 0;
+        fetchStatusLite().catch(() => null);
+      }, 1000);
+    } else if (!active && loadPollTimer) {
+      clearTimeout(loadPollTimer);
+      loadPollTimer = 0;
+    }
+  }
 
   function acceptStatus(next) {
     data = next;
@@ -222,6 +270,7 @@
       }
     }
     syncSlots();
+    syncLoadingPoll();
   }
 
   async function fetchStatusLite() {
@@ -401,18 +450,39 @@
   }
 
   function sidebarCardHtml() {
+    const loading = loadingSummary(data);
     const info = residencySummary(data);
+    if (loading && !info) {
+      const pct = loading.totalBytes > 0 ? ` ${Math.round(loading.progress * 100)}%` : '';
+      const headText = `${loading.externalVolume ? '外置盘预热中' : '载入权重中'}${pct}`;
+      const detailParts = [];
+      if (loading.totalBytes > 0) detailParts.push(`${loading.doneLabel} / ${loading.totalLabel}`);
+      if (loading.speedLabel) detailParts.push(loading.speedLabel);
+      const detailLine = detailParts.length ? `<small class="mono native-warm-meta">${escapeHtml(detailParts.join(' · '))}</small>` : '';
+      return `<div class="native-resident-card is-loading" role="status" aria-live="polite">
+        <div class="native-resident-info">
+          <div class="native-resident-head"><span class="status-dot"></span><strong>${escapeHtml(headText)}</strong></div>
+          <small class="mono" title="${escapeHtml(loading.model)}">${escapeHtml(loading.model)}</small>
+          ${detailLine}
+        </div>
+        ${loading.totalBytes > 0 ? `<progress class="native-warm-progress" max="1" value="${loading.progress.toFixed(3)}" aria-label="模型预热进度"></progress>` : ''}
+      </div>`;
+    }
     if (!info) return '';
+    const isExt = Boolean(data?.status?.external_volume);
     const unloading = busyAction === 'unload';
     const memText = info.gpuLabel && info.gpuLabel !== '—' ? ` ${info.gpuLabel}` : '';
+    const extSuffix = isExt ? ' · 外置卷' : '';
     const btnText = unloading ? '释放中…' : (info.busy ? '推理中' : '释放');
     const titleTip = info.busy
       ? '本地模型正在生成回复'
-      : '卸载当前驻留模型并释放统一内存（拔外置硬盘前请先点击释放）';
+      : isExt
+        ? '数据位于外置卷，当前热权重已驻留统一内存；拔出外置盘前请先点击释放'
+        : '卸载当前驻留模型并释放统一内存（拔外置硬盘前请先点击释放）';
     return `<div class="native-resident-card" role="status">
       <div class="native-resident-info">
         <div class="native-resident-head"><span class="status-dot"></span><strong>本机驻留${escapeHtml(memText)}</strong></div>
-        <small class="mono" title="${escapeHtml(info.model)}">${escapeHtml(info.model)}</small>
+        <small class="mono" title="${escapeHtml(info.model + extSuffix)}">${escapeHtml(info.model + extSuffix)}</small>
       </div>
       <button type="button" class="button small native-resident-btn" data-native-action="unload" ${info.busy || Boolean(busyAction) ? 'disabled' : ''} title="${escapeHtml(titleTip)}">${btnText}</button>
       ${memoryControlsHtml()}
@@ -420,7 +490,16 @@
   }
 
   function chatPillHtml(chatStreaming = false) {
+    const loading = loadingSummary(data);
     const info = residencySummary(data);
+    if (loading && !info) {
+      const pct = loading.totalBytes > 0 ? ` ${Math.round(loading.progress * 100)}%` : '';
+      const spd = loading.speedLabel ? ` · ${loading.speedLabel}` : '';
+      return `<span class="chat-resident-pill" title="${escapeHtml(loading.model)}">
+        <span class="status-dot"></span>
+        <span class="mono">${escapeHtml((loading.externalVolume ? '外置盘预热' : '载入中') + pct + spd)}</span>
+      </span>`;
+    }
     if (!info) return '';
     const unloading = busyAction === 'unload';
     const disabled = Boolean(chatStreaming || info.busy || busyAction);
@@ -525,6 +604,7 @@
     },
     loadedModel: () => (data?.running ? (data?.status?.loaded_model || '') : ''),
     residencyInfo: () => residencySummary(data),
+    loadingInfo: () => loadingSummary(data),
     busyKind: () => busyAction,
     sidebarCardHtml,
     memoryControlsHtml,

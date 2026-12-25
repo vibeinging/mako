@@ -1,3 +1,7 @@
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -777,6 +781,103 @@ int main(int argc, char** argv) {
                 models.size(), int(found_syn), syn_blob_hits, int(sorted_ok),
                 list_ok ? "PASS" : "FAIL");
     if (!list_ok) all_ok = false;
+  }
+
+  // ---- Deterministic UBC Sequential Pre-Warm & Cancel Unit Test ----
+  {
+    const std::string prewarm_path = "/tmp/mako_prewarm_test_" + std::to_string(::getpid()) + ".bin";
+    constexpr size_t kTestBytes = 20ULL * 1024 * 1024;  // 20 MiB (5 x 4 MiB chunks)
+    {
+      std::ofstream f(prewarm_path, std::ios::binary | std::ios::trunc);
+      std::vector<uint8_t> block(1024 * 1024, 0x5Au);
+      for (size_t i = 0; i < 20; ++i) {
+        block[0] = static_cast<uint8_t>(i);
+        f.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
+      }
+    }
+    int pfd = ::open(prewarm_path.c_str(), O_RDONLY);
+    void* map_ptr = (pfd >= 0) ? ::mmap(nullptr, kTestBytes, PROT_READ, MAP_SHARED, pfd, 0) : MAP_FAILED;
+    if (pfd < 0 || map_ptr == MAP_FAILED) {
+      std::fprintf(stderr, "FAIL: cannot mmap prewarm test file\n");
+      all_ok = false;
+    } else {
+      const uint8_t* base = static_cast<const uint8_t*>(map_ptr);
+      const size_t page_sz = static_cast<size_t>(getpagesize());
+      // Drop all pages from XNU UBC
+      ::msync(map_ptr, kTestBytes, MS_INVALIDATE);
+      std::vector<char> vec(kTestBytes / page_sz, 0);
+      ::mincore(base, kTestBytes, vec.data());
+      size_t res_before = 0;
+      for (char c : vec) res_before += (c & 1) ? 1u : 0u;
+
+      // Pre-warm two disjoint ranges [0, 8 MiB) and [12 MiB, 20 MiB), skipping middle [8, 12 MiB)
+      std::vector<std::pair<uint64_t, uint64_t>> ranges = {
+          {0ULL, 8ULL << 20},
+          {12ULL << 20, 8ULL << 20},
+      };
+      uint64_t prev_done = 0;
+      int progress_calls = 0;
+      mdock::UbcPrewarmStats st_cold{};
+      bool ok_cold = mdock::prewarm_file_ranges_to_ubc(
+          prewarm_path, base, kTestBytes, ranges, 4u, nullptr,
+          [&](uint64_t done, uint64_t total, uint64_t /*bps*/) {
+            if (done < prev_done || total != (16ULL << 20)) all_ok = false;
+            prev_done = done;
+            ++progress_calls;
+          },
+          st_cold);
+
+      // Verify target ranges are now 100% resident while skipped middle 4 MiB remains cold
+      ::mincore(base, kTestBytes, vec.data());
+      size_t target_res = 0;
+      const size_t pages_4m = (4ULL << 20) / page_sz;
+      for (size_t p = 0; p < 2 * pages_4m; ++p) target_res += (vec[p] & 1) ? 1u : 0u;
+      for (size_t p = 3 * pages_4m; p < 5 * pages_4m; ++p) target_res += (vec[p] & 1) ? 1u : 0u;
+      if (!ok_cold || st_cold.cancelled || st_cold.target_bytes != (16ULL << 20) ||
+          target_res != 4 * pages_4m || progress_calls < 2 ||
+          (res_before == 0 && st_cold.read_bytes != (16ULL << 20))) {
+        std::fprintf(stderr, "FAIL: cold prewarm check failed (ok=%d res_before=%zu target_res=%zu/%zu read=%llu calls=%d)\n",
+                     ok_cold ? 1 : 0, res_before, target_res, 4 * pages_4m,
+                     static_cast<unsigned long long>(st_cold.read_bytes), progress_calls);
+        all_ok = false;
+      }
+
+      // Second pass must be zero-I/O via mincore()
+      mdock::UbcPrewarmStats st_warm{};
+      bool ok_warm = mdock::prewarm_file_ranges_to_ubc(
+          prewarm_path, base, kTestBytes, ranges, 4u, nullptr, nullptr, st_warm);
+      if (!ok_warm || st_warm.read_bytes != 0 || st_warm.resident_bytes != (16ULL << 20)) {
+        std::fprintf(stderr, "FAIL: warm prewarm should skip disk I/O (read=%llu resident=%llu)\n",
+                     static_cast<unsigned long long>(st_warm.read_bytes),
+                     static_cast<unsigned long long>(st_warm.resident_bytes));
+        all_ok = false;
+      }
+
+      // Cancellation check
+      ::msync(map_ptr, kTestBytes, MS_INVALIDATE);
+      std::atomic<bool> cancel{true};
+      mdock::UbcPrewarmStats st_cancel{};
+      bool ok_cancel = mdock::prewarm_file_ranges_to_ubc(
+          prewarm_path, base, kTestBytes, ranges, 4u, &cancel, nullptr, st_cancel);
+      if (ok_cancel || !st_cancel.cancelled) {
+        std::fprintf(stderr, "FAIL: cancelled prewarm should return false with cancelled=true\n");
+        all_ok = false;
+      }
+
+      // External-volume path helper check
+      if (mdock::is_external_volume_path(prewarm_path) || !mdock::is_external_volume_path("/Volumes/TestSSD/model.gguf")) {
+        std::fprintf(stderr, "FAIL: is_external_volume_path mismatch\n");
+        all_ok = false;
+      }
+
+      ::munmap(map_ptr, kTestBytes);
+      ::close(pfd);
+      std::printf("UBC Prewarm Unit Test: %s (cold_read=%llu B, warm_read=%llu B, cancel=OK)\n",
+                  all_ok ? "PASS" : "FAIL",
+                  static_cast<unsigned long long>(st_cold.read_bytes),
+                  static_cast<unsigned long long>(st_warm.read_bytes));
+    }
+    std::remove(prewarm_path.c_str());
   }
 
   std::remove(tmp_gguf.c_str());

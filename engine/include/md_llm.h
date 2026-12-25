@@ -34,6 +34,11 @@ struct LlmLoadOptions {
   bool repack_q4k = true;  // Lossless Q4_K -> Apple SIMD Swizzled Q4_32 (~1.8x faster)
   std::string shader_path = "engine/metal/md_llm_kernels.metal";
   std::string cache_path = "build/engine/md_llm_kernels.binarchive";
+  bool prewarm_cold_weights = true;
+  uint32_t prewarm_threads = 4;
+  const std::atomic<bool>* cancel_flag = nullptr;
+  std::function<void(uint64_t done_bytes, uint64_t total_bytes, uint64_t read_bps, bool external_vol)>
+      progress_cb;
 };
 
 struct LlmGenerateParams {
@@ -51,7 +56,12 @@ struct LlmStats {
   double load_ms = 0.0;
   double repack_ms = 0.0;
   double shader_ms = 0.0;
+  double prewarm_ms = 0.0;
   bool binary_archive_hit = false;
+  bool external_volume = false;
+  uint64_t prewarm_target_bytes = 0;
+  uint64_t prewarm_read_bytes = 0;
+  double prewarm_read_bps = 0.0;
   uint64_t zerocopy_bytes = 0;
   uint64_t repacked_bytes = 0;
   uint64_t kv_cache_bytes = 0;

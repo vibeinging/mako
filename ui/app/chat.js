@@ -104,12 +104,40 @@
     return `${m}m ${String(s).padStart(2, '0')}s`;
   }
 
-  function formatWaitingStage(stage, stageTokens, elapsedMs) {
+  function formatThroughput(bps) {
+    const n = Number(bps);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const mib = n / (1024 ** 2);
+    if (mib >= 1024) return `${(mib / 1024).toFixed(2)} GiB/s`;
+    if (mib >= 10) return `${Math.round(mib)} MiB/s`;
+    return `${mib.toFixed(1)} MiB/s`;
+  }
+
+  function formatWaitingStage(stage, stageTokens, elapsedMs, stageMeta) {
     const sec = formatWaitElapsed(elapsedMs);
     const suffix = sec ? ` · ${sec}` : '';
     const tokens = Number(stageTokens);
     const tokText = Number.isFinite(tokens) && tokens > 0 ? ` (${Math.round(tokens)} tokens)` : '';
-    if (stage === 'loading') return `正在从磁盘载入模型权重至统一内存${suffix}…`;
+    if (stage === 'loading') {
+      const total = Number(stageMeta?.totalBytes) || 0;
+      const done = Math.min(total, Math.max(0, Number(stageMeta?.doneBytes) || 0));
+      const ext = Boolean(stageMeta?.externalVolume);
+      const bps = Number(stageMeta?.readBps) || 0;
+      if (total > 0) {
+        const doneGiB = (done / (1024 ** 3)).toFixed(1);
+        const totalGiB = (total / (1024 ** 3)).toFixed(1);
+        const pct = Math.min(100, Math.round((done / total) * 100));
+        const speed = formatThroughput(bps);
+        const detail = speed ? `${pct}% · ${speed}` : `${pct}%`;
+        const base = ext ? '正在从外置盘顺序预热模型权重' : '正在载入模型权重至统一内存';
+        const slowHint = ext && Number(elapsedMs) >= 3000 && bps > 0 && bps < 150 * 1024 * 1024
+          ? '（检测到慢速 USB 接口，建议使用 USB 3.2 / 雷电移动固态）'
+          : '';
+        return `${base} ${doneGiB} / ${totalGiB} GiB (${detail})${suffix}${slowHint}…`;
+      }
+      if (ext) return `正在从外置盘顺序预热模型权重${suffix}…`;
+      return `正在从磁盘载入模型权重至统一内存${suffix}…`;
+    }
     if (stage === 'prefill') return `正在预填充上下文${tokText}${suffix}…`;
     if (stage === 'queued') return `正在等待上一条本地推理完成${suffix}…`;
     return `正在等待模型响应${suffix}…`;
@@ -321,7 +349,7 @@
     if (m.streaming) {
       let bodyInner = '';
       if (!m.content && !m.reasoning) {
-        const waitText = formatWaitingStage(m.stage, m.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0);
+        const waitText = formatWaitingStage(m.stage, m.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0, m.stageMeta);
         bodyInner = `<div class="chat-waiting"><div class="chat-typing"><span></span><span></span><span></span></div><span id="chat-stream-wait-label">${h(waitText)}</span></div>`;
       } else if (m.content) {
         bodyInner = renderMarkdown(m.content) + '<span class="chat-caret" aria-hidden="true"></span>';
@@ -811,7 +839,7 @@
         body.innerHTML = '';
       } else {
         const waitEl = $('chat-stream-wait-label');
-        const waitText = formatWaitingStage(last.stage, last.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0);
+        const waitText = formatWaitingStage(last.stage, last.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0, last.stageMeta);
         if (waitEl) {
           waitEl.textContent = waitText;
         } else {
@@ -870,7 +898,7 @@
       if (!assistant.content && !assistant.reasoning) {
         const waitEl = $('chat-stream-wait-label');
         if (waitEl) {
-          waitEl.textContent = formatWaitingStage(assistant.stage, assistant.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0);
+          waitEl.textContent = formatWaitingStage(assistant.stage, assistant.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0, assistant.stageMeta);
         }
       } else if (assistant.reasoning && !assistant.content) {
         const rLabel = $('chat-stream-reasoning-label');
@@ -929,6 +957,16 @@
             if (stageEv && typeof stageEv === 'object') {
               assistant.stage = stageEv.phase || '';
               assistant.stageTokens = Number(stageEv.prompt_tokens) || 0;
+              if (stageEv.phase === 'loading') {
+                assistant.stageMeta = {
+                  doneBytes: Number(stageEv.done_bytes) || 0,
+                  totalBytes: Number(stageEv.total_bytes) || 0,
+                  readBps: Number(stageEv.read_bps) || 0,
+                  externalVolume: Boolean(stageEv.external_volume),
+                };
+              } else {
+                assistant.stageMeta = null;
+              }
               chatSchedulePaint();
             }
             const nativeEv = ev.x_mako_native || ev.x_modeldock_native;

@@ -127,6 +127,11 @@ struct EngineStatus {
   std::string arch;
   bool busy = false;
   bool warming = false;
+  bool external_volume = false;
+  std::string loading_model;
+  uint64_t warm_done_bytes = 0;
+  uint64_t warm_total_bytes = 0;
+  uint64_t warm_bps = 0;
   bool mtp_enabled = false;
   bool dflash_enabled = false;
   std::string spec_mode = "none";

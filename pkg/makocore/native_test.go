@@ -1340,3 +1340,37 @@ func TestAnthropicBridgeRealtimeStreamingThinkingDefaultsAndMidStreamError(t *te
 		t.Fatalf("persisted /v1/messages usage (input=55) not found after Activity reopen: %+v", persisted)
 	}
 }
+
+func TestNativeExternalVolumeAndWarmStatusDecode(t *testing.T) {
+	rawStatus := `{
+		"ok": true,
+		"engine": "mako-native-metal",
+		"loaded_model": "",
+		"loading_model": "qwen4:35b-a3b-q4_K_M",
+		"busy": true,
+		"warming": true,
+		"external_volume": true,
+		"warm_done_bytes": 8589934592,
+		"warm_total_bytes": 21474836480,
+		"warm_bps": 844103680,
+		"memory_mode": "auto",
+		"memory_pressure": "normal"
+	}`
+	var st NativeEngineStatus
+	if err := json.Unmarshal([]byte(rawStatus), &st); err != nil {
+		t.Fatalf("unmarshal NativeEngineStatus: %v", err)
+	}
+	if !st.ExternalVolume || !st.Warming || st.LoadingModel != "qwen4:35b-a3b-q4_K_M" ||
+		st.WarmDoneBytes != 8589934592 || st.WarmTotalBytes != 21474836480 || st.WarmBPS != 844103680 {
+		t.Fatalf("unexpected decoded pre-warm status: %+v", st)
+	}
+
+	rawModel := `{"id":"qwen4:35b-a3b-q4_K_M","arch":"qwen4exp","source":"ollama","supported":true,"external_volume":true}`
+	var m NativeModelInfo
+	if err := json.Unmarshal([]byte(rawModel), &m); err != nil {
+		t.Fatalf("unmarshal NativeModelInfo: %v", err)
+	}
+	if !m.ExternalVolume || !m.Supported || m.ID != "qwen4:35b-a3b-q4_K_M" {
+		t.Fatalf("unexpected decoded NativeModelInfo: %+v", m)
+	}
+}

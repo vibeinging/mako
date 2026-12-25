@@ -1,8 +1,11 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mdock {
@@ -128,7 +131,38 @@ struct LocalModelInfo {
   std::string source;      // "ollama", "lmstudio" or "mako"
   uint64_t size_bytes = 0; // stat file size
   bool supported = false;  // true if arch in {"qwen4exp", "llama", "qwen2", "qwen3"}
+  bool external_volume = false; // true if backing GGUF resides on an external/non-local volume
 };
+
+struct UbcPrewarmStats {
+  uint64_t target_bytes = 0;
+  uint64_t resident_bytes = 0;
+  uint64_t read_bytes = 0;
+  double elapsed_ms = 0.0;
+  double read_bps = 0.0;
+  bool cancelled = false;
+};
+
+using UbcPrewarmProgressFn = std::function<void(uint64_t done_bytes,
+                                                uint64_t total_bytes,
+                                                uint64_t read_bps)>;
+
+// Returns true when path resides on an external or non-local mounted volume (e.g. /Volumes/...).
+bool is_external_volume_path(const std::string& path);
+
+// Pre-populates non-resident XNU Unified Buffer Cache (UBC) pages for file byte ranges using
+// aligned 4 MiB sequential pread() across `num_threads` workers (default 4, overridable via
+// $MAKO_PREWARM_THREADS; disable via $MAKO_PREWARM_WEIGHTS=0). Already-resident chunks are
+// skipped via mincore() with zero disk I/O. Returns false only if cancelled via cancel_flag.
+bool prewarm_file_ranges_to_ubc(
+    const std::string& path,
+    const uint8_t* mapped_base,
+    uint64_t file_size,
+    const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+    uint32_t num_threads,
+    const std::atomic<bool>* cancel_flag,
+    const UbcPrewarmProgressFn& on_progress,
+    UbcPrewarmStats& out_stats);
 
 // Resolves a GGUF file path or local Ollama model name (e.g. "qwen4:35b-a3b-q4_K_M")
 // into its primary GGUF blob path(s) without copying any weights.

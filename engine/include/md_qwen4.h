@@ -27,6 +27,11 @@ struct Qwen4LoadOptions {
   bool enable_expert_profile = true;
   std::string profile_path = "";
   bool force_dynamic_moe = false;
+  bool prewarm_cold_weights = true;
+  uint32_t prewarm_threads = 4;
+  const std::atomic<bool>* cancel_flag = nullptr;
+  std::function<void(uint64_t done_bytes, uint64_t total_bytes, uint64_t read_bps, bool external_vol)>
+      progress_cb;
 };
 
 struct Qwen4GenerateParams {
@@ -47,9 +52,14 @@ struct Qwen4Stats {
   double load_ms = 0.0;
   double repack_ms = 0.0;
   double shader_ms = 0.0;
+  double prewarm_ms = 0.0;
   bool binary_archive_hit = false;
+  bool external_volume = false;
   bool mtp_enabled = false;
   bool dflash_enabled = false;
+  uint64_t prewarm_target_bytes = 0;
+  uint64_t prewarm_read_bytes = 0;
+  double prewarm_read_bps = 0.0;
   uint64_t gpu_zerocopy_bytes = 0;
   uint64_t gpu_repacked_bytes = 0;
   uint64_t cpu_ple_mmap_bytes = 0;

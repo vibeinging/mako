@@ -1,16 +1,24 @@
 #include "md_gguf.h"
 
 #include <fcntl.h>
+#include <pthread/qos.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <string_view>
+#include <thread>
 #include <unordered_set>
 
 namespace mdock {
@@ -653,6 +661,270 @@ bool resolve_ollama_model_blobs(const std::string& model_or_path,
   return true;
 }
 
+bool is_external_volume_path(const std::string& path) {
+  if (path.empty()) return false;
+  if (path.starts_with("/Volumes/")) return true;
+  struct statfs vol {};
+  if (::statfs(path.c_str(), &vol) != 0) return false;
+  if (std::string_view(vol.f_mntonname).starts_with("/Volumes/")) return true;
+  return (vol.f_flags & MNT_LOCAL) == 0;
+}
+
+static int query_vm_pressure_level() {
+  int level = 1;
+  size_t sz = sizeof(level);
+  if (::sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &sz, nullptr, 0) != 0) {
+    return 1;
+  }
+  return level;
+}
+
+bool prewarm_file_ranges_to_ubc(
+    const std::string& path,
+    const uint8_t* mapped_base,
+    uint64_t file_size,
+    const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+    uint32_t num_threads,
+    const std::atomic<bool>* cancel_flag,
+    const UbcPrewarmProgressFn& on_progress,
+    UbcPrewarmStats& out_stats) {
+  out_stats = {};
+  const auto t0 = std::chrono::steady_clock::now();
+
+  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+    out_stats.cancelled = true;
+    return false;
+  }
+
+  if (const char* env = std::getenv("MAKO_PREWARM_WEIGHTS");
+      env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+    return true;
+  }
+
+  if (path.empty() || file_size == 0 || ranges.empty()) {
+    return true;
+  }
+
+  uint32_t eff_threads = (num_threads > 0u) ? num_threads : 4u;
+  if (const char* env_t = std::getenv("MAKO_PREWARM_THREADS"); env_t && env_t[0] != '\0') {
+    char* endp = nullptr;
+    long parsed = std::strtol(env_t, &endp, 10);
+    if (endp && *endp == '\0' && parsed >= 1 && parsed <= 16) {
+      eff_threads = static_cast<uint32_t>(parsed);
+    }
+  }
+
+  const uint64_t page_sz = static_cast<uint64_t>(getpagesize());
+  constexpr uint64_t kCoalesceGap = 64ULL << 10;
+  constexpr uint64_t kChunkBytes = 4ULL << 20;
+
+  // Clamp, sort, and coalesce adjacent intervals without crossing large excluded regions (e.g. PLE).
+  std::vector<std::pair<uint64_t, uint64_t>> intervals;
+  intervals.reserve(ranges.size());
+  for (const auto& [off, len] : ranges) {
+    if (len == 0 || off >= file_size) continue;
+    const uint64_t end = off + std::min<uint64_t>(len, file_size - off);
+    if (end > off) intervals.emplace_back(off, end);
+  }
+  if (intervals.empty()) return true;
+
+  std::sort(intervals.begin(), intervals.end());
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  merged.reserve(intervals.size());
+  for (const auto& [s, e] : intervals) {
+    if (!merged.empty() && s <= merged.back().second + kCoalesceGap) {
+      merged.back().second = std::max(merged.back().second, e);
+    } else {
+      merged.emplace_back(s, e);
+    }
+  }
+
+  // Page-align merged intervals and split into 4 MiB chunks.
+  struct Chunk {
+    uint64_t begin;
+    uint64_t end;
+  };
+  std::vector<Chunk> all_chunks;
+  uint64_t prev_end = 0;
+  for (const auto& [s, e] : merged) {
+    uint64_t ab = (s / page_sz) * page_sz;
+    uint64_t ae = std::min<uint64_t>(file_size, ((e + page_sz - 1u) / page_sz) * page_sz);
+    if (ab < prev_end) ab = prev_end;
+    if (ae <= ab) continue;
+    prev_end = ae;
+    for (uint64_t cur = ab; cur < ae; cur += kChunkBytes) {
+      all_chunks.push_back(Chunk{cur, std::min<uint64_t>(ae, cur + kChunkBytes)});
+    }
+  }
+  if (all_chunks.empty()) return true;
+
+  // Fast mincore() scan: skip already-resident 4 MiB chunks with zero disk I/O.
+  std::vector<Chunk> cold_chunks;
+  cold_chunks.reserve(all_chunks.size());
+  std::vector<char> core_vec;
+  volatile uint8_t active_sink = 0;
+  uint64_t total_bytes = 0;
+  uint64_t resident_bytes = 0;
+
+  for (const auto& ch : all_chunks) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      out_stats.cancelled = true;
+      return false;
+    }
+    const uint64_t clen = ch.end - ch.begin;
+    total_bytes += clen;
+    bool all_resident = false;
+    if (mapped_base != nullptr) {
+      const size_t n_pages = static_cast<size_t>((clen + page_sz - 1u) / page_sz);
+      if (core_vec.size() < n_pages) core_vec.resize(n_pages);
+      if (::mincore(mapped_base + ch.begin, static_cast<size_t>(clen), core_vec.data()) == 0) {
+        all_resident = true;
+        for (size_t p = 0; p < n_pages; ++p) {
+          if ((core_vec[p] & 1) == 0) {
+            all_resident = false;
+            break;
+          }
+        }
+        if (all_resident) {
+          uint8_t acc = 0;
+          for (size_t p = 0; p < n_pages; ++p) {
+            acc ^= mapped_base[ch.begin + static_cast<uint64_t>(p) * page_sz];
+          }
+          active_sink = static_cast<uint8_t>(active_sink ^ acc);
+        }
+      }
+    }
+    if (all_resident) {
+      resident_bytes += clen;
+    } else {
+      cold_chunks.push_back(ch);
+    }
+  }
+
+  out_stats.target_bytes = total_bytes;
+  out_stats.resident_bytes = resident_bytes;
+
+  if (cold_chunks.empty()) {
+    out_stats.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (on_progress) on_progress(total_bytes, total_bytes, 0u);
+    return true;
+  }
+
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return true;  // Graceful fallback to mmap demand paging.
+  }
+  ::fcntl(fd, F_RDAHEAD, 1);
+
+  if (on_progress) on_progress(resident_bytes, total_bytes, 0u);
+
+  const auto t_io0 = std::chrono::steady_clock::now();
+  const size_t n_workers = std::min<size_t>(eff_threads, cold_chunks.size());
+  std::atomic<size_t> next_idx{0};
+  std::atomic<uint64_t> read_done{0};
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> pressure_stop{false};
+  std::mutex progress_mu;
+  auto last_report = t_io0;
+
+  auto worker_fn = [&]() {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    std::vector<uint8_t> buf(static_cast<size_t>(kChunkBytes));
+    volatile uint8_t pte_sink = 0;
+    while (true) {
+      if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        cancelled.store(true, std::memory_order_release);
+        break;
+      }
+      if (pressure_stop.load(std::memory_order_acquire)) break;
+      const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= cold_chunks.size()) break;
+
+      if ((idx & 15u) == 0u && query_vm_pressure_level() >= 2) {
+        pressure_stop.store(true, std::memory_order_release);
+        break;
+      }
+
+      const Chunk ch = cold_chunks[idx];
+      const uint64_t clen = ch.end - ch.begin;
+      uint64_t off = 0;
+      bool io_ok = true;
+      while (off < clen) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+          cancelled.store(true, std::memory_order_release);
+          io_ok = false;
+          break;
+        }
+        const size_t want = static_cast<size_t>(clen - off);
+        ssize_t r = ::pread(fd, buf.data() + off, want, static_cast<off_t>(ch.begin + off));
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          io_ok = false;
+          break;
+        }
+        if (r == 0) {
+          io_ok = false;
+          break;
+        }
+        off += static_cast<uint64_t>(r);
+      }
+      if (!io_ok) break;
+
+      // Soft-populate process PTEs in parallel across worker cores while pages are hot in SLC/L2.
+      if (mapped_base != nullptr) {
+        uint8_t acc = 0;
+        for (uint64_t p = ch.begin; p < ch.end; p += page_sz) {
+          acc ^= mapped_base[p];
+        }
+        pte_sink = static_cast<uint8_t>(pte_sink ^ acc);
+      }
+
+      const uint64_t done_cold = read_done.fetch_add(clen, std::memory_order_relaxed) + clen;
+      if (on_progress) {
+        std::unique_lock<std::mutex> lk(progress_mu, std::try_to_lock);
+        if (lk.owns_lock()) {
+          const auto now = std::chrono::steady_clock::now();
+          if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_report).count() >= 120) {
+            last_report = now;
+            const double sec = std::chrono::duration<double>(now - t_io0).count();
+            const uint64_t bps = (sec > 1e-4) ? static_cast<uint64_t>(done_cold / sec) : 0u;
+            on_progress(std::min(total_bytes, resident_bytes + done_cold), total_bytes, bps);
+          }
+        }
+      }
+    }
+  };
+
+  std::vector<std::thread> workers;
+  workers.reserve(n_workers);
+  for (size_t i = 0; i < n_workers; ++i) {
+    workers.emplace_back(worker_fn);
+  }
+  for (auto& w : workers) {
+    if (w.joinable()) w.join();
+  }
+  ::close(fd);
+
+  const auto t_end = std::chrono::steady_clock::now();
+  const uint64_t total_read = read_done.load(std::memory_order_relaxed);
+  const double io_sec = std::chrono::duration<double>(t_end - t_io0).count();
+  out_stats.read_bytes = total_read;
+  out_stats.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+  out_stats.read_bps = (total_read > 0 && io_sec > 1e-6) ? (static_cast<double>(total_read) / io_sec) : 0.0;
+  out_stats.cancelled = cancelled.load(std::memory_order_acquire) ||
+                        (cancel_flag && cancel_flag->load(std::memory_order_acquire));
+
+  if (out_stats.cancelled) {
+    return false;
+  }
+  if (on_progress) {
+    on_progress(std::min(total_bytes, resident_bytes + total_read), total_bytes,
+                static_cast<uint64_t>(out_stats.read_bps));
+  }
+  return true;
+}
+
 bool peek_gguf_arch(const std::string& model_or_path,
                     std::string& out_arch,
                     std::string& out_blob_path,
@@ -715,6 +987,7 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
     info.source = source;
     info.size_bytes = static_cast<uint64_t>(st.st_size);
     info.supported = is_supported_arch(info.arch);
+    info.external_volume = is_external_volume_path(blob_path);
 
     seen_ids.insert(id);
     seen_blobs.insert(blob_key);

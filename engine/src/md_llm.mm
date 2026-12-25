@@ -752,6 +752,34 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
 
     if (!impl_->init_metal(opts, err)) return false;
 
+    const bool is_ext = is_external_volume_path(blobs[0]);
+    impl_->stats.external_volume = is_ext;
+    if (opts.prewarm_cold_weights && g.file_size() > g.data_offset()) {
+      UbcPrewarmStats pw{};
+      std::vector<std::pair<uint64_t, uint64_t>> ranges = {
+          {g.data_offset(), g.file_size() - g.data_offset()},
+      };
+      if (!prewarm_file_ranges_to_ubc(
+              blobs[0], g.mapped_base(), g.file_size(), ranges, opts.prewarm_threads,
+              opts.cancel_flag,
+              [&](uint64_t done, uint64_t total, uint64_t bps) {
+                if (opts.progress_cb) opts.progress_cb(done, total, bps, is_ext);
+              },
+              pw)) {
+        err = "model load cancelled";
+        return false;
+      }
+      impl_->stats.prewarm_ms = pw.elapsed_ms;
+      impl_->stats.prewarm_target_bytes = pw.target_bytes;
+      impl_->stats.prewarm_read_bytes = pw.read_bytes;
+      impl_->stats.prewarm_read_bps = pw.read_bps;
+    }
+
+    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
+      err = "model load cancelled";
+      return false;
+    }
+
     // Load global weights
     if (!impl_->load_weight("token_embd.weight", false, impl_->tok_embd, err)) return false;
     if (!impl_->load_vec_f32("output_norm.weight", true, impl_->out_norm, err)) return false;
@@ -770,6 +798,10 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
     const uint64_t kv_layer_bytes = uint64_t(c.n_kv_heads) * c.max_seq_len * c.head_dim * sizeof(f16);
 
     for (uint32_t l = 0; l < c.n_layers; ++l) {
+      if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
+        err = "model load cancelled";
+        return false;
+      }
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto& lw = impl_->layers[l];
       if (!impl_->load_vec_f32(pfx + "attn_norm.weight", true, lw.attn_norm, err)) return false;

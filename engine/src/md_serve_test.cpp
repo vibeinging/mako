@@ -726,6 +726,15 @@ void test_autopilot_defaults_and_reload() {
   }
   CHECK(c.request("POST", "/v1/engine/load", R"({"model":"test","enable_mtp":false})") && c.status == 200,
         "mock explicit load");
+  CHECK(c.json.get("external_volume") && c.json.get("external_volume")->is_bool(), "status has external_volume");
+  CHECK(c.json.get("loading_model") && c.json.get("loading_model")->as_string("x").empty(), "loading_model cleared after load");
+  CHECK(c.json.get("warm_done_bytes") && c.json.get("warm_done_bytes")->is_number(), "status has warm_done_bytes");
+  CHECK(c.json.get("warm_total_bytes") && c.json.get("warm_total_bytes")->is_number(), "status has warm_total_bytes");
+  CHECK(c.json.get("warm_bps") && c.json.get("warm_bps")->is_number(), "status has warm_bps");
+  CHECK(c.request("GET", "/v1/models") && c.status == 200, "list models");
+  CHECK(c.json.get("data") && c.json.get("data")->is_array() && !c.json.get("data")->arr.empty() &&
+        c.json.get("data")->arr[0].get("external_volume") &&
+        c.json.get("data")->arr[0].get("external_volume")->is_bool(), "model entry has external_volume");
   CHECK(server.status().memory_mode == "budget" && server.status().memory_budget_bytes == 12884901888ULL,
         "load inherits budget");
   CHECK(c.request("POST", path, R"({"memory_mode":"full","memory_budget_bytes":0,"reload_if_loaded":true})")

@@ -97,6 +97,12 @@ type NativeEngineStatus struct {
 	LoadedModel       string                  `json:"loaded_model"`
 	Arch              string                  `json:"arch"`
 	Busy              bool                    `json:"busy"`
+	Warming           bool                    `json:"warming"`
+	ExternalVolume    bool                    `json:"external_volume"`
+	LoadingModel      string                  `json:"loading_model,omitempty"`
+	WarmDoneBytes     uint64                  `json:"warm_done_bytes,omitempty"`
+	WarmTotalBytes    uint64                  `json:"warm_total_bytes,omitempty"`
+	WarmBPS           uint64                  `json:"warm_bps,omitempty"`
 	MTPEnabled        bool                    `json:"mtp_enabled"`
 	DFlashEnabled     bool                    `json:"dflash_enabled"`
 	SpecMode          string                  `json:"spec_mode"`
@@ -118,8 +124,9 @@ type NativeModelInfo struct {
 	Arch      string `json:"arch,omitempty"`
 	SizeLabel string `json:"size_label,omitempty"`
 	SizeBytes int64  `json:"size_bytes,omitempty"`
-	Source    string `json:"source,omitempty"`
-	Supported bool   `json:"supported"`
+	Source         string `json:"source,omitempty"`
+	Supported      bool   `json:"supported"`
+	ExternalVolume bool   `json:"external_volume,omitempty"`
 }
 
 type nativeModelsResponse struct {

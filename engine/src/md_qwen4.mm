@@ -3540,6 +3540,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->stats.memory_mode = expert_memory_mode_name(opts.memory_mode);
     impl_->stats.memory_budget_bytes = opts.memory_budget_bytes;
     impl_->stats.model_fingerprint = layout.model_fingerprint;
+    impl_->stats.external_volume = layout.is_external_volume;
     impl_->stats.non_dynamic_warm_ranges = layout.non_dynamic_warm_ranges;
     uint32_t widths[kMaxTrunkExpertLayers] = {};
     for (uint32_t i = 0; i < impl_->n_layers; ++i) widths[i] = layout.layers[i].n_experts;
@@ -3608,7 +3609,8 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
 
     if (!impl_->init_metal(opts, err)) return false;
 
-    // Global weights
+    // Validate global weights metadata up front; bind & repack after sequential UBC pre-warm
+    // so cold external-drive tensors are read sequentially at full bus bandwidth before NoCopy/repack.
     const auto* emb_t = g.find_tensor("token_embd.weight");
     if (!emb_t) { err = "Missing token_embd.weight"; return false; }
     if (!tok_embd_quant_fmt(emb_t->type, impl_->tok_embd_fmt)) {
@@ -3617,13 +3619,8 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     }
     impl_->tok_embd_type = emb_t->type;
     impl_->vocab_size = static_cast<uint32_t>(emb_t->dims[1]);
-    if (!impl_->map_raw("token_embd.weight", impl_->tok_embd, err)) return false;
-    if (!impl_->load_f32_vec("output_hc_norm.weight", impl_->out_hc_norm, err)) return false;
-    if (!impl_->load_mat("output_hc_down.weight", opts.repack_q4k_dense, impl_->out_hc_down, err)) return false;
-    if (!impl_->load_mat("output_hc_up.weight", opts.repack_q4k_dense, impl_->out_hc_up, err)) return false;
     const auto* lm_t = g.find_tensor("output.weight");
     if (!lm_t) { err = "Missing output.weight"; return false; }
-    if (!impl_->load_mat("output.weight", false, impl_->lm_head, err)) return false;
     impl_->lm_head_host_ptr = g.tensor_data(*lm_t);
     impl_->lm_head_ggml_type = lm_t->type;
 
@@ -3673,6 +3670,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
 
         const bool eager_dflash = !opts.dflash_path.empty() || !will_load_mtp || force_dflash_opt;
         if (eager_dflash) {
+          if (!impl_->tok_embd.buf && !impl_->map_raw("token_embd.weight", impl_->tok_embd, err)) return false;
           auto drafter = std::make_unique<DFlash2Drafter>();
           std::string df_err;
           if (drafter->load(df_path, df_opts, impl_->device, impl_->queue,
@@ -3728,6 +3726,55 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       impl_->dynamic_moe = true;
       if (!opts.memory_budget_bytes) pool = std::min<uint64_t>(pool, 1ull << 30);
     }
+
+    // Sequentially pre-populate cold XNU UBC pages for the active GPU weight ranges BEFORE
+    // dispatch_apply repacking and newBufferWithBytesNoCopy:, avoiding random USB page faults.
+    if (opts.prewarm_cold_weights) {
+      const std::string mtp_pfx = "blk." + std::to_string(impl_->n_layers) + ".";
+      std::vector<std::pair<uint64_t, uint64_t>> warm_ranges;
+      warm_ranges.reserve(g.tensors().size());
+      for (const auto& t : g.tensors()) {
+        if (t.n_bytes == 0 || t.name == "per_layer_token_embd.weight") continue;
+        const bool is_mtp_tensor = t.name.starts_with(mtp_pfx);
+        if (!will_load_mtp && is_mtp_tensor) continue;
+        if (impl_->dynamic_moe && !is_mtp_tensor &&
+            (t.name.ends_with(".ffn_gate_exps.weight") ||
+             t.name.ends_with(".ffn_up_exps.weight") ||
+             t.name.ends_with(".ffn_down_exps.weight"))) {
+          continue;
+        }
+        warm_ranges.emplace_back(t.file_offset, t.n_bytes);
+      }
+      UbcPrewarmStats pw{};
+      const bool is_ext = layout.is_external_volume;
+      if (!prewarm_file_ranges_to_ubc(
+              blobs[0], g.mapped_base(), g.file_size(), warm_ranges, opts.prewarm_threads,
+              opts.cancel_flag,
+              [&](uint64_t done, uint64_t total, uint64_t bps) {
+                if (opts.progress_cb) opts.progress_cb(done, total, bps, is_ext);
+              },
+              pw)) {
+        err = "model load cancelled";
+        return false;
+      }
+      impl_->stats.prewarm_ms = pw.elapsed_ms;
+      impl_->stats.prewarm_target_bytes = pw.target_bytes;
+      impl_->stats.prewarm_read_bytes = pw.read_bytes;
+      impl_->stats.prewarm_read_bps = pw.read_bps;
+    }
+
+    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
+      err = "model load cancelled";
+      return false;
+    }
+
+    // Bind & repack global weights now that target GPU ranges are resident in UBC.
+    if (!impl_->tok_embd.buf && !impl_->map_raw("token_embd.weight", impl_->tok_embd, err)) return false;
+    if (!impl_->load_f32_vec("output_hc_norm.weight", impl_->out_hc_norm, err)) return false;
+    if (!impl_->load_mat("output_hc_down.weight", opts.repack_q4k_dense, impl_->out_hc_down, err)) return false;
+    if (!impl_->load_mat("output_hc_up.weight", opts.repack_q4k_dense, impl_->out_hc_up, err)) return false;
+    if (!impl_->load_mat("output.weight", false, impl_->lm_head, err)) return false;
+
     if (impl_->dynamic_moe &&
         !impl_->expert_cache.init((__bridge void*)impl_->device, blobs[0], layout, pool,
                                   impl_->profiling ? &impl_->profile : nullptr, err)) return false;
@@ -3741,6 +3788,10 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->layers.clear();
     impl_->layers.resize(impl_->n_layers);
     for (uint32_t il = 0; il < impl_->n_layers; ++il) {
+      if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
+        err = "model load cancelled";
+        return false;
+      }
       std::string pfx = "blk." + std::to_string(il) + ".";
       auto& lw = impl_->layers[il];
       lw.layer_idx = il;

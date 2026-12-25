@@ -350,3 +350,92 @@ test('native controls scope suggestions to the profiled model and keep early acc
   assert.equal(controls.sidebarCardHtml(), '');
   assert.match(controls.memoryControlsHtml(true), /生成精简版/);
 });
+
+test('external-drive sequential pre-warm UI formats progress, throughput, slow-USB hint, and residency badge', () => {
+  const GiB = 1024 ** 3;
+  const MiB = 1024 ** 2;
+  assert.equal(nativeUI.formatThroughput(805 * MiB), '805 MiB/s');
+  assert.equal(nativeUI.formatThroughput(2.5 * GiB), '2.50 GiB/s');
+  assert.equal(nativeUI.formatThroughput(0), '');
+
+  const loading = nativeUI.loadingSummary({
+    running: true,
+    status: {
+      loaded_model: '',
+      loading_model: 'qwen4:35b-a3b-q4_K_M',
+      external_volume: true,
+      warm_done_bytes: Math.round(8.4 * GiB),
+      warm_total_bytes: Math.round(20.6 * GiB),
+      warm_bps: 805 * MiB,
+    },
+  });
+  assert.equal(loading.model, 'qwen4:35b-a3b-q4_K_M');
+  assert.equal(loading.externalVolume, true);
+  assert.equal(loading.doneLabel, '8.4 GiB');
+  assert.equal(loading.totalLabel, '20.6 GiB');
+  assert.equal(loading.speedLabel, '805 MiB/s');
+  assert.equal(loading.slowUsb, false);
+  assert.ok(loading.progress > 0.40 && loading.progress < 0.42);
+  assert.equal(nativeUI.loadingSummary({ running: true, status: { loaded_model: 'x', loading_model: '' } }), null);
+
+  assert.equal(
+    formatWaitingStage('loading', 0, 10000, {
+      doneBytes: Math.round(8.4 * GiB),
+      totalBytes: Math.round(20.6 * GiB),
+      readBps: 805 * MiB,
+      externalVolume: true,
+    }),
+    '正在从外置盘顺序预热模型权重 8.4 / 20.6 GiB (41% · 805 MiB/s) · 10s…'
+  );
+  assert.match(
+    formatWaitingStage('loading', 0, 5000, {
+      doneBytes: Math.round(0.3 * GiB),
+      totalBytes: Math.round(20.6 * GiB),
+      readBps: 45 * MiB,
+      externalVolume: true,
+    }),
+    /检测到慢速 USB 接口/
+  );
+  assert.equal(
+    formatWaitingStage('loading', 0, 2000, {
+      doneBytes: Math.round(12.0 * GiB),
+      totalBytes: Math.round(20.6 * GiB),
+      readBps: 4 * GiB,
+      externalVolume: false,
+    }),
+    '正在载入模型权重至统一内存 12.0 / 20.6 GiB (58% · 4.00 GiB/s) · 2s…'
+  );
+
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const context = { window: {}, document: { addEventListener() {} }, setTimeout: () => 1, clearTimeout() {} };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../ui/app/native.js'), 'utf8'), context);
+  const controls = context.window.MakoNative;
+  controls.accept({
+    running: true,
+    status: {
+      loaded_model: '',
+      loading_model: 'qwen4:35b-a3b-q4_K_M',
+      external_volume: true,
+      warm_done_bytes: Math.round(8.4 * GiB),
+      warm_total_bytes: Math.round(20.6 * GiB),
+      warm_bps: 805 * MiB,
+    },
+  });
+  const loadingCard = controls.sidebarCardHtml();
+  assert.match(loadingCard, /外置盘预热中 41%/);
+  assert.match(loadingCard, /8\.4 GiB \/ 20\.6 GiB · 805 MiB\/s/);
+  assert.match(loadingCard, /<progress class="native-warm-progress"/);
+  assert.match(controls.chatPillHtml(true), /外置盘预热 41% · 805 MiB\/s/);
+
+  controls.accept({
+    running: true,
+    status: {
+      loaded_model: 'qwen4:35b-a3b-q4_K_M',
+      loading_model: '',
+      external_volume: true,
+      gpu_bytes: Math.round(20.6 * GiB),
+    },
+  });
+  assert.match(controls.sidebarCardHtml(), /qwen4:35b-a3b-q4_K_M · 外置卷/);
+});
