@@ -111,12 +111,25 @@ var (
 // CuratedHubCatalog lists Mac-tested public GGUF entries with neutral technical metadata.
 var CuratedHubCatalog = []HubCatalogItem{
 	{
+		ID:                  "qwen3-0.6b-q8_0",
+		Name:                "Qwen3 0.6B",
+		Arch:                "qwen3",
+		Params:              "0.6B",
+		Quant:               "Q8_0",
+		EstBytes:            639446688, // ~610 MiB
+		MinRAMGiB:           4,
+		RecommendedExternal: false,
+		HFRepo:              "Qwen/Qwen3-0.6B-GGUF",
+		Filename:            "Qwen3-0.6B-Q8_0.gguf",
+		Summary:             "超轻量级 8-bit 精度文本与工具调用模型，约 610 MiB，适合快速下载验证与低延迟轻量任务。",
+	},
+	{
 		ID:                  "qwen3-4b-q4km",
 		Name:                "Qwen3 4B",
 		Arch:                "qwen3",
 		Params:              "4B",
 		Quant:               "Q4_K_M",
-		EstBytes:            2684354560, // ~2.5 GiB
+		EstBytes:            2497280128, // ~2.3 GiB
 		MinRAMGiB:           8,
 		RecommendedExternal: false,
 		HFRepo:              "Qwen/Qwen3-4B-GGUF",
@@ -129,7 +142,7 @@ var CuratedHubCatalog = []HubCatalogItem{
 		Arch:                "qwen3",
 		Params:              "8B",
 		Quant:               "Q4_K_M",
-		EstBytes:            5368709120, // ~5.0 GiB
+		EstBytes:            5027782720, // ~4.7 GiB
 		MinRAMGiB:           16,
 		RecommendedExternal: false,
 		HFRepo:              "Qwen/Qwen3-8B-GGUF",
@@ -142,7 +155,7 @@ var CuratedHubCatalog = []HubCatalogItem{
 		Arch:                "qwen3",
 		Params:              "14B",
 		Quant:               "Q4_K_M",
-		EstBytes:            9663676416, // ~9.0 GiB
+		EstBytes:            9001753888, // ~8.4 GiB
 		MinRAMGiB:           24,
 		RecommendedExternal: false,
 		HFRepo:              "Qwen/Qwen3-14B-GGUF",
@@ -155,7 +168,7 @@ var CuratedHubCatalog = []HubCatalogItem{
 		Arch:                "qwen2",
 		Params:              "7B",
 		Quant:               "Q4_K_M",
-		EstBytes:            5046586573, // ~4.7 GiB
+		EstBytes:            4683073536, // ~4.4 GiB
 		MinRAMGiB:           16,
 		RecommendedExternal: false,
 		HFRepo:              "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
@@ -168,7 +181,7 @@ var CuratedHubCatalog = []HubCatalogItem{
 		Arch:                "llama",
 		Params:              "3B",
 		Quant:               "Q4_K_M",
-		EstBytes:            2147483648, // ~2.0 GiB
+		EstBytes:            2019377696, // ~1.9 GiB
 		MinRAMGiB:           8,
 		RecommendedExternal: false,
 		HFRepo:              "bartowski/Llama-3.2-3B-Instruct-GGUF",
@@ -176,17 +189,17 @@ var CuratedHubCatalog = []HubCatalogItem{
 		Summary:             "紧凑型指令模型，加载快且内存占用低，适合 8 GB 以上设备日常轻量调用。",
 	},
 	{
-		ID:                  "qwen3-30b-a3b-q4km",
-		Name:                "Qwen3 30B-A3B (MoE)",
-		Arch:                "qwen3moe",
-		Params:              "30B (A3B)",
+		ID:                  "qwen3-32b-q4km",
+		Name:                "Qwen3 32B",
+		Arch:                "qwen3",
+		Params:              "32B",
 		Quant:               "Q4_K_M",
-		EstBytes:            19971597926, // ~18.6 GiB
+		EstBytes:            19762149024, // ~18.4 GiB
 		MinRAMGiB:           32,
 		RecommendedExternal: true,
-		HFRepo:              "Qwen/Qwen3-30B-A3B-GGUF",
-		Filename:            "Qwen3-30B-A3B-Q4_K_M.gguf",
-		Summary:             "总参 30B、每步激活 3B 的混合专家模型，文件约 18.6 GiB，建议存放于外置高速固态硬盘并配合 32 GB 以上内存使用。",
+		HFRepo:              "Qwen/Qwen3-32B-GGUF",
+		Filename:            "Qwen3-32B-Q4_K_M.gguf",
+		Summary:             "32B 参数高阶推理与代码模型，文件约 18.4 GiB，建议存放于外置高速固态硬盘并配合 32 GB 以上内存使用。",
 	},
 }
 

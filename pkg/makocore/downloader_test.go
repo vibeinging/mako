@@ -441,17 +441,21 @@ func TestHubStateAndDirsAuthAndValidation(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	if len(st.Catalog) != 6 {
-		t.Fatalf("expected 6 curated catalog entries, got %d", len(st.Catalog))
+	if len(st.Catalog) != 7 {
+		t.Fatalf("expected 7 curated catalog entries, got %d", len(st.Catalog))
 	}
 	hasExtRec := false
+	supportedArchs := map[string]bool{"qwen4exp": true, "qwen3": true, "qwen2": true, "llama": true}
 	for _, item := range st.Catalog {
-		if item.HFRepo == "Qwen/Qwen3-30B-A3B-GGUF" && item.RecommendedExternal {
+		if !supportedArchs[item.Arch] {
+			t.Fatalf("catalog item %s uses unsupported native engine arch %q", item.ID, item.Arch)
+		}
+		if item.HFRepo == "Qwen/Qwen3-32B-GGUF" && item.RecommendedExternal {
 			hasExtRec = true
 		}
 	}
 	if !hasExtRec {
-		t.Fatalf("expected Qwen3-30B-A3B-GGUF with recommended_external=true")
+		t.Fatalf("expected Qwen3-32B-GGUF with recommended_external=true")
 	}
 	if len(st.Volumes) == 0 || st.Volumes[0].Label != "内置磁盘" || st.Volumes[0].External {
 		t.Fatalf("expected first volume to be internal disk, got %+v", st.Volumes)

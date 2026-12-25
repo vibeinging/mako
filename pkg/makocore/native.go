@@ -396,7 +396,7 @@ func (m *NativeManager) fetchStatus(ctx context.Context) (*NativeEngineStatus, e
 }
 
 func (m *NativeManager) fetchModels(ctx context.Context) (*nativeModelsResponse, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, "GET", m.BaseURL()+"/v1/models", nil)
 	if err != nil {

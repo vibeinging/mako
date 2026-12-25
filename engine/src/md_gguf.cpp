@@ -12,13 +12,16 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace mdock {
@@ -538,6 +541,71 @@ static std::string find_ollama_binary() {
 
 static bool has_gguf_extension(const std::filesystem::path& p);
 
+// Bounded non-blocking check for external/removable volume readability.
+// When macOS TCC ("access files on a removable volume") is awaiting user approval
+// or an external mount is wedged, kernel ::open() blocks the calling thread until
+// answered. Coalescing one background probe per external mount root keeps /v1/models
+// responsive for internal-disk models and automatically picks up external models
+// as soon as the user approves the macOS TCC prompt.
+static bool can_read_external_path_bounded(const std::string& raw_path) {
+  if (!is_external_volume_path(raw_path)) return true;
+
+  std::string probe_root = raw_path;
+  constexpr std::string_view kVolPrefix = "/Volumes/";
+  if (std::string_view(raw_path).substr(0, kVolPrefix.size()) == kVolPrefix) {
+    size_t slash = raw_path.find('/', kVolPrefix.size());
+    probe_root = (slash == std::string::npos) ? raw_path : raw_path.substr(0, slash);
+  }
+
+  struct ExtProbeState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_flight = false;
+    bool has_result = false;
+    bool last_ok = false;
+    std::chrono::steady_clock::time_point finished_at{};
+  };
+
+  static std::mutex s_map_mu;
+  static std::unordered_map<std::string, std::shared_ptr<ExtProbeState>> s_probes;
+
+  std::shared_ptr<ExtProbeState> st;
+  {
+    std::lock_guard<std::mutex> g(s_map_mu);
+    auto& slot = s_probes[probe_root];
+    if (!slot) slot = std::make_shared<ExtProbeState>();
+    st = slot;
+  }
+
+  std::unique_lock<std::mutex> lk(st->mu);
+  const auto now = std::chrono::steady_clock::now();
+  if (!st->in_flight && st->has_result && st->last_ok &&
+      (now - st->finished_at) < std::chrono::seconds(5)) {
+    return true;
+  }
+
+  int wait_ms = 200;
+  if (!st->in_flight) {
+    st->in_flight = true;
+    wait_ms = 1200;
+    std::thread([st, probe_root]() {
+      int fd = ::open(probe_root.c_str(), O_RDONLY);
+      bool ok = (fd >= 0);
+      if (fd >= 0) ::close(fd);
+      std::lock_guard<std::mutex> g(st->mu);
+      st->in_flight = false;
+      st->has_result = true;
+      st->last_ok = ok;
+      st->finished_at = std::chrono::steady_clock::now();
+      st->cv.notify_all();
+    }).detach();
+  }
+
+  st->cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() { return !st->in_flight; });
+  if (st->in_flight) return false;
+  return st->last_ok;
+}
+
 static std::vector<std::filesystem::path> mako_files() {
   namespace fs = std::filesystem;
   std::vector<fs::path> roots, files;
@@ -597,6 +665,7 @@ static std::vector<std::filesystem::path> mako_files() {
 
   std::unordered_set<std::string> seen;
   for (const auto& root : roots) {
+    if (!can_read_external_path_bounded(root.string())) continue;
     std::error_code ec;
     fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
     for (; !ec && it != end; it.increment(ec)) {
@@ -1015,6 +1084,7 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
   auto add_candidate = [&](const std::string& id, const std::string& blob_path, const std::string& source) {
     if (id.empty() || blob_path.empty()) return;
     if (seen_ids.count(id)) return;
+    if (!can_read_external_path_bounded(blob_path)) return;
 
     std::error_code ec;
     fs::path canon = fs::weakly_canonical(fs::path(blob_path), ec);
