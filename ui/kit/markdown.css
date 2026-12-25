@@ -1,0 +1,196 @@
+/* Reusable desktop-tool Markdown typography, fenced code blocks, and GFM tables.
+   Apply class="md-prose" in any host app (also applies to .chat-body for compatibility). */
+
+.md-prose > :first-child,
+.chat-body > :first-child {
+  margin-top: 0;
+}
+.md-prose > :last-child,
+.chat-body > :last-child {
+  margin-bottom: 0;
+}
+.md-prose p,
+.chat-body p {
+  margin: 0 0 10px;
+}
+.md-prose p:last-child,
+.chat-body p:last-child {
+  margin-bottom: 0;
+}
+.md-prose .md-h,
+.chat-body .md-h {
+  color: var(--ui-text-primary);
+  font-weight: 630;
+  line-height: 1.4;
+  margin: 16px 0 8px;
+}
+.md-prose .md-h1,
+.chat-body .md-h1 {
+  font-size: 17px;
+  letter-spacing: -0.2px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+.md-prose .md-h2,
+.chat-body .md-h2 {
+  font-size: 15.5px;
+}
+.md-prose .md-h3,
+.chat-body .md-h3 {
+  font-size: 14.5px;
+}
+.md-prose .md-h4,
+.chat-body .md-h4 {
+  font-size: 13.5px;
+  color: var(--ui-text-secondary);
+}
+.md-prose ul,
+.md-prose ol,
+.chat-body ul,
+.chat-body ol {
+  margin: 6px 0 10px;
+  padding-left: 22px;
+}
+.md-prose li,
+.chat-body li {
+  margin: 3px 0;
+}
+.md-prose li::marker,
+.chat-body li::marker {
+  color: var(--ui-text-muted);
+}
+.md-prose code,
+.chat-body code {
+  font-family: var(--ui-font-mono);
+  font-size: 12.5px;
+  background: var(--ui-surface-subtle);
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.md-prose a,
+.chat-body a {
+  color: var(--ui-status-info-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-prose .md-quote,
+.chat-body .md-quote {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--ui-border-strong);
+  background: var(--ui-surface-panel);
+  border-radius: 0 6px 6px 0;
+  color: var(--ui-text-secondary);
+}
+.md-prose .md-quote p,
+.chat-body .md-quote p {
+  margin: 0;
+}
+.md-prose .md-quote p + p,
+.chat-body .md-quote p + p {
+  margin-top: 4px;
+}
+.md-prose .md-hr,
+.chat-body .md-hr {
+  border: 0;
+  border-top: 1px solid var(--ui-border-subtle);
+  margin: 14px 0;
+}
+
+/* Fenced Code Block */
+.chat-code {
+  margin: 10px 0;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--ui-surface-panel);
+}
+.chat-code .code-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 6px 12px;
+  background: var(--ui-surface-subtle);
+  border-bottom: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-secondary);
+  font-size: 11.5px;
+}
+.code-lang {
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  text-transform: lowercase;
+}
+.chat-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text-secondary);
+  font-size: 11.5px;
+}
+.chat-code-copy:hover {
+  background: var(--ui-surface-panel);
+  color: var(--ui-text-primary);
+}
+.chat-code-copy.copied {
+  color: var(--ui-status-success-text);
+}
+.chat-code-copy svg {
+  width: 13px;
+  height: 13px;
+}
+.chat-code pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ui-text-primary);
+}
+.chat-code code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* GFM Table */
+.chat-table-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: 8px;
+  background: var(--ui-surface-panel);
+}
+.chat-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  white-space: normal;
+}
+.chat-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+  background: var(--ui-surface-subtle);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+.chat-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-primary);
+  vertical-align: top;
+}
+.chat-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.chat-table tbody tr:hover {
+  background: var(--ui-surface-canvas);
+}

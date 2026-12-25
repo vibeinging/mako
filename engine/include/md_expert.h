@@ -25,6 +25,7 @@ inline constexpr uint32_t kMaxTrunkExpertLayers = 40u; // trunk layers eligible 
 inline constexpr uint32_t kMaxExpertsPerLayer = 256u;
 inline constexpr uint32_t kMaxExpertBuckets = 4u;
 inline constexpr uint32_t kMaxTrapMissingIds = 64u;    // M=8 * top-8 = 64 max unique routed experts
+inline constexpr uint32_t kMaxExpertObsBatch = 256u;   // B<=256 prefill observation stride per layer
 
 // Exact POD shared with Metal shaders (md_qwen4_kernels.metal).
 struct alignas(4) ExpertTrapState {
@@ -155,6 +156,9 @@ std::string resolve_expert_profile_path(uint64_t model_fingerprint);
 std::string resolve_anchor_profile_path(uint64_t model_fingerprint,
                                         const std::string& user_profile_path = "");
 
+// Resolves ~/Library/Caches/Mako/hot_experts/<hex-fp>.l2cache (or $MAKO_L2_CACHE_DIR/<hex-fp>.l2cache).
+std::string resolve_l2_cache_path(uint64_t model_fingerprint);
+
 // ============================================================================
 // ExpertProfile (.eprof v1): Zero-Text Daily-Usage Saliency & Frequency Store
 // ============================================================================
@@ -228,16 +232,21 @@ class ExpertProfile {
 // ============================================================================
 
 struct ExpertCacheStats {
-  bool active = false;             // true when running dynamic Flash-MoE mode
-  uint64_t capacity_bytes = 0u;    // total allocated GPU expert slot pool bytes
-  uint64_t resident_bytes = 0u;    // bytes currently populated with valid experts
-  uint64_t expert_hits = 0u;       // routed expert lookups satisfied in GPU cache
-  uint64_t expert_misses = 0u;     // routed expert lookups fetched from NVMe/SSD
-  uint64_t layer_hits = 0u;        // layers where all active experts hit
-  uint64_t layer_traps = 0u;       // Trap-and-Resume events resolved
-  uint64_t ssd_read_bytes = 0u;    // total bytes read via F_NOCACHE pread
-  uint64_t nvme_mirror_bytes = 0u; // bytes mirrored on fast internal NVMe hot-tier
-  double io_wait_ms = 0.0;         // cumulative pread wait time
+  bool active = false;                  // true when running dynamic Flash-MoE mode
+  uint64_t capacity_bytes = 0u;         // total allocated GPU L1 expert slot pool bytes
+  uint64_t resident_bytes = 0u;         // bytes currently populated in L1 GPU pool
+  uint64_t expert_hits = 0u;            // routed expert lookups satisfied in L1 GPU cache
+  uint64_t expert_misses = 0u;          // routed expert lookups missed in L1 (resolved via L2 or L3)
+  uint64_t layer_hits = 0u;             // layers where all active experts hit in L1
+  uint64_t layer_traps = 0u;            // Trap-and-Resume events resolved
+  uint64_t ssd_read_bytes = 0u;         // total bytes read into L1 (warmup + L2 + L3 misses)
+  uint64_t nvme_mirror_bytes = 0u;      // bytes currently persisted in L2 internal NVMe cache
+  uint64_t l2_nvme_hits = 0u;           // runtime L1 misses satisfied from L2 internal NVMe
+  uint64_t l2_nvme_read_bytes = 0u;     // runtime bytes read from L2 internal NVMe
+  uint64_t l2_written_bytes = 0u;       // new bytes written to L2 NVMe during this session
+  uint64_t l2_evictions = 0u;           // L2 slots recycled via Clock replacement at cap
+  uint64_t l3_external_read_bytes = 0u; // runtime bytes read from L3 external storage on L1+L2 miss
+  double io_wait_ms = 0.0;              // cumulative L1-miss fetch wait time (L2 + L3)
 
   double expert_hit_rate() const {
     const uint64_t tot = expert_hits + expert_misses;
@@ -246,6 +255,9 @@ struct ExpertCacheStats {
   double layer_hit_rate() const {
     const uint64_t tot = layer_hits + layer_traps;
     return tot > 0u ? (static_cast<double>(layer_hits) / static_cast<double>(tot)) : 0.0;
+  }
+  double l2_hit_rate_of_misses() const {
+    return expert_misses > 0u ? (static_cast<double>(l2_nvme_hits) / static_cast<double>(expert_misses)) : 0.0;
   }
 };
 
@@ -306,8 +318,8 @@ class ExpertCacheManager {
   // Returns bytes freed.
   uint64_t trim_under_pressure(double keep_fraction = 0.60);
 
-  // If model lives on an external drive, profile has >= 2048 tokens, and internal SSD has > 28 GiB free,
-  // asynchronously mirrors up to 4 GiB of top hot experts to ~/Library/Caches/Mako/hot_experts/.
+  // Exclusively pre-fills non-L1 experts into persistent L2 internal NVMe cache
+  // (~/Library/Caches/Mako/hot_experts/<hex-fp>.l2cache, up to 8 GiB cap) when internal SSD > 28 GiB free.
   void maybe_mirror_hot_experts_to_nvme(const ExpertProfile& profile);
 
   ExpertCacheStats stats() const;

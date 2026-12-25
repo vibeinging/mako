@@ -18,8 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"mako/internal/dock"
-	"mako/internal/vault"
+	"mako/pkg/makocore"
+	"mako/pkg/makovault"
+	"mako/ui"
 )
 
 func envStr(primary, legacy string) string {
@@ -82,12 +83,12 @@ func dataDir() string {
 }
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("Mako " + dock.Version + "\n\nserve          启动本机服务\nprune          --model <id> [--keep-ratio 0.625] [--standalone] 生成本机精简版\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
+		fmt.Println("Mako " + makocore.Version + "\n\nserve          启动本机服务（支持 --headless 无头网关模式）\nprune          --model <id> [--keep-ratio 0.625] [--standalone] 生成本机精简版\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
 		return nil
 	}
 	switch args[0] {
 	case "version":
-		fmt.Println(dock.Version)
+		fmt.Println(makocore.Version)
 		return nil
 	case "serve":
 		return serve(args[1:])
@@ -144,6 +145,7 @@ func serve(args []string) error {
 	port := f.Int("port", envPort("MAKO_PORT", "MODELDOCK_PORT", 17321), "监听端口")
 	nativePort := f.Int("native-port", envPort("MAKO_NATIVE_PORT", "MODELDOCK_NATIVE_PORT", 17322), "原生 Metal 引擎端口")
 	dirFlag := f.String("data-dir", "", "数据目录")
+	headless := f.Bool("headless", false, "无头网关模式（不挂载内置 Web 前端）")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
@@ -154,16 +156,16 @@ func serve(args []string) error {
 	if dir == "" {
 		dir = dataDir()
 	}
-	s, e := dock.OpenStore(dir, vault.New())
+	s, e := makocore.OpenStore(dir, makovault.New())
 	if e != nil {
 		return e
 	}
-	a, e := dock.OpenActivity(dir, dock.LegacyEnricher(s.Snapshot()))
+	a, e := makocore.OpenActivity(dir, makocore.LegacyEnricher(s.Snapshot()))
 	if e != nil {
 		return e
 	}
 	defer a.Flush()
-	chats, e := dock.OpenChatStore(dir)
+	chats, e := makocore.OpenChatStore(dir)
 	if e != nil {
 		// A broken chats.db must not take the gateway down; the chat panel
 		// reports the storage as unavailable until the file is fixed.
@@ -179,14 +181,22 @@ func serve(args []string) error {
 	if e != nil {
 		return fmt.Errorf("端口 %d 已占用，请退出已有服务后重试", *port)
 	}
-	app := dock.NewServer(s, a, serviceBase)
+	app := makocore.NewServer(s, a, serviceBase)
+	if !*headless {
+		app.UIFS = ui.WebFS()
+	}
 	app.Native.SetBaseURL(fmt.Sprintf("http://127.0.0.1:%d", *nativePort))
 	defer app.Close()
 	app.Chats = chats
 	server := &http.Server{Handler: app, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	runtimePath := filepath.Join(dir, "runtime.json")
-	runtime, _ := json.Marshal(map[string]any{"url": serviceBase + "/#session=" + app.Token, "pid": os.Getpid()})
-	if e = dock.WritePrivate(runtimePath, runtime); e != nil {
+	runtimeMap := map[string]any{"url": serviceBase + "/#session=" + app.Token, "pid": os.Getpid()}
+	if *headless {
+		runtimeMap["headless"] = true
+		runtimeMap["url"] = serviceBase
+	}
+	runtime, _ := json.Marshal(runtimeMap)
+	if e = makocore.WritePrivate(runtimePath, runtime); e != nil {
 		ln.Close()
 		return e
 	}
@@ -386,7 +396,7 @@ func mcp() error {
 		var callErr error
 		switch req.Method {
 		case "initialize":
-			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "mako", "version": dock.Version}, "instructions": "Personal local model catalog. Resolve provider/project/model to a unique route; never guess when multiple routes match. No real provider keys are exposed."}
+			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "mako", "version": makocore.Version}, "instructions": "Personal local model catalog. Resolve provider/project/model to a unique route; never guess when multiple routes match. No real provider keys are exposed."}
 		case "ping":
 			result = map[string]any{}
 		case "tools/list":

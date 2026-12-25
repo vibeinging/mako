@@ -94,30 +94,6 @@ struct Qwen4Stats {
   }
 };
 
-struct alignas(4) Qwen4TokenDistRecord {
-  int32_t target_id = 0;
-  int32_t top1_id = 0;
-  float nll = 0.0f;
-  uint32_t top_ids[64] = {};
-  float top_probs[64] = {};
-};
-static_assert(sizeof(Qwen4TokenDistRecord) == 524, "Qwen4TokenDistRecord ABI");
-
-struct Qwen4EvalMetrics {
-  uint64_t total_docs = 0u;
-  uint64_t predicted_tokens = 0u;
-  double mean_nll = 0.0;
-  double ppl = 0.0;
-  double top1_target_acc = 0.0;
-  bool has_teacher = false;
-  double mean_kl = 0.0;
-  double se_kl = 0.0;
-  double p95_kl = 0.0;
-  double delta_nll = 0.0;
-  double top1_teacher_agree = 0.0;
-  double eval_ms = 0.0;
-};
-
 class Qwen4Engine {
  public:
   Qwen4Engine();
@@ -136,11 +112,6 @@ class Qwen4Engine {
   bool calibrate_texts(const std::vector<std::string>& texts, const std::atomic<bool>* cancel_flag,
                        std::string& err);
   bool ensure_anchor_profile(const std::atomic<bool>* cancel_flag, std::string& err);
-  bool evaluate_documents(const std::vector<std::vector<int32_t>>& docs,
-                          const std::vector<Qwen4TokenDistRecord>* teacher_in,
-                          std::vector<Qwen4TokenDistRecord>* records_out,
-                          Qwen4EvalMetrics& out_metrics,
-                          std::string& err);
   void reset_state();
   void clear_prefix_cache(); // drops saved ~63 MiB checkpoint on macOS memory pressure WARN
 

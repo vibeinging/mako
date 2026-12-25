@@ -1,7 +1,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {matchPreset,nextBaseURL} = require('../ui/provider-form.js');
-const presets = Object.fromEntries(require('../ui/providers.json').map(p=>[p.id,p]));
+const {matchPreset,nextBaseURL} = require('../ui/app/provider-form.js');
+const presets = Object.fromEntries(require('../pkg/makocore/providers.json').map(p=>[p.id,p]));
 
 test('dedicated URL survives template selection; defaults still follow a new template',()=>{
   const dedicated = 'https://workspace.example.com/accelerated/v1';

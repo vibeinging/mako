@@ -1257,6 +1257,11 @@ json::Value status_to_json(const EngineStatus& st) {
   experts.set("layer_traps", Value::integer(cache.layer_traps));
   experts.set("ssd_read_bytes", Value::integer(cache.ssd_read_bytes));
   experts.set("nvme_mirror_bytes", Value::integer(cache.nvme_mirror_bytes));
+  experts.set("l2_nvme_hits", Value::integer(cache.l2_nvme_hits));
+  experts.set("l2_nvme_read_bytes", Value::integer(cache.l2_nvme_read_bytes));
+  experts.set("l2_written_bytes", Value::integer(cache.l2_written_bytes));
+  experts.set("l2_evictions", Value::integer(cache.l2_evictions));
+  experts.set("l3_external_read_bytes", Value::integer(cache.l3_external_read_bytes));
   experts.set("io_wait_ms", Value::number(cache.io_wait_ms));
   root.set("expert_cache", std::move(experts));
   const auto& r = st.slim;
@@ -2986,6 +2991,7 @@ struct ServeServer::Impl {
     std::string full_reasoning;
     std::string full_content;
     bool hit_stop = false;
+    uint64_t updated_state_kv_bytes = 0;
 
     auto emit_reasoning = [&](const std::string& text) -> bool {
       if (text.empty()) return true;
@@ -3097,7 +3103,7 @@ struct ServeServer::Impl {
             qst, gen_err);
         prefill_hb.stop();
 
-        const bool dflash_on = qst.dflash_enabled || qwen4->stats().dflash_enabled;
+        const bool dflash_on = qst.dflash_enabled;
         const bool mtp_on = qst.mtp_enabled || qwen4->stats().mtp_enabled;
         stats.prompt_tokens = qst.prompt_tokens;
         stats.cached_prefix_tokens = qst.cached_prefix_tokens;
@@ -3118,6 +3124,7 @@ struct ServeServer::Impl {
         stats.ngram_accepted = qst.ngram_accepted;
         stats.cancelled = qst.cancelled;
         stats.hit_max_tokens = (!hit_stop && !qst.cancelled && qst.generated_tokens >= req.max_tokens);
+        updated_state_kv_bytes = qwen4->stats().state_kv_bytes;
       } else if (llm) {
         FormattedChatPrompt prompt = llm->tokenizer().encode_chat_messages(req.messages, fmt_opts);
         prompt_starts_in_think = prompt.prompt_starts_in_think;
@@ -3201,6 +3208,9 @@ struct ServeServer::Impl {
       if (!stats.spec_mode.empty()) {
         status.dflash_enabled = stats.dflash_enabled;
         status.spec_mode = stats.spec_mode;
+      }
+      if (updated_state_kv_bytes > 0) {
+        status.state_kv_bytes = updated_state_kv_bytes;
       }
     }
 

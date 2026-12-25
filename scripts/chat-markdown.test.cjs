@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { renderMarkdown, inlineMd } = require('../ui/chat.js');
+const { renderMarkdown, inlineMd } = require('../ui/app/chat.js');
+const kitMd = require('../ui/kit/markdown.js');
 
 test('escapes HTML before formatting so raw markup cannot inject', () => {
   const html = renderMarkdown('<script>alert(1)</script> **safe** [bad](javascript:alert(1)) [ok](https://example.com/a?x=1&y=2)');
@@ -60,4 +61,11 @@ test('handles unclosed streaming code fences gracefully', () => {
   assert.ok(html.includes('<p>Before</p>'));
   assert.ok(html.includes('<span class="code-lang">js</span>'));
   assert.ok(html.includes('const x = 1;'));
+});
+
+test('standalone ui/kit/markdown.js renders identically without any Mako app globals', () => {
+  const out = kitMd.renderMarkdown('# Kit\n\nUse `code` and **bold**', { copyIconHtml: '<svg></svg>' });
+  assert.ok(out.includes('<h3 class="md-h md-h1">Kit</h3>'));
+  assert.ok(out.includes('<code>code</code>'));
+  assert.ok(out.includes('<strong>bold</strong>'));
 });

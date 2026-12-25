@@ -15,7 +15,7 @@ cp "$ROOT/engine/metal/md_qwen4_kernels.metal" "$APP/Contents/Resources/metal/md
 cp "$ROOT/engine/metal/md_dflash2_kernels.metal" "$APP/Contents/Resources/metal/md_dflash2_kernels.metal"
 cp "$ROOT/engine/metal/md_llm_kernels.metal" "$APP/Contents/Resources/metal/md_llm_kernels.metal"
 CGO_ENABLED=1 GOARCH="$GO_ARCH" go build -trimpath -ldflags='-s -w' -o "$APP/Contents/MacOS/mako-service" ./cmd/mako
-swiftc -swift-version 5 -O -target "$ARCH-apple-macos13.0" -framework AppKit -framework WebKit macos/Mako.swift -o "$APP/Contents/MacOS/Mako"
+swiftc -swift-version 5 -O -parse-as-library -target "$ARCH-apple-macos13.0" -framework AppKit -framework WebKit macos/DesktopShellKit.swift macos/Mako.swift -o "$APP/Contents/MacOS/Mako"
 if [ "$("$APP/Contents/MacOS/mako-service" version)" != "0.4.0" ]; then
   echo "Service executable validation failed" >&2
   exit 1

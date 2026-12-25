@@ -1,9 +1,11 @@
 #include "md_expert.h"
 #import <Metal/Metal.h>
 #include <mach/mach.h>
+#include <pthread/qos.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
@@ -11,7 +13,9 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <numeric>
@@ -80,6 +84,69 @@ bool read_all(int fd, void* dst, size_t n, uint64_t offset) {
   }
   return true;
 }
+bool pwrite_all(int fd, const void* src, size_t n, uint64_t offset) {
+  auto p = static_cast<const uint8_t*>(src);
+  while (n) {
+    ssize_t w = pwrite(fd, p, n, offset);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return false;
+    p += w;
+    offset += w;
+    n -= w;
+  }
+  return true;
+}
+bool preadv_all(int fd, iovec* iov, int iovcnt, uint64_t offset) {
+  int idx = 0;
+  while (idx < iovcnt) {
+    if (iov[idx].iov_len == 0) {
+      ++idx;
+      continue;
+    }
+    ssize_t r = preadv(fd, iov + idx, iovcnt - idx, static_cast<off_t>(offset));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    offset += static_cast<uint64_t>(r);
+    size_t rem = static_cast<size_t>(r);
+    while (idx < iovcnt && rem > 0) {
+      if (rem >= iov[idx].iov_len) {
+        rem -= iov[idx].iov_len;
+        ++idx;
+      } else {
+        iov[idx].iov_base = static_cast<uint8_t*>(iov[idx].iov_base) + rem;
+        iov[idx].iov_len -= rem;
+        rem = 0;
+      }
+    }
+  }
+  return true;
+}
+constexpr uint32_t kL2Magic = 0x324C4B4Du;  // "MKL2"
+constexpr uint32_t kL2Version = 1u;
+constexpr uint64_t kL2DataOffset = 131072ull;  // 128 KiB (8 x 16 KiB Apple Silicon pages)
+constexpr size_t kL2KeyCount = kMaxTrunkExpertLayers * kMaxExpertsPerLayer;  // 40 * 256 = 10,240
+struct L2HeaderV1 {
+  uint32_t magic = kL2Magic;
+  uint32_t version = kL2Version;
+  uint64_t fingerprint = 0u;
+  uint64_t source_file_size = 0u;
+  uint64_t data_end = kL2DataOffset;
+  uint32_t n_trunk_layers = 0u;
+  uint32_t entry_count = 0u;
+  uint64_t offsets[kL2KeyCount] = {};
+  uint32_t sizes[kL2KeyCount] = {};
+  uint64_t header_checksum = 0u;
+  uint8_t pad[kL2DataOffset - 48u - kL2KeyCount * sizeof(uint64_t) - kL2KeyCount * sizeof(uint32_t)] = {};
+  uint64_t hash() const { return fnv(this, offsetof(L2HeaderV1, header_checksum)); }
+};
+static_assert(sizeof(L2HeaderV1) == kL2DataOffset, "L2HeaderV1 must be 128 KiB");
+bool is_local_internal_dir(const std::string& dir) {
+  struct statfs volume{};
+  if (dir.empty() || statfs(dir.c_str(), &volume) != 0) return false;
+  if (!(volume.f_flags & MNT_LOCAL)) return false;
+  if (std::string_view(volume.f_mntonname).starts_with("/Volumes/")) return false;
+  return true;
+}
 struct TempFile : Fd {
   std::string path;
   bool create(const std::string& dest) {
@@ -146,6 +213,17 @@ std::string resolve_anchor_profile_path(uint64_t fp, const std::string& user_pro
   if (base.empty()) return {};
   auto dir = private_dir(base + "/profiles");
   return dir.empty() ? "" : dir + "/" + hex_id(fp) + ".anchor.eprof";
+}
+std::string resolve_l2_cache_path(uint64_t fp) {
+  auto override_dir = env("MAKO_L2_CACHE_DIR");
+  if (override_dir == "off" || env("MAKO_L2_CACHE") == "0") return {};
+  std::string dir;
+  if (!override_dir.empty()) {
+    dir = private_dir(override_dir);
+  } else if (!env("HOME").empty()) {
+    dir = private_dir(env("HOME") + "/Library/Caches/Mako/hot_experts");
+  }
+  return dir.empty() ? "" : dir + "/" + hex_id(fp) + ".l2cache";
 }
 bool expert_quant_fmt(GgmlType t, uint32_t& fmt) {
   switch (t) {
@@ -405,7 +483,7 @@ void ExpertProfile::record_layer_token(uint32_t l, const uint32_t* ids, const fl
 }
 void ExpertProfile::record_committed_batch(uint32_t n, uint32_t count, uint32_t stride,
                                            const ExpertStepSlotObs* obs, bool exact) {
-  if (!obs || count > stride || stride > 8) return;
+  if (!obs || count > stride || stride > kMaxExpertObsBatch) return;
   for (uint32_t l = 0; l < std::min(n, n_layers_); ++l)
     for (uint32_t m = 0; m < count; ++m) {
       uint32_t ids[8];
@@ -662,25 +740,60 @@ uint64_t compute_autopilot_expert_budget(const ExpertModelLayout& a, uint64_t ex
                                          uint64_t requested, bool& dynamic) {
   dynamic = false;
   if (mode == ExpertMemoryMode::FULL || !a.routed_expert_bytes) return a.routed_expert_bytes;
-  uint64_t available = requested;
   if (!requested) {
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     auto host = mach_host_self();
-    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS)
-      available = (uint64_t(vm.free_count) + vm.inactive_count) * vm_page_size;
+    uint64_t reclaimable_queues = 0;
+    uint64_t avail_for_files = 0;
+    uint64_t free_bytes = 0;
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS) {
+      const uint64_t page_sz = uint64_t(vm_page_size);
+      free_bytes = uint64_t(vm.free_count) * page_sz;
+      // Disjoint XNU reclaimable page queues: free + inactive + speculative (read-ahead clean UBC).
+      reclaimable_queues = (uint64_t(vm.free_count) + vm.inactive_count + vm.speculative_count) * page_sz;
+      uint64_t memsize = 0;
+      size_t msz = sizeof memsize;
+      if (sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 && memsize > 0) {
+        const uint64_t non_file_bytes =
+            (uint64_t(vm.wire_count) + vm.compressor_page_count + vm.internal_page_count) * page_sz;
+        avail_for_files = subtract(memsize, non_file_bytes);
+      }
+    }
     mach_port_deallocate(mach_task_self(), host);
-    struct xsw_usage swap{};
-    size_t n = sizeof swap;
-    if (sysctlbyname("vm.swapusage", &swap, &n, nullptr, 0) == 0)
-      available = subtract(available, std::min<uint64_t>(swap.xsu_used, 2 * GiB));
-    available = subtract(available, 6 * GiB);
+
+    const uint64_t raw_avail = std::max(reclaimable_queues, avail_for_files);
+    int pressure_level = 1;  // 1 = NORMAL, 2 = WARN, 4 = CRITICAL
+    size_t psz = sizeof pressure_level;
+    (void)sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure_level, &psz, nullptr, 0);
+
+    uint64_t swap_penalty = 0;
+    if (pressure_level > 1 || free_bytes < GiB) {
+      struct xsw_usage swap{};
+      size_t n = sizeof swap;
+      if (sysctlbyname("vm.swapusage", &swap, &n, nullptr, 0) == 0)
+        swap_penalty = std::min<uint64_t>(swap.xsu_used, 2 * GiB);
+    }
+
+    // Zero-copy FULL mode maps file-backed weights directly (no anonymous MTLBuffer duplication),
+    // so under NORMAL XNU memory pressure a 4 GiB OS reserve is sufficient.
+    const uint64_t full_needed = a.dense_gpu_bytes + a.mtp_expert_bytes + a.routed_expert_bytes + extra;
+    const uint64_t full_avail = subtract(raw_avail, swap_penalty + 4 * GiB);
+    if (mode == ExpertMemoryMode::AUTO && pressure_level <= 1 && full_avail >= full_needed) {
+      dynamic = false;
+      return a.routed_expert_bytes;
+    }
+
+    // Dynamic Flash-MoE allocates anonymous MTLResourceStorageModeShared buffers; keep a 6 GiB OS reserve.
+    const uint64_t dyn_avail = subtract(raw_avail, swap_penalty + 6 * GiB);
+    const uint64_t pool = subtract(subtract(dyn_avail, extra), a.dense_gpu_bytes + a.mtp_expert_bytes);
+    dynamic = true;
+    return std::clamp(pool, minimum_pool(a), a.routed_expert_bytes);
   }
-  uint64_t pool = subtract(subtract(available, extra), a.dense_gpu_bytes + a.mtp_expert_bytes);
-  dynamic = mode == ExpertMemoryMode::BUDGET || requested || pool < a.routed_expert_bytes;
+  uint64_t pool = subtract(subtract(requested, extra), a.dense_gpu_bytes + a.mtp_expert_bytes);
+  dynamic = true;
   // An explicit cap is hard. init() rejects a pool too small for one complete trap.
-  if (requested) return std::min(pool, a.routed_expert_bytes);
-  return std::clamp(pool, minimum_pool(a), a.routed_expert_bytes);
+  return std::min(pool, a.routed_expert_bytes);
 }
 
 struct ExpertCacheManager::Impl {
@@ -804,36 +917,406 @@ struct ExpertCacheManager::Impl {
     }
   };
   enum class CachePolicy : uint8_t { TWO_Q = 0, LEGACY = 1, CLOCK_REFRESH = 2 };
+  enum class L2WritePolicy : uint8_t { IDLE_GATED = 0, EAGER = 1 };
+  struct PromoItem {
+    int key = -1;
+    size_t size = 0;
+    std::unique_ptr<uint8_t[]> payload;  // contiguous [gate|up|down] copied from L1 RAM (zero extra L3 reads)
+  };
+  static int64_t mono_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
   CachePolicy policy = CachePolicy::TWO_Q;
+  L2WritePolicy l2_write_policy = L2WritePolicy::IDLE_GATED;
   id<MTLDevice> device = nil;
   id<MTLBuffer> table = nil;
   int32_t* map = nullptr;
   ExpertModelLayout layout;
   std::vector<Bucket> buckets;
-  Fd source, mirror;
+  Fd source, l2;
+  std::string l2_dir, l2_path;
+  std::unique_ptr<L2HeaderV1> l2_hdr;
+  std::array<std::atomic<uint64_t>, kL2KeyCount> l2_offsets{};
+  std::array<std::atomic<uint8_t>, kL2KeyCount> l2_ref_bit{};
+  std::array<bool, kL2KeyCount> l2_pending{};
+  std::array<bool, kL2KeyCount> deferred_queued{};
+  uint64_t l2_cap_bytes = 0u;
+  uint64_t l2_written_bytes = 0u;
+  uint64_t l2_evictions = 0u;
+  size_t l2_clock_hand = 0u;
+  uint64_t promo_queued_bytes = 0u;
+  bool l2_write_allowed = false;
+  bool l2_wait_prefill = false;
+  bool bg_started = false;
+  std::deque<PromoItem> promo_q;
+  std::deque<int> deferred_miss_q;
+  std::vector<Key> bg_queue;
+  size_t bg_cursor = 0u;
+  std::atomic<uint32_t> active_traps{0};
+  std::atomic<int64_t> last_trap_ns{0};
   std::atomic<bool> stop{false};
-  std::thread worker;
-  std::mutex mirror_mu, mu;
-  std::unordered_map<int, uint64_t> offsets;
+  std::thread l2_worker;
+  std::mutex l2_mu, mu;
+  std::condition_variable l2_cv;
   uint64_t mirrored = 0, tick = 0;
   ExpertCacheStats stats;
   ~Impl() {
-    stop = true;
-    if (worker.joinable()) worker.join();
+    {
+      std::lock_guard lock(l2_mu);
+      stop = true;
+    }
+    l2_cv.notify_all();
+    if (l2_worker.joinable()) l2_worker.join();
   }
-  // The mirror is private to this open source descriptor. Never trust a stale
-  // cache file from an earlier process or publish a partially copied triple.
-  bool fetch(int key, size_t slot) {
+  bool flush_l2_header_locked(bool do_fsync) {
+    if (l2.fd < 0 || !l2_hdr || !l2_write_allowed) return false;
+    l2_hdr->header_checksum = l2_hdr->hash();
+    if (!pwrite_all(l2.fd, l2_hdr.get(), sizeof(L2HeaderV1), 0u)) return false;
+    if (do_fsync) (void)fsync(l2.fd);
+    return true;
+  }
+  bool write_l2_payload(int key, const void* data, size_t n, uint32_t& dirty_since_flush,
+                        bool allow_evict = false) {
+    if (key < 0 || size_t(key) >= kL2KeyCount || l2.fd < 0 || !l2_hdr || !l2_write_allowed) return false;
+    if (l2_offsets[size_t(key)].load(std::memory_order_relaxed) != 0u) {
+      std::lock_guard lock(l2_mu);
+      l2_pending[size_t(key)] = false;
+      return true;  // already cached: zero rewrite
+    }
+    const uint64_t start = l2_hdr->data_end;
+    const uint64_t aligned_end = (start + n + 4095ull) & ~4095ull;
+    if (aligned_end <= l2_cap_bytes) {
+      if (!pwrite_all(l2.fd, data, n, start)) return false;
+      // Publish to lock-free readers only after full [gate|up|down] payload is written.
+      l2_ref_bit[size_t(key)].store(1u, std::memory_order_relaxed);
+      l2_offsets[size_t(key)].store(start, std::memory_order_release);
+      std::lock_guard lock(l2_mu);
+      l2_hdr->offsets[size_t(key)] = start;
+      l2_hdr->sizes[size_t(key)] = static_cast<uint32_t>(n);
+      l2_hdr->data_end = aligned_end;
+      ++l2_hdr->entry_count;
+      mirrored += n;
+      l2_written_bytes += n;
+      l2_pending[size_t(key)] = false;
+      if (++dirty_since_flush >= 32u) {
+        if (flush_l2_header_locked(false)) dirty_since_flush = 0u;
+      }
+      return true;
+    }
+
+    if (!allow_evict) return false;
+
+    // Crash-safe Clock second-chance slot recycling on cap saturation:
+    // 1) Pick a cold victim slot with exact matching payload size.
+    // 2) Unpublish victim & flush L2HeaderV1 BEFORE overwriting its offset on disk.
+    // 3) Synchronize via empty mu fence (safe lock order) so no in-flight preadv reads reuse_off.
+    // 4) Overwrite payload and publish new key.
+    uint64_t reuse_off = 0u;
+    {
+      std::lock_guard lock(l2_mu);
+      size_t victim = kL2KeyCount;
+      for (size_t step = 0; step < 2u * kL2KeyCount; ++step) {
+        const size_t cand = (l2_clock_hand + step) % kL2KeyCount;
+        if (l2_hdr->offsets[cand] == 0u || l2_hdr->sizes[cand] != static_cast<uint32_t>(n)) continue;
+        if (l2_ref_bit[cand].exchange(0u, std::memory_order_relaxed) != 0u) continue;
+        victim = cand;
+        l2_clock_hand = (cand + 1u) % kL2KeyCount;
+        break;
+      }
+      if (victim == kL2KeyCount) return false;
+      reuse_off = l2_hdr->offsets[victim];
+      l2_offsets[victim].store(0u, std::memory_order_release);
+      l2_hdr->offsets[victim] = 0u;
+      l2_hdr->sizes[victim] = 0u;
+      if (l2_hdr->entry_count > 0u) --l2_hdr->entry_count;
+      if (mirrored >= n) mirrored -= n;
+      // Flush header before overwriting reuse_off so power loss never leaves a dangling pointer.
+      (void)flush_l2_header_locked(false);
+    }
+    // Reader fence (l2_mu not held -> matches mu -> l2_mu lock order; zero deadlock risk).
+    {
+      std::lock_guard<std::mutex> reader_fence(mu);
+    }
+    if (!pwrite_all(l2.fd, data, n, reuse_off)) return false;
+    l2_ref_bit[size_t(key)].store(1u, std::memory_order_relaxed);
+    l2_offsets[size_t(key)].store(reuse_off, std::memory_order_release);
+    {
+      std::lock_guard lock(l2_mu);
+      l2_hdr->offsets[size_t(key)] = reuse_off;
+      l2_hdr->sizes[size_t(key)] = static_cast<uint32_t>(n);
+      ++l2_hdr->entry_count;
+      mirrored += n;
+      l2_written_bytes += n;
+      ++l2_evictions;
+      l2_pending[size_t(key)] = false;
+      if (++dirty_since_flush >= 32u) {
+        if (flush_l2_header_locked(false)) dirty_since_flush = 0u;
+      }
+    }
+    return true;
+  }
+  void enqueue_slot_promotion(int key, size_t slot, bool is_miss) {
+    if (key < 0 || size_t(key) >= kL2KeyCount || l2.fd < 0 || !l2_write_allowed) return;
+    if (l2_offsets[size_t(key)].load(std::memory_order_acquire) != 0u) return;
+    const auto& l = layout.layers[key / 256];
+    const auto& b = buckets[l.bucket_id];
+    const size_t total = static_cast<size_t>(l.total_exp_bytes);
+    {
+      std::lock_guard lock(l2_mu);
+      if (l2_pending[size_t(key)]) return;
+      if (promo_queued_bytes + total > (128ull << 20)) {
+        if (is_miss && !deferred_queued[size_t(key)]) {
+          deferred_queued[size_t(key)] = true;
+          deferred_miss_q.push_back(key);
+          l2_cv.notify_one();
+        }
+        return;
+      }
+      l2_pending[size_t(key)] = true;
+      promo_queued_bytes += total;
+    }
+    PromoItem item;
+    item.key = key;
+    item.size = total;
+    item.payload.reset(new uint8_t[total]);
+    uint8_t* dst = item.payload.get();
+    size_t i = 0;
+    for (uint64_t sz : {l.gate_exp_bytes, l.up_exp_bytes, l.down_exp_bytes}) {
+      memcpy(dst, static_cast<const uint8_t*>(b.buffers[i++].contents) + sz * slot, sz);
+      dst += sz;
+    }
+    {
+      std::lock_guard lock(l2_mu);
+      promo_q.push_back(std::move(item));
+    }
+    l2_cv.notify_one();
+  }
+  void run_l2_worker() {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    std::vector<uint8_t> bg_buf;
+    uint32_t dirty = 0u;
+    constexpr int64_t kIdleQuietNs = 250'000'000LL;
+    while (true) {
+      PromoItem promo;
+      bool has_promo = false;
+      int deferred_key = -1;
+      Key bg_key{0, 0};
+      bool has_bg = false;
+      {
+        std::unique_lock lock(l2_mu);
+        l2_cv.wait(lock, [&] {
+          return !promo_q.empty() || !deferred_miss_q.empty() || bg_cursor < bg_queue.size() ||
+                 stop.load(std::memory_order_relaxed);
+        });
+        const bool stopping = stop.load(std::memory_order_relaxed);
+        if (!stopping && l2_write_policy == L2WritePolicy::IDLE_GATED) {
+          const int64_t last = last_trap_ns.load(std::memory_order_relaxed);
+          if (active_traps.load(std::memory_order_relaxed) > 0u ||
+              (last > 0 && mono_ns() - last < kIdleQuietNs)) {
+            l2_cv.wait_for(lock, std::chrono::milliseconds(50),
+                           [&] { return stop.load(std::memory_order_relaxed); });
+            continue;
+          }
+        }
+        if (!promo_q.empty()) {
+          promo = std::move(promo_q.front());
+          promo_q.pop_front();
+          promo_queued_bytes -= promo.size;
+          has_promo = true;
+        } else if (!deferred_miss_q.empty() && !stopping) {
+          deferred_key = deferred_miss_q.front();
+          deferred_miss_q.pop_front();
+        } else if (bg_cursor < bg_queue.size() && (!stopping || l2_wait_prefill)) {
+          bg_key = bg_queue[bg_cursor++];
+          has_bg = true;
+        } else if (stopping) {
+          break;
+        }
+      }
+      if (has_promo) {
+        (void)write_l2_payload(promo.key, promo.payload.get(), promo.size, dirty, true);
+        {
+          std::lock_guard lock(l2_mu);
+          l2_pending[size_t(promo.key)] = false;
+        }
+        continue;
+      }
+      if (deferred_key >= 0 || has_bg) {
+        const int key = (deferred_key >= 0) ? deferred_key : static_cast<int>(bg_key.first * 256u + bg_key.second);
+        const uint32_t l_idx = static_cast<uint32_t>(key / 256);
+        const uint32_t e_idx = static_cast<uint32_t>(key % 256);
+        if (l2_offsets[size_t(key)].load(std::memory_order_relaxed) != 0u) {
+          if (deferred_key >= 0) {
+            std::lock_guard lock(l2_mu);
+            deferred_queued[size_t(key)] = false;
+          }
+          continue;
+        }
+        const auto& l = layout.layers[l_idx];
+        const size_t total = static_cast<size_t>(l.total_exp_bytes);
+        if (has_bg && l2_hdr->data_end + ((total + 4095ull) & ~4095ull) > l2_cap_bytes) {
+          std::lock_guard lock(l2_mu);
+          bg_cursor = bg_queue.size();
+          continue;
+        }
+        bg_buf.resize(total);
+        uint8_t* dst = bg_buf.data();
+        bool ok = true;
+        for (auto [base, size] :
+             {std::pair{l.gate_file_off, l.gate_exp_bytes}, std::pair{l.up_file_off, l.up_exp_bytes},
+              std::pair{l.down_file_off, l.down_exp_bytes}}) {
+          if (!read_all(source.fd, dst, size, base + e_idx * size)) {
+            ok = false;
+            break;
+          }
+          dst += size;
+        }
+        if (ok) {
+          (void)write_l2_payload(key, bg_buf.data(), total, dirty, deferred_key >= 0);
+        }
+        if (deferred_key >= 0) {
+          std::lock_guard lock(l2_mu);
+          deferred_queued[size_t(key)] = false;
+        }
+      }
+    }
+    std::lock_guard lock(l2_mu);
+    if (dirty > 0u) {
+      (void)flush_l2_header_locked(true);
+    } else if (l2_written_bytes > 0u && l2.fd >= 0) {
+      (void)fsync(l2.fd);
+    }
+  }
+  bool open_or_create_l2() {
+    if (env("MAKO_L2_CACHE") == "0" || env("MAKO_L2_CACHE_DIR") == "off") return false;
+    const bool explicit_dir = !env("MAKO_L2_CACHE_DIR").empty();
+    if (!layout.is_external_volume && !explicit_dir) return false;
+    l2_path = resolve_l2_cache_path(layout.model_fingerprint);
+    if (l2_path.empty()) return false;
+    l2_dir = fs::path(l2_path).parent_path().string();
+    if (!is_local_internal_dir(l2_dir)) return false;
+
+    std::error_code ec;
+    const uint64_t avail = fs::space(l2_dir, ec).available;
+    if (ec) return false;
+    double max_gib = 8.0;
+    auto cap_env = env("MAKO_L2_MAX_GIB");
+    if (!cap_env.empty()) {
+      char* end = nullptr;
+      double v = std::strtod(cap_env.c_str(), &end);
+      if (end != cap_env.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.001 && v <= 32.0) max_gib = v;
+    }
+    uint64_t desired_cap = std::min<uint64_t>(uint64_t(max_gib * double(GiB)),
+                                              layout.routed_expert_bytes + kL2DataOffset + 4096ull * kL2KeyCount);
+    l2_wait_prefill = (env("MAKO_L2_WAIT_PREFILL") == "1");
+    l2_write_policy = (env("MAKO_L2_WRITE_POLICY") == "eager") ? L2WritePolicy::EAGER : L2WritePolicy::IDLE_GATED;
+    l2_hdr = std::make_unique<L2HeaderV1>();
+
+    auto validate_header = [&](const L2HeaderV1& h, uint64_t file_size, uint64_t& out_mirrored) -> bool {
+      if (h.magic != kL2Magic || h.version != kL2Version || h.fingerprint != layout.model_fingerprint ||
+          h.source_file_size != layout.file_size || h.n_trunk_layers != layout.n_trunk_layers ||
+          h.data_end < kL2DataOffset || h.data_end > file_size || h.header_checksum != h.hash())
+        return false;
+      uint64_t sum = 0u;
+      uint32_t cnt = 0u;
+      for (size_t key = 0; key < kL2KeyCount; ++key) {
+        if (h.offsets[key] == 0u) continue;
+        uint32_t l_idx = static_cast<uint32_t>(key / 256u);
+        uint32_t e_idx = static_cast<uint32_t>(key % 256u);
+        if (l_idx >= layout.n_trunk_layers || e_idx >= layout.layers[l_idx].n_experts) return false;
+        const uint64_t expected_sz = layout.layers[l_idx].total_exp_bytes;
+        if (h.offsets[key] < kL2DataOffset || h.sizes[key] != expected_sz ||
+            h.offsets[key] > h.data_end || expected_sz > h.data_end - h.offsets[key])
+          return false;
+        sum += expected_sz;
+        ++cnt;
+      }
+      if (cnt != h.entry_count) return false;
+      out_mirrored = sum;
+      return true;
+    };
+
+    // 1. Try opening an existing persistent L2 cache file.
+    int fd = open(l2_path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+      fcntl(fd, F_NOCACHE, 1);
+      struct stat st{};
+      auto loaded = std::make_unique<L2HeaderV1>();
+      uint64_t sum = 0u;
+      if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && uint64_t(st.st_size) >= kL2DataOffset &&
+          read_all(fd, loaded.get(), sizeof(L2HeaderV1), 0u) &&
+          validate_header(*loaded, uint64_t(st.st_size), sum)) {
+        l2.fd = fd;
+        l2_hdr = std::move(loaded);
+        for (size_t key = 0; key < kL2KeyCount; ++key) {
+          l2_offsets[key].store(l2_hdr->offsets[key], std::memory_order_relaxed);
+          l2_ref_bit[key].store(l2_hdr->offsets[key] != 0u ? 1u : 0u, std::memory_order_relaxed);
+        }
+        mirrored = sum;
+        if (avail >= 20ull * GiB) {
+          l2_write_allowed = true;
+          l2_cap_bytes = std::min(desired_cap, l2_hdr->data_end + (avail - 20ull * GiB));
+        } else {
+          l2_write_allowed = false;
+          l2_cap_bytes = l2_hdr->data_end;
+        }
+        return true;
+      }
+      // Corrupted or mismatched header: reject and unlink cleanly.
+      close(fd);
+      unlink(l2_path.c_str());
+    }
+
+    // 2. Create fresh persistent L2 cache if disk headroom >= 20 GiB.
+    if (avail < 20ull * GiB) return false;
+    fd = open(l2_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    if (fchmod(fd, 0600) != 0) {
+      close(fd);
+      unlink(l2_path.c_str());
+      return false;
+    }
+    fcntl(fd, F_NOCACHE, 1);
+    *l2_hdr = L2HeaderV1{};
+    l2_hdr->fingerprint = layout.model_fingerprint;
+    l2_hdr->source_file_size = layout.file_size;
+    l2_hdr->n_trunk_layers = layout.n_trunk_layers;
+    l2_hdr->data_end = kL2DataOffset;
+    l2_hdr->header_checksum = l2_hdr->hash();
+    if (!pwrite_all(fd, l2_hdr.get(), sizeof(L2HeaderV1), 0u)) {
+      close(fd);
+      unlink(l2_path.c_str());
+      return false;
+    }
+    (void)fsync(fd);
+    l2.fd = fd;
+    l2_write_allowed = true;
+    l2_cap_bytes = std::min(desired_cap, kL2DataOffset + (avail - 20ull * GiB));
+    return true;
+  }
+  bool fetch(int key, size_t slot, bool& hit_l2) {
+    hit_l2 = false;
     auto& l = layout.layers[key / 256];
     auto& b = buckets[l.bucket_id];
-    uint64_t off = 0;
-    bool cached = false;
-    {
-      std::lock_guard lock(mirror_mu);
-      auto it = offsets.find(key);
-      if (it != offsets.end()) {
-        cached = true;
-        off = it->second;
+    const uint64_t l2_off =
+        (l2.fd >= 0 && key >= 0 && size_t(key) < kL2KeyCount)
+            ? l2_offsets[size_t(key)].load(std::memory_order_acquire)
+            : 0u;
+    if (l2_off != 0u) {
+      iovec iov[3] = {
+          {static_cast<uint8_t*>(b.buffers[0].contents) + l.gate_exp_bytes * slot,
+           static_cast<size_t>(l.gate_exp_bytes)},
+          {static_cast<uint8_t*>(b.buffers[1].contents) + l.up_exp_bytes * slot,
+           static_cast<size_t>(l.up_exp_bytes)},
+          {static_cast<uint8_t*>(b.buffers[2].contents) + l.down_exp_bytes * slot,
+           static_cast<size_t>(l.down_exp_bytes)},
+      };
+      if (preadv_all(l2.fd, iov, 3, l2_off)) {
+        l2_ref_bit[size_t(key)].store(1u, std::memory_order_relaxed);
+        hit_l2 = true;
+        return true;
       }
     }
     size_t i = 0;
@@ -841,10 +1324,7 @@ struct ExpertCacheManager::Impl {
          {std::pair{l.gate_file_off, l.gate_exp_bytes}, std::pair{l.up_file_off, l.up_exp_bytes},
           std::pair{l.down_file_off, l.down_exp_bytes}}) {
       auto dst = static_cast<uint8_t*>(b.buffers[i++].contents) + size * slot;
-      if (!(cached && read_all(mirror.fd, dst, size, off)) &&
-          !read_all(source.fd, dst, size, base + (key % 256) * size))
-        return false;
-      off += size;
+      if (!read_all(source.fd, dst, size, base + (key % 256) * size)) return false;
     }
     return true;
   }
@@ -855,6 +1335,7 @@ struct ExpertCacheManager::Impl {
     auto& b = buckets[l.bucket_id];
     std::array<bool, 256> seen{};
     std::array<std::pair<int, size_t>, 64> jobs{};
+    std::array<uint8_t, 64> job_hit_l2{};
     size_t misses = 0, hits = 0;
     for (uint32_t i = 0; i < n; ++i)
       if (ids[i] >= l.n_experts) return fail(err, "Expert ID out of range");
@@ -877,6 +1358,8 @@ struct ExpertCacheManager::Impl {
       auto j = b.victim(policy == CachePolicy::TWO_Q);
       auto& s = b.slots[j];
       if (s.key >= 0) {
+        // Exclusive victim promotion: copy evicted L1 expert into L2 asynchronously (zero L3 reads).
+        enqueue_slot_promotion(s.key, j, false);
         map[s.key] = -1;
         stats.resident_bytes -= l.total_exp_bytes;
       }
@@ -884,11 +1367,26 @@ struct ExpertCacheManager::Impl {
       jobs[i].second = j;
     }
     if (misses) {
+      struct TrapScope {
+        std::atomic<uint32_t>& active;
+        std::atomic<int64_t>& last_ns;
+        TrapScope(std::atomic<uint32_t>& a, std::atomic<int64_t>& t) : active(a), last_ns(t) {
+          active.fetch_add(1u, std::memory_order_relaxed);
+          last_ns.store(mono_ns(), std::memory_order_relaxed);
+        }
+        ~TrapScope() {
+          last_ns.store(mono_ns(), std::memory_order_relaxed);
+          active.fetch_sub(1u, std::memory_order_relaxed);
+        }
+      } trap_scope(active_traps, last_trap_ns);
       auto start = std::chrono::steady_clock::now();
       std::atomic<bool> success{true};
       auto run = [&](size_t i) {
-        for (; i < misses; i += 8)
-          if (!fetch(jobs[i].first, jobs[i].second)) success = false;
+        for (; i < misses; i += 8) {
+          bool hit_l2 = false;
+          if (!fetch(jobs[i].first, jobs[i].second, hit_l2)) success = false;
+          else job_hit_l2[i] = hit_l2 ? 1u : 0u;
+        }
       };
       dispatch_apply(std::min<size_t>(8, misses), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                      ^(size_t i) {
@@ -904,6 +1402,14 @@ struct ExpertCacheManager::Impl {
         auto [key, j] = jobs[i];
         map[key] = j;
         b.slots[j].key = key;
+        if (job_hit_l2[i]) {
+          ++stats.l2_nvme_hits;
+          stats.l2_nvme_read_bytes += l.total_exp_bytes;
+        } else {
+          stats.l3_external_read_bytes += l.total_exp_bytes;
+          // Exclusive miss promotion: persist newly fetched L3 expert to L2 NVMe asynchronously.
+          enqueue_slot_promotion(key, j, true);
+        }
       }
       stats.resident_bytes += l.total_exp_bytes * misses;
       stats.ssd_read_bytes += l.total_exp_bytes * misses;
@@ -914,35 +1420,6 @@ struct ExpertCacheManager::Impl {
     stats.expert_misses += misses;
     for (uint32_t i = 0; i < n; ++i) b.slots[map[layer * 256 + ids[i]]].pinned = false;
     return true;
-  }
-  void copy_hot(const std::vector<Key>& keys) {
-    std::vector<uint8_t> buf(1 << 20);
-    uint64_t cursor = 0;
-    for (auto [layer, e] : keys) {
-      auto& l = layout.layers[layer];
-      if (l.total_exp_bytes > 4 * GiB - cursor) continue;
-      auto start = cursor;
-      for (auto [base, size] :
-           {std::pair{l.gate_file_off, l.gate_exp_bytes}, std::pair{l.up_file_off, l.up_exp_bytes},
-            std::pair{l.down_file_off, l.down_exp_bytes}}) {
-        for (uint64_t i = 0; i < size;) {
-          auto n = std::min<uint64_t>(size - i, buf.size());
-          if (stop || !read_all(source.fd, buf.data(), n, base + e * size + i)) return;
-          size_t done = 0;
-          while (done < n) {
-            auto w = pwrite(mirror.fd, buf.data() + done, n - done, cursor + done);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) return;
-            done += w;
-          }
-          i += n;
-          cursor += n;
-        }
-      }
-      std::lock_guard lock(mirror_mu);
-      offsets[layer * 256 + e] = start;
-      mirrored = cursor;
-    }
   }
 };
 ExpertCacheManager::ExpertCacheManager() = default;
@@ -999,20 +1476,53 @@ bool ExpertCacheManager::init(void* device, const std::string& path, const Exper
   if (!p->table) return fail(err, "Metal slot table allocation failed");
   p->map = static_cast<int32_t*>(p->table.contents);
   std::fill_n(p->map, 40 * 256, -1);
+  // Open persistent exclusive L2 NVMe cache (if model is on external volume or override dir is set)
+  // before L1 warmup so warmup can also benefit from already-persisted L2 entries.
+  (void)p->open_or_create_l2();
   p->buckets.resize(a.buckets.size());
   auto minimum = minimum_pool(a);
   double fraction =
       minimum >= a.routed_expert_bytes
           ? 1.
           : double(std::min(budget, a.routed_expert_bytes) - minimum) / (a.routed_expert_bytes - minimum);
+  // Cap synchronous L3 external-storage warmup at init() so cold Dynamic Flash-MoE boot on an
+  // external USB SSD never stalls for minutes issuing tens of thousands of random F_NOCACHE preads.
+  // L2 internal-NVMe hits always warm with zero cap; remaining L1 slots stay empty ({key = -1})
+  // and fault on demand into empty slots first.
+  uint64_t ext_warm_limit_bytes = UINT64_MAX;
+  if (a.is_external_volume) {
+    double mib = 128.0;
+    auto wenv = env("MAKO_EXTERNAL_WARM_MIB");
+    if (!wenv.empty()) {
+      char* end = nullptr;
+      double v = std::strtod(wenv.c_str(), &end);
+      if (end != wenv.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.0) mib = v;
+    }
+    ext_warm_limit_bytes = static_cast<uint64_t>(mib * double(1ull << 20));
+  }
+  std::vector<uint32_t> bucket_counts(a.buckets.size(), 0u);
+  uint64_t total_planned_cap = 0;
   for (auto& b : a.buckets) {
     auto idb = b.bucket_id;
     auto min = minimum_slots(a, idb);
     if (!min || idb >= a.buckets.size() || min > b.total_logical_experts) return fail(err, "Invalid bucket");
     uint32_t count = min + uint32_t(fraction * (b.total_logical_experts - min));
+    bucket_counts[idb] = count;
+    total_planned_cap += count * b.total_exp_bytes;
+  }
+  uint64_t total_resident_bytes = 0;
+  for (auto& b : a.buckets) {
+    auto idb = b.bucket_id;
+    uint32_t count = bucket_counts[idb];
     if (!p->buckets[idb].allocate(p->device, b, count))
       return fail(err, "Metal expert buffer allocation failed");
-    p->stats.capacity_bytes += count * b.total_exp_bytes;
+    const uint64_t bucket_cap_bytes = count * b.total_exp_bytes;
+    p->stats.capacity_bytes += bucket_cap_bytes;
+    const uint64_t bucket_ext_limit =
+        (ext_warm_limit_bytes == UINT64_MAX)
+            ? UINT64_MAX
+            : uint64_t(std::ceil(double(ext_warm_limit_bytes) * double(bucket_cap_bytes) /
+                                 double(std::max<uint64_t>(1u, total_planned_cap))));
     std::vector<Key> keys;
     if (profile && profile->model_fingerprint() == a.model_fingerprint) {
       if (use_two_q) {
@@ -1037,41 +1547,100 @@ bool ExpertCacheManager::init(void* device, const std::string& path, const Exper
           keys.emplace_back(l.layer_idx, e);
       }
     if (keys.size() != count) return fail(err, "Incomplete expert bucket");
-    const size_t prot_n = use_two_q ? std::min(hot_count, p->buckets[idb].max_protected()) : 0u;
-    p->buckets[idb].protected_count = prot_n;
-    if (use_two_q) p->tick = std::max<uint64_t>(p->tick, prot_n + 4);
-    // Fill each slot exactly once, without charging warmup to inference hit rates.
-    auto& slots = p->buckets[idb].slots;
-    std::atomic<bool> ok{true};
-    auto warm = [&](size_t i) {
-      for (; i < count && ok; i += 8) {
-        auto [l, e] = keys[i];
-        int key = l * 256 + e;
-        if (!p->fetch(key, i)) {
-          ok = false;
-          break;
-        }
-        p->map[key] = i;
-        if (!use_two_q) {
-          slots[i] = {key, 0, uint16_t(profile && profile->hits(l, e) ? 4u : 1u), 0, false};
-        } else if (i < prot_n) {
-          uint16_t f = uint16_t(2 + (3 * (prot_n - 1 - i)) / std::max<size_t>(1, prot_n));
-          slots[i] = {key, 1, f, uint64_t(2 + prot_n - i), false};
-        } else if (i < hot_count) {
-          slots[i] = {key, 0, 1, 1, false};
-        } else {
-          slots[i] = {key, 0, 0, 0, false};
-        }
-      }
+
+    struct WarmJob {
+      uint32_t slot = 0;
+      Key k{0, 0};
+      uint8_t tier = 0;
+      uint16_t freq = 0;
+      uint64_t last = 0;
     };
-    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-      warm(i);
-    });
-    if (!ok) return fail(err, "Expert warmup read failed");
+    const size_t max_prot = p->buckets[idb].max_protected();
+    const size_t target_prot = use_two_q ? std::min(hot_count, max_prot) : 0u;
+    std::vector<WarmJob> warm_plan;
+    warm_plan.reserve(count);
+    size_t prot_assigned = 0;
+    uint64_t bucket_ext_planned = 0;
+    for (size_t idx = 0; idx < count; ++idx) {
+      auto [l, e] = keys[idx];
+      const int key = int(l * 256u + e);
+      const bool in_l2 =
+          (p->l2.fd >= 0 && key >= 0 && size_t(key) < kL2KeyCount &&
+           p->l2_offsets[size_t(key)].load(std::memory_order_relaxed) != 0u);
+      if (!in_l2) {
+        if (bucket_ext_limit != UINT64_MAX && bucket_ext_planned + b.total_exp_bytes > bucket_ext_limit) {
+          continue;
+        }
+        bucket_ext_planned += b.total_exp_bytes;
+      }
+      WarmJob job;
+      job.slot = static_cast<uint32_t>(warm_plan.size());
+      job.k = {l, e};
+      if (!use_two_q) {
+        job.tier = 0;
+        job.freq = uint16_t(profile && profile->hits(l, e) ? 4u : 1u);
+        job.last = 0;
+      } else if (idx < target_prot && prot_assigned < max_prot) {
+        job.tier = 1;
+        job.freq = uint16_t(2 + (3 * (target_prot - 1 - idx)) / std::max<size_t>(1, target_prot));
+        job.last = uint64_t(2 + target_prot - idx);
+        ++prot_assigned;
+      } else if (idx < hot_count) {
+        job.tier = 0;
+        job.freq = 1;
+        job.last = 1;
+      } else {
+        job.tier = 0;
+        job.freq = 0;
+        job.last = 0;
+      }
+      warm_plan.push_back(job);
+    }
+    p->buckets[idb].protected_count = prot_assigned;
+    p->buckets[idb].prob_hand = warm_plan.size() % count;
+    if (use_two_q) p->tick = std::max<uint64_t>(p->tick, prot_assigned + 4);
+    // Fill each planned slot exactly once, without charging warmup to inference hit rates.
+    auto& slots = p->buckets[idb].slots;
+    if (!warm_plan.empty()) {
+      std::atomic<bool> ok{true};
+      const size_t n_warm = warm_plan.size();
+      auto warm = [&](size_t i) {
+        for (; i < n_warm && ok; i += 8) {
+          const auto& job = warm_plan[i];
+          const int key = int(job.k.first * 256u + job.k.second);
+          bool hit_l2 = false;
+          if (!p->fetch(key, job.slot, hit_l2)) {
+            ok = false;
+            break;
+          }
+          p->map[key] = int32_t(job.slot);
+          slots[job.slot] = {key, job.tier, job.freq, job.last, false};
+        }
+      };
+      dispatch_apply(std::min<size_t>(8, n_warm), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     ^(size_t i) {
+                       warm(i);
+                     });
+      if (!ok) return fail(err, "Expert warmup read failed");
+      total_resident_bytes += n_warm * b.total_exp_bytes;
+    }
   }
   p->stats.active = true;
-  p->stats.resident_bytes = p->stats.capacity_bytes;
-  p->stats.ssd_read_bytes = p->stats.resident_bytes;
+  p->stats.resident_bytes = total_resident_bytes;
+  p->stats.ssd_read_bytes = total_resident_bytes;
+  if (p->l2.fd >= 0 && p->l2_write_allowed) {
+    try {
+      auto* raw_p = p.get();
+      p->l2_worker = std::thread([raw_p] {
+        try {
+          raw_p->run_l2_worker();
+        } catch (const std::bad_alloc&) {
+        }
+      });
+    } catch (const std::system_error&) {
+      p->l2_write_allowed = false;
+    }
+  }
   impl_ = std::move(p);
   return true;
 }
@@ -1093,7 +1662,7 @@ void ExpertCacheManager::record_hit_window(uint32_t first_layer, uint32_t end_la
   std::lock_guard lock(impl_->mu);
   end_layer = std::min(end_layer, impl_->layout.n_trunk_layers);
   if (first_layer >= end_layer) return;
-  const uint32_t slots_per_layer = std::min<uint32_t>(batch_size, 8u) * 8u;
+  const uint32_t slots_per_layer = std::min<uint32_t>(batch_size, kMaxExpertObsBatch) * 8u;
   if (!step_obs || !slots_per_layer) {
     impl_->stats.layer_hits += (end_layer - first_layer);
     return;
@@ -1103,7 +1672,7 @@ void ExpertCacheManager::record_hit_window(uint32_t first_layer, uint32_t end_la
     uint32_t seen[8] = {};
     const auto& lay = impl_->layout.layers[l];
     auto& b = impl_->buckets[lay.bucket_id];
-    const auto* row = step_obs + size_t(l) * 64u;
+    const auto* row = step_obs + size_t(l) * (kMaxExpertObsBatch * 8u);
     for (uint32_t i = 0; i < slots_per_layer; ++i) {
       uint32_t e = row[i].logical_eid;
       if (e >= lay.n_experts) continue;
@@ -1122,9 +1691,11 @@ void ExpertCacheManager::record_hit_window(uint32_t first_layer, uint32_t end_la
 }
 ExpertCacheStats ExpertCacheManager::stats() const {
   if (!impl_) return {};
-  std::scoped_lock lock(impl_->mu, impl_->mirror_mu);
+  std::scoped_lock lock(impl_->mu, impl_->l2_mu);
   auto s = impl_->stats;
   s.nvme_mirror_bytes = impl_->mirrored;
+  s.l2_written_bytes = impl_->l2_written_bytes;
+  s.l2_evictions = impl_->l2_evictions;
   return s;
 }
 uint64_t ExpertCacheManager::trim_under_pressure(double fraction) {
@@ -1178,46 +1749,53 @@ uint64_t ExpertCacheManager::trim_under_pressure(double fraction) {
   return before - p.stats.capacity_bytes;
 }
 void ExpertCacheManager::maybe_mirror_hot_experts_to_nvme(const ExpertProfile& profile) {
-  if (!impl_ || !impl_->layout.is_external_volume || profile.observed_tokens() < 2048) return;
+  if (!impl_) return;
   auto& p = *impl_;
-  std::lock_guard lock(p.mu);
-  if (p.worker.joinable()) return;
-  auto home = env("HOME");
+  if (p.l2.fd < 0 || !p.l2_write_allowed || !p.l2_worker.joinable()) return;
+  if (env("MAKO_L2_PREFILL") == "0") return;
+  const bool force_prefill = (env("MAKO_L2_PREFILL") == "1" || !env("MAKO_L2_CACHE_DIR").empty());
+  if (!force_prefill && profile.observed_tokens() < 2048u) return;
   std::error_code ec;
-  if (home.empty() || fs::space(home, ec).available <= 28 * GiB || ec) return;
-  struct statfs volume{};
-  if (statfs(home.c_str(), &volume) || !(volume.f_flags & MNT_LOCAL) ||
-      std::string_view(volume.f_mntonname).starts_with("/Volumes/"))
-    return;
-  std::vector<Key> keys;
-  for (auto& b : p.layout.buckets) {
-    auto hot = profile.top_hot_experts_for_bucket(p.layout, b.bucket_id, b.total_logical_experts);
-    keys.insert(keys.end(), hot.begin(), hot.end());
+  if (fs::space(p.l2_dir, ec).available <= 28ull * GiB || ec) return;
+
+  // Snapshot L1 resident keys so background L2 fill is strictly EXCLUSIVE (non-L1, non-L2).
+  std::array<bool, kL2KeyCount> in_l1{};
+  {
+    std::lock_guard lock(p.mu);
+    for (size_t k = 0; k < kL2KeyCount; ++k) in_l1[k] = (p.map[k] >= 0);
   }
-  if (keys.empty()) return;
-  std::stable_sort(keys.begin(), keys.end(), [&](Key x, Key y) {
-    return profile.hits(x.first, x.second) > profile.hits(y.first, y.second);
-  });
-  auto dir = private_dir(home + "/Library/Caches/Mako/hot_experts");
-  TempFile file;
-  if (dir.empty() || !file.create(dir + "/" + hex_id(p.layout.model_fingerprint))) return;
-  // Unlink immediately. The open fd keeps the mirror live until shutdown, and
-  // the OS reclaims its space even when the application exits unexpectedly.
-  if (unlink(file.path.c_str()) != 0) return;
-  file.path.clear();
-  p.mirror.fd = std::exchange(file.fd, -1);
-  fcntl(p.mirror.fd, F_NOCACHE, 1);
-  try {
-    p.worker = std::thread([&p, keys = std::move(keys)] {
-      try {
-        p.copy_hot(keys);
-      } catch (const std::bad_alloc&) {
+  std::vector<Key> warm_tail;
+  std::vector<Key> unseen_tail;
+  for (const auto& l : p.layout.layers) {
+    if (l.is_mtp) continue;
+    for (uint32_t e = 0; e < l.n_experts; ++e) {
+      size_t key = size_t(l.layer_idx) * 256u + e;
+      if (in_l1[key] || p.l2_offsets[key].load(std::memory_order_acquire) != 0u) continue;
+      if (profile.model_fingerprint() == p.layout.model_fingerprint && profile.hits(l.layer_idx, e) > 0u) {
+        warm_tail.emplace_back(l.layer_idx, e);
+      } else {
+        unseen_tail.emplace_back(l.layer_idx, e);
       }
-    });
-  } catch (const std::system_error&) {
-    close(p.mirror.fd);
-    p.mirror.fd = -1;
+    }
   }
+  std::stable_sort(warm_tail.begin(), warm_tail.end(), [&](Key x, Key y) {
+    return std::pair{profile.hits(x.first, x.second), profile.saliency(x.first, x.second)} >
+           std::pair{profile.hits(y.first, y.second), profile.saliency(y.first, y.second)};
+  });
+  std::vector<Key> ordered;
+  ordered.reserve(warm_tail.size() + unseen_tail.size());
+  ordered.insert(ordered.end(), warm_tail.begin(), warm_tail.end());
+  ordered.insert(ordered.end(), unseen_tail.begin(), unseen_tail.end());
+  if (ordered.empty()) return;
+
+  {
+    std::lock_guard lock(p.l2_mu);
+    if (p.bg_started) return;
+    p.bg_started = true;
+    p.bg_queue = std::move(ordered);
+    p.bg_cursor = 0u;
+  }
+  p.l2_cv.notify_one();
 }
 namespace {
 struct Header {

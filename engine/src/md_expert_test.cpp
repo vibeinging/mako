@@ -185,22 +185,210 @@ void test_cache(const GgufFile& g, ExpertModelLayout a, ExpertProfile& profile) 
     assert(contents<int32_t>(cache.slot_table_buf())[0 * 256 + promo] >= 0);
     verify_cache(cache, a, g);
   }
-  auto hot = std::make_unique<ExpertProfile>(profile);
-  uint32_t e = 79;
-  float v = 1;
-  for (int i = 0; i < 2048; ++i) hot->record_layer_token(0, &e, &v, 1, false);
-  cache.maybe_mirror_hot_experts_to_nvme(*hot);
-  if (fs::space(getenv("HOME")).available > (28ull << 30)) {
-    auto total = 16 * (a.buckets[0].total_exp_bytes + a.buckets[1].total_exp_bytes);
-    for (int i = 0; i < 500 && cache.stats().nvme_mirror_bytes < total; ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    assert(cache.stats().nvme_mirror_bytes == total);
-    std::iota(ids, ids + 64, 0);
-    assert(cache.ensure_layer_experts(2, ids, 64, err));
-    assert(cache.ensure_layer_experts(0, &e, 1, err));
-    verify_cache(cache, a, g);
-  }
   cache.shutdown();
+
+  // Persistent Exclusive L2 NVMe Cache tests:
+  // 1) MAKO_L2_CACHE=0 completely disables L2 read/write.
+  {
+    setenv("MAKO_L2_CACHE", "0", 1);
+    assert(cache.init(device, g.path(), a, min, &profile, err));
+    assert(cache.stats().nvme_mirror_bytes == 0 && cache.stats().l2_written_bytes == 0);
+    auto cur_map = contents<int32_t>(cache.slot_table_buf());
+    uint32_t miss_e = 0;
+    for (uint32_t cand = 0; cand < width; ++cand) {
+      if (cur_map[0 * 256 + cand] < 0) {
+        miss_e = cand;
+        break;
+      }
+    }
+    assert(cache.ensure_layer_experts(0, &miss_e, 1, err));
+    assert(cache.stats().l2_nvme_hits == 0 && cache.stats().l2_written_bytes == 0 &&
+           cache.stats().l3_external_read_bytes == a.layers[0].total_exp_bytes);
+    verify_cache(cache, a, g);
+    cache.shutdown();
+    unsetenv("MAKO_L2_CACHE");
+  }
+
+  if (fs::space(getenv("HOME")).available > (28ull << 30)) {
+    const std::string l2_promo_dir = std::string(getenv("HOME")) + "/l2_promo";
+    setenv("MAKO_L2_CACHE_DIR", l2_promo_dir.c_str(), 1);
+    setenv("MAKO_L2_PREFILL", "0", 1);
+
+    // 2) L3 miss + L1 victim promotion persists across restarts with zero redundant writes.
+    uint32_t miss_e = width;
+    {
+      assert(cache.init(device, g.path(), a, min, &profile, err));
+      assert(cache.stats().nvme_mirror_bytes == 0);
+      auto cur_map = contents<int32_t>(cache.slot_table_buf());
+      for (uint32_t cand = 0; cand < width; ++cand) {
+        if (cur_map[0 * 256 + cand] < 0) {
+          miss_e = cand;
+          break;
+        }
+      }
+      assert(miss_e < width);
+      assert(cache.ensure_layer_experts(0, &miss_e, 1, err));
+      assert(cache.stats().l2_nvme_hits == 0 &&
+             cache.stats().l3_external_read_bytes == a.layers[0].total_exp_bytes);
+      // Idle-gated default suppresses concurrent APFS pwrite during active trap window (< 250 ms).
+      assert(cache.stats().l2_written_bytes == 0);
+      verify_cache(cache, a, g);
+      cache.shutdown();  // drains promo_q and fsyncs L2HeaderV1
+    }
+    const std::string l2_file = resolve_l2_cache_path(a.model_fingerprint);
+    struct stat l2_st{};
+    assert(!stat(l2_file.c_str(), &l2_st) && (l2_st.st_mode & 0777) == 0600);
+
+    // Re-open fresh cache on the same L2 directory: verify zero rewrite and L2 preadv hit.
+    {
+      assert(cache.init(device, g.path(), a, min, &profile, err));
+      assert(cache.stats().nvme_mirror_bytes >= a.layers[0].total_exp_bytes);
+      assert(cache.stats().l2_written_bytes == 0);
+      assert(contents<int32_t>(cache.slot_table_buf())[0 * 256 + miss_e] < 0);
+      assert(cache.ensure_layer_experts(0, &miss_e, 1, err));
+      assert(cache.stats().l2_nvme_hits == 1 &&
+             cache.stats().l2_nvme_read_bytes == a.layers[0].total_exp_bytes &&
+             cache.stats().l3_external_read_bytes == 0);
+      verify_cache(cache, a, g);
+      cache.shutdown();
+    }
+
+    // 3) Corrupted L2 header is cleanly rejected and recreated empty.
+    {
+      std::fstream f(l2_file, std::ios::in | std::ios::out | std::ios::binary);
+      f.seekp(24);
+      char bad = 0x5A;
+      f.write(&bad, 1);
+    }
+    {
+      assert(cache.init(device, g.path(), a, min, &profile, err));
+      assert(cache.stats().nvme_mirror_bytes == 0 && cache.stats().l2_written_bytes == 0);
+      verify_cache(cache, a, g);
+      cache.shutdown();
+    }
+
+    // 4) Exclusive background non-L1 prefill populates 100% of non-L1 experts and 0 L1 duplicates.
+    const std::string l2_excl_dir = std::string(getenv("HOME")) + "/l2_excl";
+    setenv("MAKO_L2_CACHE_DIR", l2_excl_dir.c_str(), 1);
+    setenv("MAKO_L2_PREFILL", "1", 1);
+    setenv("MAKO_L2_WAIT_PREFILL", "1", 1);
+    {
+      assert(cache.init(device, g.path(), a, min, &profile, err));
+      auto hot = std::make_unique<ExpertProfile>(profile);
+      uint32_t e = 79;
+      float v = 1;
+      for (int i = 0; i < 2048; ++i) hot->record_layer_token(0, &e, &v, 1, false);
+      cache.maybe_mirror_hot_experts_to_nvme(*hot);
+      // Each bucket has 2 * 80 = 160 logical experts and 64 L1 slots -> exactly 96 non-L1 experts.
+      const uint64_t expected_non_l1 = 96ull * (a.buckets[0].total_exp_bytes + a.buckets[1].total_exp_bytes);
+      for (int i = 0; i < 500 && cache.stats().nvme_mirror_bytes < expected_non_l1; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      assert(cache.stats().nvme_mirror_bytes == expected_non_l1);
+      // Collect 32 non-L1 experts from layer 2 and verify all 32 are served from L2 with 0 L3 reads.
+      auto cur_map = contents<int32_t>(cache.slot_table_buf());
+      uint32_t non_l1[32]{};
+      uint32_t cnt = 0;
+      for (uint32_t cand = 0; cand < width && cnt < 32; ++cand) {
+        if (cur_map[2 * 256 + cand] < 0) non_l1[cnt++] = cand;
+      }
+      assert(cnt == 32);
+      assert(cache.ensure_layer_experts(2, non_l1, cnt, err));
+      assert(cache.stats().l2_nvme_hits == cnt && cache.stats().l3_external_read_bytes == 0);
+      verify_cache(cache, a, g);
+      cache.shutdown();
+    }
+
+    // 5) Clock slot recycling when L2 hits MAKO_L2_MAX_GIB cap: bounded file size, evictions > 0, bit-exact reload.
+    const std::string l2_evict_dir = std::string(getenv("HOME")) + "/l2_evict";
+    setenv("MAKO_L2_CACHE_DIR", l2_evict_dir.c_str(), 1);
+    setenv("MAKO_L2_PREFILL", "0", 1);
+    setenv("MAKO_L2_WRITE_POLICY", "eager", 1);
+    setenv("MAKO_L2_MAX_GIB", "0.001", 1);  // 1 MiB cap (~8 synthetic experts past 128 KiB header)
+    {
+      assert(cache.init(device, g.path(), a, min, &profile, err));
+      auto cur_map = contents<int32_t>(cache.slot_table_buf());
+      std::vector<uint32_t> layer0_misses;
+      for (uint32_t cand = 0; cand < width && layer0_misses.size() < 24; ++cand) {
+        if (cur_map[0 * 256 + cand] < 0) layer0_misses.push_back(cand);
+      }
+      assert(layer0_misses.size() >= 16);
+      for (uint32_t e : layer0_misses) {
+        assert(cache.ensure_layer_experts(0, &e, 1, err));
+      }
+      verify_cache(cache, a, g);
+      cache.shutdown();  // drains promo_q, runs Clock recycling, and fsyncs L2HeaderV1
+
+      const std::string evict_file = resolve_l2_cache_path(a.model_fingerprint);
+      struct stat ev_st{};
+      assert(!stat(evict_file.c_str(), &ev_st));
+      assert(uint64_t(ev_st.st_size) <= uint64_t(0.001 * double(1ull << 30)) + 4096ull);
+
+      // Re-open on same capped L2 file: header must pass validation and most recent promoted experts hit L2 bit-exactly.
+      assert(cache.init(device, g.path(), a, min, &profile, err));
+      assert(cache.stats().nvme_mirror_bytes > 0);
+      uint32_t last_promoted = layer0_misses.back();
+      if (contents<int32_t>(cache.slot_table_buf())[0 * 256 + last_promoted] < 0) {
+        assert(cache.ensure_layer_experts(0, &last_promoted, 1, err));
+        assert(cache.stats().l2_nvme_hits >= 1);
+      }
+      // Trigger additional misses in the re-opened session to verify live l2_evictions counter > 0.
+      for (uint32_t cand = 0; cand < width; ++cand) {
+        if (contents<int32_t>(cache.slot_table_buf())[0 * 256 + cand] < 0) {
+          assert(cache.ensure_layer_experts(0, &cand, 1, err));
+        }
+      }
+      for (int w = 0; w < 200 && cache.stats().l2_evictions == 0; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      const uint64_t evictions_pass1 = cache.stats().l2_evictions;
+      assert(evictions_pass1 > 0);
+      // Cycle layer0_misses again after Clock eviction to verify l2_pending was cleanly cleared
+      // (even if an expert was already cached or recycled) and experts can re-promote via Clock.
+      for (uint32_t e : layer0_misses) {
+        assert(cache.ensure_layer_experts(0, &e, 1, err));
+      }
+      for (int w = 0; w < 200 && cache.stats().l2_evictions <= evictions_pass1; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      assert(cache.stats().l2_evictions > evictions_pass1);
+      verify_cache(cache, a, g);
+      cache.shutdown();
+    }
+    unsetenv("MAKO_L2_CACHE_DIR");
+    unsetenv("MAKO_L2_PREFILL");
+    unsetenv("MAKO_L2_WAIT_PREFILL");
+    unsetenv("MAKO_L2_WRITE_POLICY");
+    unsetenv("MAKO_L2_MAX_GIB");
+  }
+
+  // 6) Bounded external-USB synchronous warmup (MAKO_EXTERNAL_WARM_MIB):
+  //    leaves uncached slots empty ({key = -1}), preserves hot Protected experts, fills empty slots
+  //    first on demand without evicting Protected slots, and trims cleanly under pressure.
+  {
+    setenv("MAKO_L2_CACHE", "0", 1);
+    setenv("MAKO_EXTERNAL_WARM_MIB", "1.0", 1);
+    assert(cache.init(device, g.path(), a, budget, &profile, err));
+    const uint64_t cap_limit = (1024ull << 10) + a.buckets[0].total_exp_bytes + a.buckets[1].total_exp_bytes;
+    assert(cache.stats().resident_bytes > 0 && cache.stats().resident_bytes <= cap_limit);
+    assert(cache.stats().resident_bytes < cache.stats().capacity_bytes);
+    // Both Bucket 0 (layers 0, 2) and Bucket 1 (layers 1, 3) receive proportional hot-expert warmup.
+    auto* smap = contents<int32_t>(cache.slot_table_buf());
+    assert(smap[0 * 256 + 72] >= 0 && smap[2 * 256 + 72] >= 0);
+    assert(smap[1 * 256 + 72] >= 0 && smap[3 * 256 + 72] >= 0);
+    verify_cache(cache, a, g);
+    // Demand-fault 8 cold experts into empty L1 slots without evicting Protected expert 72.
+    const uint64_t res_before = cache.stats().resident_bytes;
+    uint32_t cold_ids[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    assert(cache.ensure_layer_experts(0, cold_ids, 8, err));
+    assert(cache.stats().resident_bytes == res_before + 8ull * a.layers[0].total_exp_bytes);
+    assert(contents<int32_t>(cache.slot_table_buf())[0 * 256 + 72] >= 0);
+    verify_cache(cache, a, g);
+    assert(cache.trim_under_pressure(0.5) > 0);
+    verify_cache(cache, a, g);
+    cache.shutdown();
+    unsetenv("MAKO_EXTERNAL_WARM_MIB");
+    unsetenv("MAKO_L2_CACHE");
+  }
   reinterpret_cast<void (*)(void*, SEL)>(objc_msgSend)(device, sel_registerName("release"));
 }
 void verify_output(const GgufFile& g, const PrunePlan& plan, const std::string& path) {

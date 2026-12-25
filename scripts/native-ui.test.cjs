@@ -1,8 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const providers = require('../ui/providers.json');
-const nativeUI = require('../ui/native.js');
-const { formatNativeStats, formatWaitingStage } = require('../ui/chat.js');
+const providers = require('../pkg/makocore/providers.json');
+const nativeUI = require('../ui/app/native.js');
+const { formatNativeStats, formatWaitingStage } = require('../ui/app/chat.js');
 
 test('providers.json includes native-metal at the top of 本机服务', () => {
   const localPresets = providers.filter(p => p.group === '本机服务');
@@ -324,7 +324,7 @@ test('native controls scope suggestions to the profiled model and keep early acc
   const vm = require('node:vm');
   const fs = require('node:fs');
   const context = { window: {}, document: { addEventListener() {} } };
-  vm.runInNewContext(fs.readFileSync(require.resolve('../ui/native.js'), 'utf8'), context);
+  vm.runInNewContext(fs.readFileSync(require.resolve('../ui/app/native.js'), 'utf8'), context);
   const controls = context.window.MakoNative;
   const model = 'local"<test>';
   const status = {

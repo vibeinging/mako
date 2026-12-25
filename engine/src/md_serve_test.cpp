@@ -703,7 +703,8 @@ void test_autopilot_defaults_and_reload() {
     const auto* slim = c.json.get("slim");
     CHECK(cache && cache->get("active") && !cache->get("active")->as_bool(true), "inactive cache");
     for (auto key : {"capacity_bytes", "resident_bytes", "expert_hit_rate", "layer_hit_rate",
-                     "layer_traps", "ssd_read_bytes", "nvme_mirror_bytes", "io_wait_ms"}) {
+                     "layer_traps", "ssd_read_bytes", "nvme_mirror_bytes", "l2_nvme_hits",
+                     "l2_nvme_read_bytes", "l2_written_bytes", "l3_external_read_bytes", "io_wait_ms"}) {
       CHECK(cache->get(key) && cache->get(key)->is_number() && cache->get(key)->as_double() == 0, key);
     }
     CHECK(slim && slim->get("ready") && !slim->get("ready")->as_bool(true), "not ready");

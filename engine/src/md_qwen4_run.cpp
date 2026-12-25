@@ -27,14 +27,10 @@ int main(int argc, char** argv) {
   mdock::Qwen4LoadOptions opts;
 
   std::string calibration_file;
-  std::string eval_ppl_file;
-  std::string save_teacher_file;
-  std::string eval_kl_file;
   for (int i = has_model ? 2 : 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--force-dynamic-moe") opts.force_dynamic_moe = true;
-    else if (a == "--memory-mode" || a == "--memory-budget-gib" || a == "--calibrate" ||
-             a == "--eval-ppl" || a == "--save-teacher" || a == "--eval-kl") {
+    else if (a == "--memory-mode" || a == "--memory-budget-gib" || a == "--calibrate") {
       if (++i >= argc || !argv[i][0]) {
         std::fprintf(stderr, "Missing value for %s\n", a.c_str());
         return 2;
@@ -54,12 +50,6 @@ int main(int argc, char** argv) {
           return 2;
         }
         opts.memory_budget_bytes = static_cast<uint64_t>(bytes);
-      } else if (a == "--eval-ppl") {
-        eval_ppl_file = argv[i];
-      } else if (a == "--save-teacher") {
-        save_teacher_file = argv[i];
-      } else if (a == "--eval-kl") {
-        eval_kl_file = argv[i];
       } else {
         calibration_file = argv[i];
       }
@@ -97,11 +87,6 @@ int main(int argc, char** argv) {
     calibration.emplace_back(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
     opts.enable_mtp = opts.enable_dflash = false;
   }
-  if (!eval_ppl_file.empty()) {
-    opts.enable_expert_profile = false;
-    opts.enable_mtp = false;
-    opts.enable_dflash = false;
-  }
   auto engine = std::make_unique<mdock::Qwen4Engine>();
   std::string err;
   if (!engine->load(model, opts, err)) {
@@ -122,12 +107,20 @@ int main(int argc, char** argv) {
     ~CacheReport() {
       const auto c = engine.expert_cache_stats();
       if (!c.active) return;
-      std::fprintf(stderr, "Expert cache %.2f/%.2f GiB | expert hits %.2f%% | layer hits %.2f%% | "
-                   "traps %llu | SSD %.1f MiB | mirror %.1f MiB | I/O %.1f ms\n",
+      std::fprintf(stderr,
+                   "Expert cache %.2f/%.2f GiB | expert hits %.2f%% | layer hits %.2f%% | "
+                   "traps %llu | SSD %.1f MiB | mirror %.1f MiB | "
+                   "l2_hits %llu (%.1f%% of misses, %.1f MiB read, %.1f MiB wr) | l3_ext %.1f MiB | I/O %.1f ms\n",
                    c.resident_bytes / 1073741824.0, c.capacity_bytes / 1073741824.0,
                    c.expert_hit_rate() * 100, c.layer_hit_rate() * 100,
                    static_cast<unsigned long long>(c.layer_traps), c.ssd_read_bytes / 1048576.0,
-                   c.nvme_mirror_bytes / 1048576.0, c.io_wait_ms);
+                   c.nvme_mirror_bytes / 1048576.0,
+                   static_cast<unsigned long long>(c.l2_nvme_hits),
+                   c.l2_hit_rate_of_misses() * 100.0,
+                   c.l2_nvme_read_bytes / 1048576.0,
+                   c.l2_written_bytes / 1048576.0,
+                   c.l3_external_read_bytes / 1048576.0,
+                   c.io_wait_ms);
     }
   } report{*engine};
   if (!calibration.empty()) {
@@ -137,86 +130,6 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "Calibration complete, profile tokens=%llu\n",
                  static_cast<unsigned long long>(engine->expert_profile().observed_tokens()));
-    return 0;
-  }
-  if (!eval_ppl_file.empty()) {
-    std::ifstream input(eval_ppl_file);
-    if (!input || input.peek() == std::ifstream::traits_type::eof()) {
-      std::fprintf(stderr, "Cannot read eval corpus or file is empty\n");
-      return 2;
-    }
-    std::string raw_text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    const std::string sep = "\n===EVAL_DOC===\n";
-    std::vector<std::vector<int32_t>> docs;
-    const size_t max_chunk = (opts.max_seq_len > 6u) ? (opts.max_seq_len - 4u) : 64u;
-    size_t start = 0;
-    while (start <= raw_text.size()) {
-      size_t pos_sep = raw_text.find(sep, start);
-      std::string seg = (pos_sep == std::string::npos) ? raw_text.substr(start)
-                                                       : raw_text.substr(start, pos_sep - start);
-      auto ids = engine->tokenizer().encode(seg, false, true);
-      for (size_t off = 0; off + 1u < ids.size(); off += max_chunk) {
-        size_t len = std::min(max_chunk, ids.size() - off);
-        if (len >= 2u) {
-          docs.emplace_back(ids.begin() + static_cast<ptrdiff_t>(off),
-                            ids.begin() + static_cast<ptrdiff_t>(off + len));
-        }
-      }
-      if (pos_sep == std::string::npos) break;
-      start = pos_sep + sep.size();
-    }
-    if (docs.empty()) {
-      std::fprintf(stderr, "No valid evaluation documents (>= 2 tokens)\n");
-      return 2;
-    }
-
-    struct TeacherFileHeader {
-      uint32_t magic;
-      uint32_t version;
-      uint64_t n_docs;
-      uint64_t n_records;
-    };
-    std::vector<mdock::Qwen4TokenDistRecord> teacher_in;
-    if (!eval_kl_file.empty()) {
-      std::ifstream tf(eval_kl_file, std::ios::binary);
-      TeacherFileHeader hdr{};
-      if (!tf || !tf.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) ||
-          hdr.magic != 0x54444B4Du || hdr.version != 1u || hdr.n_records == 0u) {
-        std::fprintf(stderr, "Invalid teacher file: %s\n", eval_kl_file.c_str());
-        return 2;
-      }
-      teacher_in.resize(static_cast<size_t>(hdr.n_records));
-      if (!tf.read(reinterpret_cast<char*>(teacher_in.data()),
-                   static_cast<std::streamsize>(teacher_in.size() * sizeof(mdock::Qwen4TokenDistRecord)))) {
-        std::fprintf(stderr, "Truncated teacher file: %s\n", eval_kl_file.c_str());
-        return 2;
-      }
-    }
-    std::vector<mdock::Qwen4TokenDistRecord> records_out;
-    mdock::Qwen4EvalMetrics em;
-    if (!engine->evaluate_documents(docs,
-                                    eval_kl_file.empty() ? nullptr : &teacher_in,
-                                    save_teacher_file.empty() ? nullptr : &records_out,
-                                    em, err)) {
-      std::fprintf(stderr, "Evaluation failed: %s\n", err.c_str());
-      return 1;
-    }
-    if (!save_teacher_file.empty()) {
-      std::ofstream tf(save_teacher_file, std::ios::binary | std::ios::trunc);
-      TeacherFileHeader hdr{0x54444B4Du, 1u, em.total_docs, static_cast<uint64_t>(records_out.size())};
-      if (!tf || !tf.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr)) ||
-          !tf.write(reinterpret_cast<const char*>(records_out.data()),
-                    static_cast<std::streamsize>(records_out.size() * sizeof(mdock::Qwen4TokenDistRecord)))) {
-        std::fprintf(stderr, "Cannot write teacher file: %s\n", save_teacher_file.c_str());
-        return 1;
-      }
-    }
-    std::printf("EVAL_METRICS docs=%llu tokens=%llu nll=%.6f ppl=%.4f top1_acc=%.4f has_teacher=%d "
-                "kl=%.6f kl_se=%.6f kl_p95=%.6f delta_nll=%.6f top1_agree=%.4f ms=%.1f\n",
-                static_cast<unsigned long long>(em.total_docs),
-                static_cast<unsigned long long>(em.predicted_tokens),
-                em.mean_nll, em.ppl, em.top1_target_acc, em.has_teacher ? 1 : 0,
-                em.mean_kl, em.se_kl, em.p95_kl, em.delta_nll, em.top1_teacher_agree, em.eval_ms);
     return 0;
   }
 
@@ -245,8 +158,8 @@ int main(int argc, char** argv) {
   }
 
   if (compare_dflash) {
-    if (!engine->stats().dflash_enabled) {
-      std::fprintf(stderr, "ERROR: --compare-dflash requires DFlash2 drafter to be loaded (dflash=off).\n");
+    if (!engine->stats().dflash_enabled && !engine->stats().mtp_enabled) {
+      std::fprintf(stderr, "ERROR: --compare-dflash requires speculative decoding (dflash or mtp).\n");
       return 1;
     }
     std::fprintf(stderr, "\n=== Compare DFlash2 vs Baseline M=1 Greedy (%zu prompt tok, max_tokens=%u) ===\n",
@@ -717,10 +630,10 @@ int main(int argc, char** argv) {
                    st.ngram_accepted, st.ngram_drafted, st.ttft_ms);
     } else if (st.mtp_enabled && temperature <= 1e-5f) {
       std::fprintf(stderr,
-                   "[Run %d] Prompt=%u tok (cached=%u, %.1f ms, %.1f tok/s) | Decode=%u tok (%.1f ms, %.1f tok/s) | dflash=off MTP accept=%u/%u (%.1f%%) | TTFT=%.1f ms\n",
+                   "[Run %d] Prompt=%u tok (cached=%u, %.1f ms, %.1f tok/s) | Decode=%u tok (%.1f ms, %.1f tok/s) | dflash=off MTP mean_accept_len=%.2f mtp_acc=%u/%u (%.1f%%) | TTFT=%.1f ms\n",
                    r, st.prompt_tokens, st.cached_prefix_tokens, st.prefill_ms, st.prefill_tps(),
                    st.generated_tokens, st.decode_ms, st.decode_tps(),
-                   st.mtp_accepted, st.mtp_drafted, st.mtp_accept_rate(), st.ttft_ms);
+                   st.mean_accept_len(), st.mtp_accepted, st.mtp_drafted, st.mtp_accept_rate(), st.ttft_ms);
     } else {
       std::fprintf(stderr,
                    "[Run %d] Prompt=%u tok (cached=%u, %.1f ms, %.1f tok/s) | Decode=%u tok (%.1f ms, %.1f tok/s) | dflash=off | TTFT=%.1f ms\n",
