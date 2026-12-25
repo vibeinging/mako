@@ -26,6 +26,7 @@ type Server struct {
 	Activity       *Activity
 	Chats          *ChatStore
 	Native         *NativeManager
+	Hub            *HubManager
 	Token          string
 	BaseURL        string
 	Started        time.Time
@@ -48,14 +49,32 @@ func NewServer(s *Store, a *Activity, base string) *Server {
 		warning = "单价文件无法读取，费用暂不可估算；请检查 pricing.json"
 	}
 	nm := NewNativeManager()
-	return &Server{Store: s, Activity: a, Native: nm, Token: ID() + ID(), BaseURL: base, Started: time.Now(), Transport: &nativeWakeTransport{base: t, native: nm}, Pricing: p, PricingWarning: warning}
+	hub := NewHubManager(s.dir)
+	srv := &Server{Store: s, Activity: a, Native: nm, Hub: hub, Token: ID() + ID(), BaseURL: base, Started: time.Now(), Transport: &nativeWakeTransport{base: t, native: nm}, Pricing: p, PricingWarning: warning}
+	hub.onComplete = func(modelID, displayName string) error {
+		acct, err := srv.ensureNativeAccount()
+		if err != nil {
+			return err
+		}
+		_, _, err = srv.Store.ImportModels(acct.ID, []ModelChoice{{ID: modelID, Name: displayName}})
+		return err
+	}
+	return srv
 }
 
 func (s *Server) Close() error {
-	if s.Native != nil {
-		return s.Native.Close()
+	var firstErr error
+	if s.Hub != nil {
+		if err := s.Hub.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if s.Native != nil {
+		if err := s.Native.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 func jsonOut(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -213,6 +232,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(path, "native/") {
 		s.handleNativeAPI(w, r, strings.TrimPrefix(path, "native/"))
+		return
+	}
+	if strings.HasPrefix(path, "hub/") {
+		s.handleHubAPI(w, r, strings.TrimPrefix(path, "hub/"))
 		return
 	}
 	if path == "discover" && r.Method == "POST" {

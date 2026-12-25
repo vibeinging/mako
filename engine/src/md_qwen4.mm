@@ -61,7 +61,7 @@ struct Q4eTapParams {
 };
 
 static constexpr uint32_t kMaxStateSlots = 9u;
-static constexpr uint32_t kMaxPrefillBatch = 256u;
+static constexpr uint32_t kMaxPrefillBatch = 512u;
 static constexpr uint32_t kMaxQsaSubBatch = 32u;
 
 struct Q4eGdnMbParams {
@@ -1035,12 +1035,15 @@ struct Qwen4Engine::Impl {
   std::vector<float> active_last_res_hc; // 8192 floats when !active_seq.empty()
   HybridCheckpoint prompt_ckpt;
 
-  // Scratch buffers (sized to scratch_batch: 8 in dynamic Flash-MoE, 256 in full residency)
+  // Scratch buffers (sized to scratch_batch: 8 in dynamic Flash-MoE, 512 in full residency)
   uint32_t scratch_batch = kMaxPrefillBatch;
+  uint32_t moe_hot_thresh = 3u;           // 1..5 (env MD_QWEN4_MOE_HOT_THRESH, default 3)
+  bool use_moe_indirect = true;           // 0/1  (env MD_QWEN4_MOE_INDIRECT, default 1)
   id<MTLBuffer> b_res_hc = nil;           // [scratch_batch * 8192] f32
-  id<MTLBuffer> b_mtp_eh = nil;           // [4 * 4096] f32
-  id<MTLBuffer> b_mtp_res = nil;          // [8192] f32 (isolated from trunk b_res_hc!)
+  id<MTLBuffer> b_mtp_eh = nil;           // [scratch_batch * 4 * 4096] f32
+  id<MTLBuffer> b_mtp_res = nil;          // [scratch_batch * 8192] f32 (isolated from trunk b_res_hc!)
   id<MTLBuffer> b_mtp_pending_h = nil;    // [9 * 8192] f32 queued trunk hidden states for MTP KV sync
+  id<MTLBuffer> b_mtp_toks = nil;         // [scratch_batch] u32 next_toks for batched MTP KV sync
   id<MTLBuffer> b_xn = nil;               // [8 * 8192] f32
   id<MTLBuffer> b_hc_lo = nil;            // [8 * 260] f32
   id<MTLBuffer> b_hc_gate = nil;          // [8 * 8192] f32
@@ -1066,8 +1069,9 @@ struct Qwen4Engine::Impl {
   id<MTLBuffer> b_moe_ids = nil;          // [8 * 8] u32
   id<MTLBuffer> b_moe_wts = nil;          // [8 * 8] f32
   id<MTLBuffer> b_moe_sched = nil;        // [9 * kMaxPrefillBatch] uint4 cold schedule
-  id<MTLBuffer> b_moe_hot_tiles = nil;    // [256] uint4 hot MMA16 tiles
+  id<MTLBuffer> b_moe_hot_tiles = nil;    // [1024] uint4 hot MMA16 tiles
   id<MTLBuffer> b_moe_hot_ts = nil;       // [9 * kMaxPrefillBatch] u32 hot (b<<4)|slot
+  id<MTLBuffer> b_moe_indirect = nil;     // [8 * 3] u32 MTLDispatchThreadgroupsIndirectArguments
   id<MTLBuffer> b_moe_act = nil;          // [kMaxPrefillBatch * 9 * 512] f32
   id<MTLBuffer> b_moe_uexps = nil;        // [64] u32
   id<MTLBuffer> b_moe_ucnt = nil;         // [1] u32
@@ -1906,6 +1910,7 @@ struct Qwen4Engine::Impl {
       return;
     }
     const uint32_t hot_enable = (!dynamic_moe && B >= 16u) ? 1u : 0u;
+    const uint32_t hot_thresh = moe_hot_thresh;
     if (!resume) {
       if (B >= 16u) {
         [enc setComputePipelineState:pso_moe_logits_mma_mb];
@@ -1940,6 +1945,8 @@ struct Qwen4Engine::Impl {
       [enc setBuffer:b_moe_hot_tiles offset:0 atIndex:9];
       [enc setBuffer:b_moe_hot_ts offset:0 atIndex:10];
       [enc setBytes:&hot_enable length:sizeof(hot_enable) atIndex:11];
+      [enc setBuffer:b_moe_indirect offset:0 atIndex:12];
+      [enc setBytes:&hot_thresh length:sizeof(hot_thresh) atIndex:13];
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     const auto [gate, up, down] = routed_weights(lw);
@@ -2025,12 +2032,13 @@ struct Qwen4Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(512, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
       }
     } else {
-      // Hybrid Full-FP32 Prefill MoE (16 <= B <= 256, full residency):
-      //   - Cold routed experts (cnt <= 4): zero-smem TG=64 slc_mb / grp_mb (<= 256 groups max)
-      //   - Hot routed experts (cnt >= 5) + Shared Expert: pre-tiled z=1 32x16 / 64x16 Full-FP32 MMA16
+      // Hybrid Full-FP32 Prefill MoE (16 <= B <= 512, full residency):
+      //   - Cold routed experts (cnt < hot_thresh): zero-smem TG=64 slc_mb / grp_mb (<= 256 groups max)
+      //   - Hot routed experts (cnt >= hot_thresh) + Shared Expert: pre-tiled z=1 32x16 / 64x16 Full-FP32 MMA16
       const uint32_t cold_y = 256u;
       const uint32_t n_sh_hot = (B + 15u) >> 4;
-      const uint32_t total_hot_y = std::min<uint32_t>(512u, n_sh_hot + std::min<uint32_t>(256u, (8u * B) / 5u) + ((8u * B) >> 4) + 4u);
+      const uint32_t total_hot_y = std::min<uint32_t>(
+          1024u, n_sh_hot + std::min<uint32_t>(256u, (8u * B) / hot_thresh) + ((8u * B) >> 4) + 4u);
 
       // 1a. Cold Routed Gate+Up+SiLU
       {
@@ -2045,7 +2053,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_act offset:0 atIndex:6];
         [enc setBytes:&sched_base length:sizeof(sched_base) atIndex:7];
         [enc setBytes:&run_mask length:sizeof(run_mask) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(128, cold_y, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:0u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(128, cold_y, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
       }
 
       // 1b. Hot Routed + Shared Gate+Up+SiLU (Full-FP32 32x16 MMA16)
@@ -2062,7 +2076,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_act offset:0 atIndex:7];
         [enc setBytes:&sched_base length:sizeof(sched_base) atIndex:8];
         [enc setBytes:&run_mask length:sizeof(run_mask) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(16, total_hot_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:2u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(16, total_hot_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
       } else {
         uint32_t sh_base = 0u, sh_mask = 2u;
         [enc setComputePipelineState:pso_moe_gate_up_mma16_mb[lw.moe_shexp_gu_fmt]];
@@ -2076,7 +2096,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_act offset:0 atIndex:7];
         [enc setBytes:&sh_base length:sizeof(sh_base) atIndex:8];
         [enc setBytes:&sh_mask length:sizeof(sh_mask) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(16, n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:4u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(16, n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
 
         uint32_t ex_base = n_sh_hot, ex_mask = 1u;
         [enc setComputePipelineState:pso_moe_gate_up_mma16_mb[lw.moe_exps_gu_fmt]];
@@ -2090,7 +2116,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_act offset:0 atIndex:7];
         [enc setBytes:&ex_base length:sizeof(ex_base) atIndex:8];
         [enc setBytes:&ex_mask length:sizeof(ex_mask) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(16, total_hot_y - n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:5u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(16, total_hot_y - n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
       }
 
       // 2a. Cold Routed Down-Projection
@@ -2104,7 +2136,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_down_partial offset:0 atIndex:4];
         [enc setBytes:&sched_base length:sizeof(sched_base) atIndex:5];
         [enc setBytes:&run_mask length:sizeof(run_mask) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(512, cold_y, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:1u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(512, cold_y, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
       }
 
       // 2b. Hot Routed + Shared Down-Projection (Full-FP32 64x16 MMA16)
@@ -2119,7 +2157,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_down_partial offset:0 atIndex:5];
         [enc setBytes:&sched_base length:sizeof(sched_base) atIndex:6];
         [enc setBytes:&run_mask length:sizeof(run_mask) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(32, total_hot_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:3u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(32, total_hot_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
       } else {
         uint32_t sh_base = 0u, sh_mask = 2u;
         [enc setComputePipelineState:pso_moe_down_mma16_mb[lw.moe_shexp_down_fmt]];
@@ -2131,7 +2175,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_down_partial offset:0 atIndex:5];
         [enc setBytes:&sh_base length:sizeof(sh_base) atIndex:6];
         [enc setBytes:&sh_mask length:sizeof(sh_mask) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(32, n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:6u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(32, n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
 
         uint32_t ex_base = n_sh_hot, ex_mask = 1u;
         [enc setComputePipelineState:pso_moe_down_mma16_mb[lw.moe_exps_down_fmt]];
@@ -2143,7 +2193,13 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:b_moe_down_partial offset:0 atIndex:5];
         [enc setBytes:&ex_base length:sizeof(ex_base) atIndex:6];
         [enc setBytes:&ex_mask length:sizeof(ex_mask) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(32, total_hot_y - n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_moe_indirect) {
+          [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                                 indirectBufferOffset:7u * 12u
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [enc dispatchThreadgroups:MTLSizeMake(32, total_hot_y - n_sh_hot, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
       }
     }
 
@@ -2558,13 +2614,14 @@ struct Qwen4Engine::Impl {
       encode_mtp_step(enc, 0, next_toks[0], start_pos, false);
       return;
     }
+    std::memcpy(b_mtp_toks.contents, next_toks, M_mtp * sizeof(uint32_t));
     [enc setComputePipelineState:pso_mtp_prep_mb];
     [enc setBuffer:tok_embd.buf offset:tok_embd.off atIndex:0];
     [enc setBuffer:b_res_hc offset:0 atIndex:1];
     [enc setBuffer:mtp.enorm.buf offset:mtp.enorm.off atIndex:2];
     [enc setBuffer:mtp.hnorm.buf offset:mtp.hnorm.off atIndex:3];
     [enc setBuffer:b_mtp_eh offset:0 atIndex:4];
-    [enc setBytes:next_toks length:M_mtp * sizeof(uint32_t) atIndex:5];
+    [enc setBuffer:b_mtp_toks offset:0 atIndex:5];
     [enc setBytes:&eps length:sizeof(eps) atIndex:6];
     [enc setBytes:&tok_embd_fmt length:sizeof(tok_embd_fmt) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, M_mtp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -3416,7 +3473,8 @@ bool Qwen4Engine::ensure_anchor_profile(const std::atomic<bool>* cancel_flag, st
        "2）利润表权责发生制收入与现金流差异主要来自应收账款增减、预收款/合同负债递延、折旧摊销与存货变动。"},
   };
   for (const auto& [q, a] : direct_pairs) {
-    auto f = impl_->tok.encode_chat_messages({{"user", q, ""}, {"assistant", a, ""}}, cf_direct);
+    auto f = impl_->tok.encode_chat_messages(
+        {ChatTurn{"user", q, "", "", "", {}}, ChatTurn{"assistant", a, "", "", "", {}}}, cf_direct);
     if (!f.token_ids.empty()) seqs.push_back(std::move(f.token_ids));
   }
 
@@ -3426,11 +3484,14 @@ bool Qwen4Engine::ensure_anchor_profile(const std::atomic<bool>* cancel_flag, st
   cf_think.reasoning_effort = "low";
   cf_think.add_generation_prompt = false;
   auto f_think = impl_->tok.encode_chat_messages(
-      {{"user", "Explain in 2 concise points why unit normalization helps compare metrics across different scales, and compute (125.4 - 98.2) / 98.2 in percent.", ""},
-       {"assistant",
-        "1. Normalization removes unit and magnitude bias so features contribute on a comparable dimensionless scale.\n"
-        "2. Relative change = (125.4 - 98.2) / 98.2 = 27.2 / 98.2 ≈ 27.70%.",
-        "Compute numerator: 125.4 - 98.2 = 27.2. Divide 27.2 by 98.2 to get 0.276985..., which rounds to 27.70%."}},
+      {ChatTurn{"user",
+                "Explain in 2 concise points why unit normalization helps compare metrics across different scales, and compute (125.4 - 98.2) / 98.2 in percent.",
+                "", "", "", {}},
+       ChatTurn{"assistant",
+                "1. Normalization removes unit and magnitude bias so features contribute on a comparable dimensionless scale.\n"
+                "2. Relative change = (125.4 - 98.2) / 98.2 = 27.2 / 98.2 ≈ 27.70%.",
+                "Compute numerator: 125.4 - 98.2 = 27.2. Divide 27.2 by 98.2 to get 0.276985..., which rounds to 27.70%.",
+                "", "", {}}},
       cf_think);
   if (!f_think.token_ids.empty()) seqs.push_back(std::move(f_think.token_ids));
 
@@ -3918,13 +3979,14 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->stats.slim_readiness = slim_readiness();
 
     // Size per-batch scratch buffers to 8 in dynamic Flash-MoE (where prefill is capped at B=8)
-    // and kMaxPrefillBatch (256) in full residency, saving ~120 MiB of pinned scratch RAM in tight budgets.
+    // and kMaxPrefillBatch (512) in full residency, saving pinned scratch RAM in tight budgets.
     impl_->scratch_batch = impl_->dynamic_moe ? 8u : kMaxPrefillBatch;
     const uint32_t sb = impl_->scratch_batch;
     const uint32_t qsa_sb = std::min<uint32_t>(sb, kMaxQsaSubBatch);
     impl_->b_res_hc      = ab(sb * 8192u * 4u);
     impl_->b_mtp_eh      = ab(sb * 4u * 4096u * 4u);
     impl_->b_mtp_res     = ab(sb * 8192u * 4u);
+    impl_->b_mtp_toks    = ab(sb * sizeof(uint32_t));
     if (impl_->mtp.loaded) {
       impl_->b_mtp_pending_h = ab(9u * 8192u * 4u);
     }
@@ -3953,8 +4015,9 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->b_moe_ids     = ab(sb * 8u * 4u);
     impl_->b_moe_wts     = ab(sb * 8u * 4u);
     impl_->b_moe_sched     = ab(9u * sb * 16u);
-    impl_->b_moe_hot_tiles = ab((impl_->dynamic_moe ? 16u : 512u) * 16u);
+    impl_->b_moe_hot_tiles = ab((impl_->dynamic_moe ? 16u : 1024u) * 16u);
     impl_->b_moe_hot_ts    = ab(9u * sb * 4u);
+    impl_->b_moe_indirect  = ab(8u * 3u * sizeof(uint32_t));
     impl_->b_moe_act       = ab(sb * 9u * 512u * 4u);
     impl_->b_moe_uexps   = ab(64u * 4u);
     impl_->b_moe_ucnt    = ab(4u);
@@ -3977,6 +4040,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       err = "Failed allocating Metal scratch buffers";
       return false;
     }
+    std::memset(impl_->b_moe_indirect.contents, 0, 8u * 3u * sizeof(uint32_t));
 
     reset_state();
 
@@ -4320,13 +4384,27 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
     }
     out_stats.cached_prefix_tokens = start_pos;
 
-    // Prefill batch size: 32 in full residency (4x fewer weight sweeps!), capped at 8 in dynamic Flash-MoE
+    // Prefill batch size: up to 512 in full residency, capped at 8 in dynamic Flash-MoE
     // to protect L1 2Q cache working sets and ExpertTrapState[64] ABI.
     const uint32_t max_allowed_batch = impl_->scratch_batch;
     uint32_t max_batch = max_allowed_batch;
     if (const char* env_b = std::getenv("MD_QWEN4_PREFILL_BATCH"); env_b && *env_b) {
       int v = std::atoi(env_b);
       if (v >= 1 && v <= static_cast<int>(max_allowed_batch)) max_batch = static_cast<uint32_t>(v);
+    }
+    // Runtime MoE prefill ablation toggles (re-read per generate() for zero-recompile ablations):
+    //   MD_QWEN4_MOE_HOT_THRESH: [1..5], default 3 (clamped to <=5 so cold_cap=256 never overflows)
+    //   MD_QWEN4_MOE_INDIRECT:   0 or 1, default 1 (GPU-driven dispatchThreadgroupsWithIndirectBuffer:)
+    impl_->moe_hot_thresh = 3u;
+    if (const char* env_ht = std::getenv("MD_QWEN4_MOE_HOT_THRESH"); env_ht && *env_ht) {
+      int v = std::atoi(env_ht);
+      if (v < 1) v = 1;
+      if (v > 5) v = 5;
+      impl_->moe_hot_thresh = static_cast<uint32_t>(v);
+    }
+    impl_->use_moe_indirect = true;
+    if (const char* env_ind = std::getenv("MD_QWEN4_MOE_INDIRECT"); env_ind && *env_ind) {
+      impl_->use_moe_indirect = (std::atoi(env_ind) != 0);
     }
 
     // Ensure any in-flight async PLE task is cleanly stopped before generate() returns.

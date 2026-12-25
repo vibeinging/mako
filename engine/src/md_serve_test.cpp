@@ -654,6 +654,373 @@ void test_sse_error_propagation_mid_stream() {
   server.stop();
 }
 
+// ----------------------------------------------------------------------------
+// Test 5: ToolCallStreamParser — Qwen4 XML (Single, Parallel, Schema Typing, Fallback)
+// ----------------------------------------------------------------------------
+void test_tool_call_parser_qwen4_xml() {
+  using namespace mdock;
+  std::vector<ToolDefinition> tools;
+  {
+    ToolDefinition td;
+    td.name = "search_items";
+    td.param_types["code"] = "string";
+    td.param_types["limit"] = "integer";
+    td.param_types["score"] = "number";
+    td.param_types["active"] = "boolean";
+    td.param_types["filter"] = "object";
+    td.param_types["tags"] = "array";
+    td.param_types["bad_int"] = "integer";
+    tools.push_back(std::move(td));
+  }
+  {
+    ToolDefinition td;
+    td.name = "get_weather";
+    td.param_types["city"] = "string";
+    td.param_types["days"] = "integer";
+    tools.push_back(std::move(td));
+  }
+
+  // 5a. Parallel XML tool calls fed byte-by-byte, verifying schema typing + "007" string preservation
+  {
+    const std::string raw =
+        "<tool_call>\n"
+        "<function=search_items>\n"
+        "<parameter=code>\n007\n</parameter>\n"
+        "<parameter=limit>\n-7\n</parameter>\n"
+        "<parameter=score>\n3.5\n</parameter>\n"
+        "<parameter=active>\ntrue\n</parameter>\n"
+        "<parameter=filter>\n{\"region\":\"ap\",\"min\":2}\n</parameter>\n"
+        "<parameter=tags>\n[\"fast\",1,false]\n</parameter>\n"
+        "<parameter=bad_int>\nnot_a_num\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        "<tool_call>\n"
+        "<function=get_weather>\n"
+        "<parameter=city>\n\nTokyo\n\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n";
+
+    ToolCallStreamParser parser(tools, /*call_seq=*/7);
+    std::string content;
+    std::vector<ParsedToolCall> calls;
+    for (char c : raw) {
+      auto d = parser.feed(std::string(1, c));
+      content.append(d.content);
+      for (auto& tc : d.tool_calls) calls.push_back(std::move(tc));
+    }
+    auto tail = parser.flush();
+    content.append(tail.content);
+    for (auto& tc : tail.tool_calls) calls.push_back(std::move(tc));
+
+    CHECK(content.empty(), ("parallel tool calls should not leak whitespace content: [" + content + "]").c_str());
+    CHECK(calls.size() == 2, "expected 2 parallel XML tool calls");
+
+    CHECK(calls[0].id == "call_md_7_0", ("unexpected id 0: " + calls[0].id).c_str());
+    CHECK(calls[0].name == "search_items", "tool 0 name");
+    json::Value a0;
+    std::string jerr;
+    CHECK(json::parse(calls[0].arguments_json, a0, jerr) && a0.is_object(),
+          ("tool 0 invalid JSON args: " + calls[0].arguments_json).c_str());
+    CHECK(a0.get("code") && a0.get("code")->is_string() && a0.get("code")->s == "007",
+          "numeric string '007' must stay string when schema says string");
+    CHECK(a0.get("limit") && a0.get("limit")->is_int() && a0.get("limit")->i == -7, "integer schema");
+    CHECK(a0.get("score") && a0.get("score")->is_number() && a0.get("score")->as_double() == 3.5, "number schema");
+    CHECK(a0.get("active") && a0.get("active")->is_bool() && a0.get("active")->b == true, "boolean schema");
+    CHECK(a0.get("filter") && a0.get("filter")->is_object() &&
+              a0.get("filter")->get("region")->as_string() == "ap",
+          "object schema");
+    CHECK(a0.get("tags") && a0.get("tags")->is_array() && a0.get("tags")->arr.size() == 3, "array schema");
+    CHECK(a0.get("bad_int") && a0.get("bad_int")->is_string() && a0.get("bad_int")->s == "not_a_num",
+          "invalid integer falls back to string");
+
+    CHECK(calls[1].id == "call_md_7_1", ("unexpected id 1: " + calls[1].id).c_str());
+    CHECK(calls[1].name == "get_weather", "tool 1 name");
+    json::Value a1;
+    CHECK(json::parse(calls[1].arguments_json, a1, jerr) && a1.is_object(), "tool 1 valid JSON");
+    // Only ONE leading and ONE trailing newline trimmed -> inner "\nTokyo\n" preserved.
+    CHECK(a1.get("city") && a1.get("city")->is_string() && a1.get("city")->s == "\nTokyo\n",
+          ("only one leading/trailing newline should be trimmed, got: " + a1.get("city")->s).c_str());
+    CHECK(a1.get("days") && a1.get("days")->is_int() && a1.get("days")->i == 3, "days int");
+  }
+
+  // 5b. Unknown tool schema fallback: "007" stays string, true/object/array decoded
+  {
+    ToolCallStreamParser parser(tools, /*call_seq=*/9);
+    const std::string raw =
+        "<tool_call>\n<function=unlisted_fn>\n"
+        "<parameter=id>\n007\n</parameter>\n"
+        "<parameter=flag>\nfalse\n</parameter>\n"
+        "<parameter=arr>\n[1,2]\n</parameter>\n"
+        "</function>\n</tool_call>";
+    auto d = parser.feed(raw);
+    auto t = parser.flush();
+    CHECK(d.content.empty() && t.content.empty(), "no stray content");
+    CHECK(d.tool_calls.size() == 1, "parsed unlisted_fn");
+    json::Value a;
+    std::string jerr;
+    CHECK(json::parse(d.tool_calls[0].arguments_json, a, jerr), "valid JSON");
+    CHECK(a.get("id")->is_string() && a.get("id")->s == "007", "unknown schema preserves '007' as string");
+    CHECK(a.get("flag")->is_bool() && a.get("flag")->b == false, "unknown schema decodes boolean");
+    CHECK(a.get("arr")->is_array() && a.get("arr")->arr.size() == 2, "unknown schema decodes array");
+  }
+
+  // 5c. Malformed and unclosed <tool_call> fall back to plain content without dropping bytes
+  {
+    ToolCallStreamParser parser(tools, /*call_seq=*/10);
+    auto d1 = parser.feed("before <tool_call>not valid payload</tool_call> middle <tool_call><function=cut");
+    auto d2 = parser.flush();
+    std::string total = d1.content + d2.content;
+    CHECK(d1.tool_calls.empty() && d2.tool_calls.empty(), "malformed/unclosed must not emit tool calls");
+    CHECK(total == "before <tool_call>not valid payload</tool_call> middle <tool_call><function=cut",
+          ("fallback text mismatch: " + total).c_str());
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: ToolCallStreamParser — Qwen3 / Hermes JSON + Immediate Streaming Before Tag
+// ----------------------------------------------------------------------------
+void test_tool_call_parser_qwen3_hermes_json() {
+  using namespace mdock;
+  std::vector<ToolDefinition> tools;
+  ToolCallStreamParser parser(tools, /*call_seq=*/3);
+
+  // Verify text BEFORE <tool_call> streams immediately (not buffered until end).
+  auto d_lead = parser.feed("Checking weather now. ");
+  CHECK(d_lead.content == "Checking weather now. ", "leading prose must stream immediately");
+  CHECK(d_lead.tool_calls.empty(), "no tool call yet");
+
+  const std::string rest =
+      "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"units\": \"c\"}}\n</tool_call>\n"
+      "<tool_call>\n{\"name\": \"ping\", \"arguments\": \"{\\\"host\\\":\\\"127.0.0.1\\\"}\"}\n</tool_call>";
+
+  std::string content = d_lead.content;
+  std::vector<ParsedToolCall> calls;
+  for (char c : rest) {
+    auto d = parser.feed(std::string(1, c));
+    content.append(d.content);
+    for (auto& tc : d.tool_calls) calls.push_back(std::move(tc));
+  }
+  auto tail = parser.flush();
+  content.append(tail.content);
+  for (auto& tc : tail.tool_calls) calls.push_back(std::move(tc));
+
+  CHECK(content == "Checking weather now. ", ("unexpected content: [" + content + "]").c_str());
+  CHECK(calls.size() == 2, "expected 2 JSON tool calls");
+  CHECK(calls[0].id == "call_md_3_0" && calls[0].name == "get_weather", "call 0 name/id");
+  CHECK(calls[0].arguments_json == R"({"city":"Paris","units":"c"})",
+        ("call 0 args: " + calls[0].arguments_json).c_str());
+  CHECK(calls[1].id == "call_md_3_1" && calls[1].name == "ping", "call 1 name/id");
+  CHECK(calls[1].arguments_json == R"({"host":"127.0.0.1"})",
+        ("call 1 args: " + calls[1].arguments_json).c_str());
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: Loopback HTTP SSE & Non-Streaming Tool Calling End-to-End
+// ----------------------------------------------------------------------------
+void test_loopback_tool_calling_http_and_sse() {
+  using namespace mdock;
+  ChatRequest captured_history_req;
+  bool captured_history = false;
+
+  ServeConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.enable_page_warmer = false;
+  cfg.chat_handler = [&](const ChatRequest& req,
+                         const std::atomic<bool>& /*cancel_flag*/,
+                         bool& out_prompt_starts_in_think,
+                         const std::function<bool(const std::string& piece)>& on_piece,
+                         ChatCompletionStats& out_stats,
+                         std::string& /*err*/) -> bool {
+    out_stats.prompt_tokens = 40;
+    out_stats.cached_prefix_tokens = 20;
+    out_stats.generated_tokens = 15;
+
+    if (req.model == "tool-stream-xml") {
+      out_prompt_starts_in_think = true;
+      const std::vector<std::string> pieces = {
+          "Need weather and agent.", "</think>", "\n",
+          "Let me check. ",
+          "<tool_", "call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n"
+          "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>\n",
+          "<tool_call>\n<function=lookup_agent>\n<parameter=code>\n007\n</parameter>\n</function>\n</tool_call>"
+      };
+      for (const auto& p : pieces) {
+        if (!on_piece(p)) break;
+      }
+      return true;
+    }
+
+    if (req.model == "tool-nonstream-only") {
+      out_prompt_starts_in_think = false;
+      on_piece("<tool_call>\n<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n"
+               "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>");
+      return true;
+    }
+
+    if (req.model == "tool-history-check") {
+      captured_history_req = req;
+      captured_history = true;
+      out_prompt_starts_in_think = false;
+      on_piece("Tokyo is sunny, 22C.");
+      return true;
+    }
+
+    if (req.model == "tool-choice-none") {
+      out_prompt_starts_in_think = false;
+      on_piece("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"LA\"}}\n</tool_call>");
+      return true;
+    }
+
+    out_prompt_starts_in_think = false;
+    on_piece("ok");
+    return true;
+  };
+
+  ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), ("tool server start failed: " + err).c_str());
+  const int port = server.bound_port();
+
+  const std::string tools_json =
+      R"([{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}},{"type":"function","function":{"name":"lookup_agent","description":"Lookup agent","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}}])";
+
+  // 7a. Streaming SSE: reasoning + leading content + 2 parallel tool calls + finish_reason=="tool_calls"
+  {
+    const std::string body =
+        std::string(R"({"model":"tool-stream-xml","stream":true,"tools":)") + tools_json +
+        R"(,"messages":[{"role":"user","content":"weather and agent?"}]})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 200, "SSE tool stream -> 200");
+
+    std::string agg_reasoning;
+    std::string agg_content;
+    std::vector<json::Value> seen_tcs;
+    std::string finish_reason;
+    bool saw_done = false;
+
+    size_t pos = 0;
+    while (pos < r.body.size()) {
+      size_t nl = r.body.find('\n', pos);
+      std::string line = (nl == std::string::npos) ? r.body.substr(pos) : r.body.substr(pos, nl - pos);
+      pos = (nl == std::string::npos) ? r.body.size() : nl + 1;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.rfind("data: ", 0) != 0) continue;
+      std::string payload = line.substr(6);
+      if (payload == "[DONE]") { saw_done = true; continue; }
+      json::Value chunk;
+      CHECK(json::parse(payload, chunk, err), ("SSE tool chunk invalid JSON: " + payload).c_str());
+      const auto& c0 = chunk.get("choices")->arr[0];
+      if (const auto* d = c0.get("delta"); d && d->is_object()) {
+        if (const auto* rc = d->get("reasoning_content"); rc && rc->is_string()) agg_reasoning += rc->s;
+        if (const auto* ct = d->get("content"); ct && ct->is_string()) agg_content += ct->s;
+        if (const auto* tcs = d->get("tool_calls"); tcs && tcs->is_array()) {
+          for (const auto& tc : tcs->arr) seen_tcs.push_back(tc);
+        }
+      }
+      if (const auto* fr = c0.get("finish_reason"); fr && fr->is_string()) finish_reason = fr->s;
+    }
+
+    CHECK(agg_reasoning == "Need weather and agent.", ("SSE tool reasoning: " + agg_reasoning).c_str());
+    CHECK(agg_content == "Let me check. ", ("SSE tool leading content: " + agg_content).c_str());
+    CHECK(seen_tcs.size() == 2, "SSE emitted 2 delta.tool_calls entries");
+    CHECK(seen_tcs[0].get("index")->as_int() == 0 &&
+              seen_tcs[0].get("type")->as_string() == "function" &&
+              seen_tcs[0].get("function")->get("name")->as_string() == "get_weather" &&
+              seen_tcs[0].get("function")->get("arguments")->as_string() == R"({"city":"Tokyo","days":3})",
+          "SSE tool_call 0 payload");
+    CHECK(seen_tcs[1].get("index")->as_int() == 1 &&
+              seen_tcs[1].get("function")->get("name")->as_string() == "lookup_agent" &&
+              seen_tcs[1].get("function")->get("arguments")->as_string() == R"({"code":"007"})",
+          "SSE tool_call 1 payload preserves string '007'");
+    CHECK(finish_reason == "tool_calls", ("SSE finish_reason expected tool_calls, got: " + finish_reason).c_str());
+    CHECK(saw_done, "SSE ended with [DONE]");
+  }
+
+  // 7b. Non-streaming tool-only response -> message.content == null, message.tool_calls populated, finish_reason == "tool_calls"
+  {
+    const std::string body =
+        std::string(R"({"model":"tool-nonstream-only","stream":false,"tools":)") + tools_json +
+        R"(,"messages":[{"role":"user","content":"weather in Osaka"}]})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 200, "non-stream tool call -> 200");
+    json::Value j;
+    CHECK(json::parse(r.body, j, err), "non-stream tool response valid JSON");
+    const auto& c0 = j.get("choices")->arr[0];
+    CHECK(c0.get("finish_reason")->as_string() == "tool_calls", "non-stream finish_reason == tool_calls");
+    const auto* msg = c0.get("message");
+    CHECK(msg->get("content") && msg->get("content")->is_null(), "tool-only content must be null");
+    const auto* tcs = msg->get("tool_calls");
+    CHECK(tcs && tcs->is_array() && tcs->arr.size() == 1, "1 tool_call in message");
+    CHECK(tcs->arr[0].get("function")->get("name")->as_string() == "get_weather", "fn name");
+    CHECK(tcs->arr[0].get("function")->get("arguments")->as_string() == R"({"city":"Osaka","days":2})",
+          "fn args");
+  }
+
+  // 7c. Multi-turn request with assistant content:null + tool_calls + role:"tool" + object tool_choice
+  {
+    const std::string body =
+        std::string(R"({"model":"tool-history-check","stream":false,"tools":)") + tools_json +
+        R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}},)"
+        R"("messages":[)"
+        R"({"role":"user","content":"weather in Tokyo?"},)"
+        R"({"role":"assistant","content":null,"tool_calls":[{"id":"call_abc","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Tokyo\",\"days\":3}"}}]},)"
+        R"({"role":"tool","tool_call_id":"call_abc","name":"get_weather","content":"{\"temp\":22}"})"
+        R"(]})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 200, "multi-turn tool history -> 200");
+    CHECK(captured_history, "history handler invoked");
+    CHECK(captured_history_req.tool_choice == "function:get_weather", "object tool_choice parsed");
+    CHECK(captured_history_req.tools.size() == 2, "parsed 2 tools");
+    CHECK(captured_history_req.tools[0].param_types.at("days") == "integer", "extracted schema param_types");
+    CHECK(captured_history_req.messages.size() == 3, "3 messages parsed");
+    const auto& asst = captured_history_req.messages[1];
+    CHECK(asst.role == "assistant" && asst.content.empty() && asst.tool_calls.size() == 1,
+          "assistant content:null with tool_calls accepted");
+    CHECK(asst.tool_calls[0].id == "call_abc" && asst.tool_calls[0].name == "get_weather", "assistant tc id/name");
+    CHECK(asst.tool_calls[0].params.size() == 2 &&
+              asst.tool_calls[0].params[0].name == "city" && asst.tool_calls[0].params[0].value == "Tokyo" &&
+              asst.tool_calls[0].params[1].name == "days" && asst.tool_calls[0].params[1].value == "3",
+          "assistant tc ordered params unquoted string / stringified int");
+    const auto& tool_msg = captured_history_req.messages[2];
+    CHECK(tool_msg.role == "tool" && tool_msg.tool_call_id == "call_abc" &&
+              tool_msg.tool_name == "get_weather" && tool_msg.content == R"({"temp":22})",
+          "tool turn fields parsed");
+  }
+
+  // 7d. tool_choice: "none" passthrough -> raw <tool_call> stays in content, finish_reason == "stop"
+  {
+    const std::string body =
+        std::string(R"({"model":"tool-choice-none","stream":false,"tools":)") + tools_json +
+        R"(,"tool_choice":"none","messages":[{"role":"user","content":"do not call"}]})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    auto r = http_roundtrip(port, req);
+    CHECK(r.status == 200, "tool_choice none -> 200");
+    json::Value j;
+    CHECK(json::parse(r.body, j, err), "tool_choice none valid JSON");
+    const auto& c0 = j.get("choices")->arr[0];
+    CHECK(c0.get("finish_reason")->as_string() == "stop", "tool_choice none finish_reason == stop");
+    const auto* msg = c0.get("message");
+    CHECK(msg->get("tool_calls") == nullptr, "tool_choice none must not emit tool_calls");
+    CHECK(msg->get("content")->as_string().find("<tool_call>") != std::string::npos,
+          "tool_choice none passes raw text through content");
+  }
+
+  server.stop();
+}
+
 #ifdef MD_SERVE_MOCK_ONLY
 struct EngineClient {
   int port;
@@ -801,6 +1168,9 @@ int main() {
   RUN_TEST(test_path_resolution);
   RUN_TEST(test_loopback_http_sse_and_cancel);
   RUN_TEST(test_sse_error_propagation_mid_stream);
+  RUN_TEST(test_tool_call_parser_qwen4_xml);
+  RUN_TEST(test_tool_call_parser_qwen3_hermes_json);
+  RUN_TEST(test_loopback_tool_calling_http_and_sse);
 #ifdef MD_SERVE_MOCK_ONLY
   RUN_TEST(test_autopilot_defaults_and_reload);
   RUN_TEST(test_prune_lifecycle);

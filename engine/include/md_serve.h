@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -91,6 +92,50 @@ class ThinkStreamSplitter {
   std::string buf_;
 };
 
+struct ToolDefinition {
+  std::string name;
+  std::string normalized_json; // {"type":"function","function":{...}}
+  std::unordered_map<std::string, std::string> param_types; // param_name -> JSON Schema "type"
+};
+
+struct ParsedToolCall {
+  std::string id;
+  std::string name;
+  std::string arguments_json;
+};
+
+struct ToolCallStreamDelta {
+  std::string content;
+  std::vector<ParsedToolCall> tool_calls;
+};
+
+// Streaming parser for Qwen4 XML and Qwen3/Hermes JSON <tool_call>...</tool_call> blocks.
+class ToolCallStreamParser {
+ public:
+  explicit ToolCallStreamParser(const std::vector<ToolDefinition>& tools,
+                                uint64_t call_seq = 1);
+
+  ToolCallStreamDelta feed(const std::string& piece);
+  ToolCallStreamDelta flush();
+
+  size_t emitted_count() const { return emitted_count_; }
+
+ private:
+  enum class State { Plain, InToolCall };
+
+  bool parse_tool_call_block(const std::string& inner, ParsedToolCall& out);
+  bool parse_qwen4_xml(const std::string& inner, ParsedToolCall& out);
+  bool parse_json_call(const std::string& inner, ParsedToolCall& out);
+  std::string next_call_id();
+
+  State state_ = State::Plain;
+  std::string buf_;
+  std::string pending_ws_;
+  uint64_t call_seq_ = 1;
+  size_t emitted_count_ = 0;
+  std::unordered_map<std::string, std::unordered_map<std::string, std::string>> param_types_;
+};
+
 // Resolves directory containing the running executable via _NSGetExecutablePath.
 std::string resolve_executable_dir();
 
@@ -164,6 +209,8 @@ struct ChatRequest {
   std::string reasoning_effort;
   bool enable_thinking = true;
   bool include_usage = true;
+  std::vector<ToolDefinition> tools;
+  std::string tool_choice;
 };
 
 struct ChatCompletionStats {

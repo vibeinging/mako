@@ -25,7 +25,7 @@ inline constexpr uint32_t kMaxTrunkExpertLayers = 40u; // trunk layers eligible 
 inline constexpr uint32_t kMaxExpertsPerLayer = 256u;
 inline constexpr uint32_t kMaxExpertBuckets = 4u;
 inline constexpr uint32_t kMaxTrapMissingIds = 64u;    // M=8 * top-8 = 64 max unique routed experts
-inline constexpr uint32_t kMaxExpertObsBatch = 256u;   // B<=256 prefill observation stride per layer
+inline constexpr uint32_t kMaxExpertObsBatch = 512u;   // B<=512 prefill observation stride per layer
 
 // Exact POD shared with Metal shaders (md_qwen4_kernels.metal).
 struct alignas(4) ExpertTrapState {

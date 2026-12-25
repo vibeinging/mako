@@ -541,9 +541,60 @@ static bool has_gguf_extension(const std::filesystem::path& p);
 static std::vector<std::filesystem::path> mako_files() {
   namespace fs = std::filesystem;
   std::vector<fs::path> roots, files;
-  if (const char* dir = std::getenv("MAKO_MODELS_DIR"); dir && *dir) roots.emplace_back(dir);
+  std::unordered_set<std::string> seen_roots;
+  auto add_root = [&](const fs::path& p) {
+    if (p.empty()) return;
+    std::string s = p.lexically_normal().string();
+    if (seen_roots.insert(s).second) roots.push_back(p);
+  };
+  if (const char* dir = std::getenv("MAKO_MODELS_DIR"); dir && *dir) add_root(fs::path(dir));
   if (const char* home = std::getenv("HOME"); home && *home)
-    roots.emplace_back(fs::path(home) / "Library/Application Support/Mako/models");
+    add_root(fs::path(home) / "Library/Application Support/Mako/models");
+
+  fs::path conf_path;
+  if (const char* data_dir = std::getenv("MAKO_DATA_DIR"); data_dir && *data_dir) {
+    conf_path = fs::path(data_dir) / "model_dirs.conf";
+  } else if (const char* home = std::getenv("HOME"); home && *home) {
+    conf_path = fs::path(home) / "Library/Application Support/Mako/model_dirs.conf";
+  }
+  if (!conf_path.empty()) {
+    if (FILE* f = std::fopen(conf_path.c_str(), "rb")) {
+      std::string content;
+      char buf[4096];
+      size_t n = 0;
+      while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (content.size() + n > (256U << 10)) {
+          content.append(buf, (256U << 10) - content.size());
+          break;
+        }
+        content.append(buf, n);
+      }
+      std::fclose(f);
+      size_t pos = 0;
+      while (pos <= content.size()) {
+        size_t nl = content.find('\n', pos);
+        std::string_view line = (nl == std::string::npos)
+                                    ? std::string_view(content).substr(pos)
+                                    : std::string_view(content).substr(pos, nl - pos);
+        while (!line.empty() &&
+               (line.front() == ' ' || line.front() == '\t' || line.front() == '\r' ||
+                line.front() == '\v' || line.front() == '\f')) {
+          line.remove_prefix(1);
+        }
+        while (!line.empty() &&
+               (line.back() == ' ' || line.back() == '\t' || line.back() == '\r' ||
+                line.back() == '\v' || line.back() == '\f')) {
+          line.remove_suffix(1);
+        }
+        if (!line.empty() && line.front() != '#' && line.front() == '/' && line.size() > 1) {
+          add_root(fs::path(std::string(line)));
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+      }
+    }
+  }
+
   std::unordered_set<std::string> seen;
   for (const auto& root : roots) {
     std::error_code ec;

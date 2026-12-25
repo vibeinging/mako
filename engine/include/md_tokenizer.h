@@ -8,10 +8,25 @@
 
 namespace mdock {
 
+struct ToolCallParam {
+  std::string name;
+  std::string value;
+};
+
+struct ToolCallMessage {
+  std::string id;
+  std::string name;
+  std::vector<ToolCallParam> params; // ordered params for Qwen4 XML rendering
+  std::string arguments_json;        // compact JSON object string for ChatML/Qwen3/Llama rendering
+};
+
 struct ChatTurn {
   std::string role;              // "system", "developer", "user", "assistant", "tool"
   std::string content;
   std::string reasoning_content; // optional assistant reasoning
+  std::string tool_call_id;
+  std::string tool_name;
+  std::vector<ToolCallMessage> tool_calls;
 };
 
 struct ChatFormatOptions {
@@ -19,12 +34,14 @@ struct ChatFormatOptions {
   std::string reasoning_effort = ""; // "", "high", "xhigh", "low", "off"
   bool enable_thinking = true;       // if false -> effort="off"
   bool add_generation_prompt = true;
+  std::vector<std::string> tools_json;
+  std::string tool_choice;           // "", "auto", "none", "required", or "function:<name>"
 };
 
 struct FormattedChatPrompt {
   std::vector<int32_t> token_ids;
   bool prompt_starts_in_think = false; // true when "<|im_start|>assistant\n<think>" was appended without "</think>"
-  uint32_t prefix_checkpoint_pos = 0;  // token count right before the final user turn (ideal checkpoint boundary)
+  uint32_t prefix_checkpoint_pos = 0;  // token count right before the final user or tool turn (ideal checkpoint boundary)
 };
 
 class Tokenizer {
