@@ -134,6 +134,7 @@ pre{margin:0;font-size:12px;line-height:1.75;padding:16px;color:var(--ui-text-se
 
 /* ---- Dialogs, Forms & Toast ---- */
 dialog{border:1px solid var(--ui-border-subtle);border-radius:14px;padding:0;background:var(--ui-surface-panel);color:var(--ui-text-primary);width:520px;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);box-shadow:0 24px 100px var(--ui-shadow-overlay)}
+dialog:focus{outline:none}
 dialog::backdrop{background:var(--ui-backdrop);backdrop-filter:blur(3px)}
 .dialog-head{display:flex;align-items:center;justify-content:space-between;padding:23px 25px 19px;gap:16px}
 .dialog-head .eyebrow{font-size:8px}

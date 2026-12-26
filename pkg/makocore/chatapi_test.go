@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -491,4 +493,294 @@ func TestChatUpdateRetryAndRegenerate(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("regenerate did not replace assistant reply: %+v", msgs)
+}
+
+func TestChatStageOllamaColdToPrefillAndAuthIsolation(t *testing.T) {
+	var loaded atomic.Bool
+	var tagsCalls atomic.Int32
+	var releaseMu sync.Mutex
+	releaseChat := make(chan struct{})
+	chatEntered := make(chan struct{}, 2)
+
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			tagsCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"models":[{"name":"qwen4:35b-a3b-q4_K_M","model":"qwen4:35b-a3b-q4_K_M","size":36077725280}]}`)
+		case "/api/ps":
+			w.Header().Set("Content-Type", "application/json")
+			if loaded.Load() {
+				io.WriteString(w, `{"models":[{"name":"qwen4:35b-a3b-q4_K_M","model":"qwen4:35b-a3b-q4_K_M","size":36077725280,"size_vram":24000000000}]}`)
+			} else {
+				io.WriteString(w, `{"models":[]}`)
+			}
+		case "/v1/chat/completions":
+			io.ReadAll(r.Body)
+			releaseMu.Lock()
+			gate := releaseChat
+			releaseMu.Unlock()
+			chatEntered <- struct{}{}
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ollama ok\"}}]}\n\n")
+			io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer ollama.Close()
+
+	store, e := OpenStore(t.TempDir(), testSecrets())
+	if e != nil {
+		t.Fatal(e)
+	}
+	acct, e := store.SaveAccount(Account{
+		Provider: "Ollama",
+		Name:     "local",
+		Slug:     "ollama",
+		BaseURL:  ollama.URL + "/v1",
+		Protocol: "openai",
+		Enabled:  true,
+	}, "ollama")
+	if e != nil {
+		t.Fatal(e)
+	}
+	route, e := store.SaveRoute(Route{
+		AccountID: acct.ID,
+		Alias:     "ollama/local/qwen4:35b-a3b-q4_K_M",
+		Model:     "qwen4:35b-a3b-q4_K_M",
+		Enabled:   true,
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	activity, e := OpenActivity(store.dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	chats, e := OpenChatStore(store.dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer chats.Close()
+	s := NewServer(store, activity, "")
+	s.Chats = chats
+	ts := httptest.NewServer(s)
+	s.BaseURL = ts.URL
+	defer ts.Close()
+
+	// Auth isolation: /api/chat/stage requires session token.
+	if resp := apiRequest(t, ts, "GET", "/api/chat/stage?id=req-1", "", ""); resp.StatusCode != 401 {
+		resp.Body.Close()
+		t.Fatalf("expected 401 without token on /api/chat/stage, got %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	conv, _ := chats.CreateChat(route.Alias)
+	reqID := "ollama-cold-req-1"
+	doneCh := make(chan int, 1)
+	go func() {
+		body := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"hello"}]}`, conv.ID, route.Alias)
+		req, _ := http.NewRequest("POST", ts.URL+"/api/chat", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		req.Header.Set("X-Mako-Request-Id", reqID)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			doneCh <- 0
+			return
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		doneCh <- resp.StatusCode
+	}()
+
+	<-chatEntered
+
+	pollStage := func(id string) chatStageSnapshot {
+		resp := apiRequest(t, ts, "GET", "/api/chat/stage?id="+id, s.Token, "")
+		defer resp.Body.Close()
+		var snap chatStageSnapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+
+	// 1. Cold load detected via empty /api/ps + lazy /api/tags lookup.
+	deadline := time.Now().Add(2 * time.Second)
+	var coldSnap chatStageSnapshot
+	for time.Now().Before(deadline) {
+		coldSnap = pollStage(reqID)
+		if coldSnap.Phase == "loading" && coldSnap.Subphase == "ollama_load" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if coldSnap.Phase != "loading" || coldSnap.Subphase != "ollama_load" || !coldSnap.ColdLoad || !coldSnap.LocalEngine || coldSnap.TotalBytes != 36077725280 {
+		t.Fatalf("expected ollama cold load stage, got %+v", coldSnap)
+	}
+
+	// 2. Once /api/ps lists the model, stage transitions to ollama_prefill.
+	loaded.Store(true)
+	deadline = time.Now().Add(2 * time.Second)
+	var prefillSnap chatStageSnapshot
+	for time.Now().Before(deadline) {
+		prefillSnap = pollStage(reqID)
+		if prefillSnap.Phase == "prefill" && prefillSnap.Subphase == "ollama_prefill" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if prefillSnap.Phase != "prefill" || prefillSnap.Subphase != "ollama_prefill" || !prefillSnap.ColdLoad {
+		t.Fatalf("expected ollama prefill stage after load, got %+v", prefillSnap)
+	}
+
+	// Release cold response and verify tracker cleanup.
+	close(releaseChat)
+	if status := <-doneCh; status != 200 {
+		t.Fatalf("expected 200 from ollama chat, got %d", status)
+	}
+	if after := pollStage(reqID); after.Phase != "" {
+		t.Fatalf("expected cleared stage after completion, got %+v", after)
+	}
+
+	// 3. Warm turn (model already in /api/ps): skips /api/tags and reports prefill with ColdLoad=false.
+	tagsBeforeWarm := tagsCalls.Load()
+	warmGate := make(chan struct{})
+	releaseMu.Lock()
+	releaseChat = warmGate
+	releaseMu.Unlock()
+	warmReqID := "ollama-warm-req-2"
+	warmDone := make(chan int, 1)
+	go func() {
+		body := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"second"}]}`, conv.ID, route.Alias)
+		req, _ := http.NewRequest("POST", ts.URL+"/api/chat", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		req.Header.Set("X-Mako-Request-Id", warmReqID)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			warmDone <- 0
+			return
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		warmDone <- resp.StatusCode
+	}()
+	<-chatEntered
+	deadline = time.Now().Add(2 * time.Second)
+	var warmSnap chatStageSnapshot
+	for time.Now().Before(deadline) {
+		warmSnap = pollStage(warmReqID)
+		if warmSnap.Phase == "prefill" && warmSnap.Subphase == "ollama_prefill" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if warmSnap.Phase != "prefill" || warmSnap.Subphase != "ollama_prefill" || warmSnap.ColdLoad {
+		t.Fatalf("expected warm ollama prefill with ColdLoad=false, got %+v", warmSnap)
+	}
+	if tagsCalls.Load() != tagsBeforeWarm {
+		t.Fatalf("warm ollama turn should not call /api/tags again (before=%d after=%d)", tagsBeforeWarm, tagsCalls.Load())
+	}
+	close(warmGate)
+	if status := <-warmDone; status != 200 {
+		t.Fatalf("expected 200 from warm ollama chat, got %d", status)
+	}
+}
+
+func TestChatStageConcurrentIsolationAndCancelCleanup(t *testing.T) {
+	gateA := make(chan struct{})
+	gateB := make(chan struct{})
+	enteredA := make(chan struct{})
+	enteredB := make(chan struct{})
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "req-A") {
+			close(enteredA)
+			select {
+			case <-gateA:
+			case <-r.Context().Done():
+				return
+			}
+		} else {
+			close(enteredB)
+			select {
+			case <-gateB:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	s, ts, chats, alias := chatServer(t, up.URL, "openai")
+	convA, _ := chats.CreateChat(alias)
+	convB, _ := chats.CreateChat(alias)
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		body := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"req-A"}]}`, convA.ID, alias)
+		req, _ := http.NewRequestWithContext(ctxA, "POST", ts.URL+"/api/chat", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		req.Header.Set("X-Mako-Request-Id", "stage-A")
+		if resp, err := ts.Client().Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		body := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"req-B"}]}`, convB.ID, alias)
+		req, _ := http.NewRequest("POST", ts.URL+"/api/chat", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		req.Header.Set("X-Mako-Request-Id", "stage-B")
+		if resp, err := ts.Client().Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+
+	<-enteredA
+	<-enteredB
+
+	// Both independent trackers exist concurrently.
+	for _, id := range []string{"stage-A", "stage-B"} {
+		resp := apiRequest(t, ts, "GET", "/api/chat/stage?id="+id, s.Token, "")
+		var snap chatStageSnapshot
+		json.NewDecoder(resp.Body).Decode(&snap)
+		resp.Body.Close()
+		if snap.Phase != "connecting" || snap.Provider != "百炼" {
+			t.Fatalf("%s unexpected stage: %+v", id, snap)
+		}
+	}
+
+	// Cancel A, finish B; verify both trackers are deleted.
+	cancelA()
+	close(gateB)
+	wg.Wait()
+	close(gateA)
+
+	for _, id := range []string{"stage-A", "stage-B"} {
+		resp := apiRequest(t, ts, "GET", "/api/chat/stage?id="+id, s.Token, "")
+		var snap chatStageSnapshot
+		json.NewDecoder(resp.Body).Decode(&snap)
+		resp.Body.Close()
+		if snap.Phase != "" {
+			t.Fatalf("%s should be cleaned up, got %+v", id, snap)
+		}
+	}
 }

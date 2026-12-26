@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,6 +35,7 @@ type Server struct {
 	Pricing        *Pricing
 	PricingWarning string
 	UIFS           fs.FS
+	chatStages     sync.Map
 }
 
 func NewServer(s *Store, a *Activity, base string) *Server {
@@ -373,6 +375,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.chatCreate(w, r)
+		return
+	}
+	if path == "chat/stage" && r.Method == "GET" {
+		s.chatStageGet(w, r)
 		return
 	}
 	if path == "chat" && r.Method == "POST" {

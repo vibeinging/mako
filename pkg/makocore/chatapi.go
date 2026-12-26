@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -30,6 +31,241 @@ type chatRequest struct {
 	Messages       []chatWireMessage `json:"messages"`
 	Retry          bool              `json:"retry,omitempty"`
 	Regenerate     bool              `json:"regenerate,omitempty"`
+}
+
+// chatStageSnapshot represents real-time pre-header lifecycle telemetry served
+// by GET /api/chat/stage?id=<X-Mako-Request-Id> while POST /api/chat waits for
+// engine wake-up or upstream response headers (e.g., Ollama cold GGUF load).
+type chatStageSnapshot struct {
+	Phase          string `json:"phase"`
+	Subphase       string `json:"subphase,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	LocalEngine    bool   `json:"local_engine,omitempty"`
+	ColdLoad       bool   `json:"cold_load,omitempty"`
+	ElapsedMS      int64  `json:"elapsed_ms"`
+	PromptTokens   int    `json:"prompt_tokens,omitempty"`
+	DoneTokens     int    `json:"done_tokens,omitempty"`
+	CachedTokens   int    `json:"cached_tokens,omitempty"`
+	DoneBytes      uint64 `json:"done_bytes,omitempty"`
+	TotalBytes     uint64 `json:"total_bytes,omitempty"`
+	ReadBPS        uint64 `json:"read_bps,omitempty"`
+	DoneLayers     int    `json:"done_layers,omitempty"`
+	TotalLayers    int    `json:"total_layers,omitempty"`
+	ExternalVolume bool   `json:"external_volume,omitempty"`
+}
+
+type chatStageTracker struct {
+	mu      sync.Mutex
+	started time.Time
+	snap    chatStageSnapshot
+}
+
+func newChatStageTracker(initial chatStageSnapshot) *chatStageTracker {
+	return &chatStageTracker{started: time.Now(), snap: initial}
+}
+
+func (t *chatStageTracker) set(next chatStageSnapshot) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.snap = next
+	t.mu.Unlock()
+}
+
+func (t *chatStageTracker) snapshot() chatStageSnapshot {
+	if t == nil {
+		return chatStageSnapshot{}
+	}
+	t.mu.Lock()
+	out := t.snap
+	started := t.started
+	t.mu.Unlock()
+	out.ElapsedMS = time.Since(started).Milliseconds()
+	if out.ElapsedMS < 0 {
+		out.ElapsedMS = 0
+	}
+	return out
+}
+
+func (s *Server) chatStageGet(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" || len(id) > 128 {
+		jsonOut(w, 200, chatStageSnapshot{})
+		return
+	}
+	v, ok := s.chatStages.Load(id)
+	if !ok {
+		jsonOut(w, 200, chatStageSnapshot{})
+		return
+	}
+	tracker, ok := v.(*chatStageTracker)
+	if !ok || tracker == nil {
+		jsonOut(w, 200, chatStageSnapshot{})
+		return
+	}
+	jsonOut(w, 200, tracker.snapshot())
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func isLocalOllamaAccount(account Account, target *url.URL) bool {
+	if target == nil || !isLoopbackHostname(target.Hostname()) {
+		return false
+	}
+	if target.Port() == "11434" {
+		return true
+	}
+	meta := strings.ToLower(account.Provider + " " + account.Slug + " " + account.PresetID)
+	return strings.Contains(meta, "ollama")
+}
+
+func isOtherLocalEngineAccount(account Account, target *url.URL) bool {
+	if target == nil || !isLoopbackHostname(target.Hostname()) {
+		return false
+	}
+	switch target.Port() {
+	case "1234", "8080", "8000", "5000":
+		return true
+	}
+	meta := strings.ToLower(account.Provider + " " + account.Slug + " " + account.PresetID)
+	for _, kw := range []string{"lm studio", "lmstudio", "llama", "vllm", "mlx"} {
+		if strings.Contains(meta, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeOllamaModelName(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return ""
+	}
+	if !strings.Contains(n, ":") {
+		n += ":latest"
+	}
+	return n
+}
+
+func matchOllamaModelName(candidate, target string) bool {
+	a := normalizeOllamaModelName(candidate)
+	b := normalizeOllamaModelName(target)
+	return a != "" && a == b
+}
+
+// probeOllamaStage queries local loopback Ollama /api/tags and /api/ps while
+// POST /v1/chat/completions waits for cold model load or prefill headers.
+// No upstream credentials are ever sent by this probe.
+func probeOllamaStage(ctx context.Context, tracker *chatStageTracker, target *url.URL, model string) {
+	if tracker == nil || target == nil || !isLoopbackHostname(target.Hostname()) {
+		return
+	}
+	root := target.Scheme + "://" + target.Host
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+
+	var tagSize uint64
+	tagsFetched := false
+	fetchTagSize := func() {
+		if tagsFetched {
+			return
+		}
+		tagsFetched = true
+		if req, err := http.NewRequestWithContext(ctx, "GET", root+"/api/tags", nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				if resp.StatusCode == 200 {
+					var tags struct {
+						Models []struct {
+							Name  string `json:"name"`
+							Model string `json:"model"`
+							Size  uint64 `json:"size"`
+						} `json:"models"`
+					}
+					if json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&tags) == nil {
+						for _, m := range tags.Models {
+							if matchOllamaModelName(m.Name, model) || matchOllamaModelName(m.Model, model) {
+								tagSize = m.Size
+								break
+							}
+						}
+					}
+				}
+				resp.Body.Close()
+			}
+		}
+	}
+
+	sawCold := false
+	checkPS := func() {
+		req, err := http.NewRequestWithContext(ctx, "GET", root+"/api/ps", nil)
+		if err != nil {
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return
+		}
+		var ps struct {
+			Models []struct {
+				Name     string `json:"name"`
+				Model    string `json:"model"`
+				Size     uint64 `json:"size"`
+				SizeVRAM uint64 `json:"size_vram"`
+			} `json:"models"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ps) != nil {
+			return
+		}
+		for _, m := range ps.Models {
+			if matchOllamaModelName(m.Name, model) || matchOllamaModelName(m.Model, model) {
+				sz := m.SizeVRAM
+				if m.Size > sz {
+					sz = m.Size
+				}
+				if tagSize > sz {
+					sz = tagSize
+				}
+				tracker.set(chatStageSnapshot{
+					Phase:       "prefill",
+					Subphase:    "ollama_prefill",
+					Provider:    "Ollama",
+					LocalEngine: true,
+					ColdLoad:    sawCold,
+					TotalBytes:  sz,
+				})
+				return
+			}
+		}
+		sawCold = true
+		fetchTagSize()
+		tracker.set(chatStageSnapshot{
+			Phase:       "loading",
+			Subphase:    "ollama_load",
+			Provider:    "Ollama",
+			LocalEngine: true,
+			ColdLoad:    true,
+			TotalBytes:  tagSize,
+		})
+	}
+
+	checkPS()
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checkPS()
+		}
+	}
 }
 
 func (s *Server) chatList(w http.ResponseWriter) {
@@ -190,10 +426,49 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
-	if s.Native != nil && s.Native.IsNativeAccount(account) {
+
+	var stageTrack *chatStageTracker
+	reqID := strings.TrimSpace(r.Header.Get("X-Mako-Request-Id"))
+	if reqID != "" && len(reqID) <= 128 {
+		stageTrack = newChatStageTracker(chatStageSnapshot{
+			Phase:    "connecting",
+			Provider: account.Provider,
+		})
+		s.chatStages.Store(reqID, stageTrack)
+		defer s.chatStages.Delete(reqID)
+	}
+
+	isNative := s.Native != nil && s.Native.IsNativeAccount(account)
+	if isNative {
+		if stageTrack != nil {
+			if !s.Native.IsRunning() {
+				stageTrack.set(chatStageSnapshot{
+					Phase:       "waking",
+					Subphase:    "engine_boot",
+					Provider:    "Mako Native",
+					LocalEngine: true,
+					ColdLoad:    true,
+				})
+			} else {
+				stageTrack.set(chatStageSnapshot{
+					Phase:       "connecting",
+					Subphase:    "native_connect",
+					Provider:    "Mako Native",
+					LocalEngine: true,
+				})
+			}
+		}
 		if err := s.Native.EnsureRunning(ctx); err != nil {
 			problem(w, 502, "原生引擎启动失败："+err.Error())
 			return
+		}
+		if stageTrack != nil {
+			stageTrack.set(chatStageSnapshot{
+				Phase:       "connecting",
+				Subphase:    "native_connect",
+				Provider:    "Mako Native",
+				LocalEngine: true,
+			})
 		}
 	}
 	upstream, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(account.BaseURL, "/")+"/chat/completions", bytes.NewReader(payload))
@@ -205,11 +480,80 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	upstream.Header.Set("Accept", "text/event-stream")
 	upstream.Header.Set("Accept-Encoding", "identity")
 	upstream.Header.Set("Authorization", "Bearer "+key)
+
+	probeCtx, stopProbe := context.WithCancel(ctx)
+	defer stopProbe()
+	if stageTrack != nil && !isNative {
+		if isLocalOllamaAccount(account, target) {
+			stageTrack.set(chatStageSnapshot{
+				Phase:       "connecting",
+				Subphase:    "local_connect",
+				Provider:    "Ollama",
+				LocalEngine: true,
+			})
+			go probeOllamaStage(probeCtx, stageTrack, target, route.Model)
+		} else if isOtherLocalEngineAccount(account, target) {
+			stageTrack.set(chatStageSnapshot{
+				Phase:       "connecting",
+				Subphase:    "local_connect",
+				Provider:    account.Provider,
+				LocalEngine: true,
+			})
+			go func(prov string) {
+				timer := time.NewTimer(1200 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-probeCtx.Done():
+					return
+				case <-timer.C:
+					stageTrack.set(chatStageSnapshot{
+						Phase:       "loading",
+						Subphase:    "local_load",
+						Provider:    prov,
+						LocalEngine: true,
+						ColdLoad:    true,
+					})
+				}
+			}(account.Provider)
+		} else {
+			stageTrack.set(chatStageSnapshot{
+				Phase:    "connecting",
+				Subphase: "remote_connect",
+				Provider: account.Provider,
+			})
+			go func(prov string) {
+				timer := time.NewTimer(1200 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-probeCtx.Done():
+					return
+				case <-timer.C:
+					stageTrack.set(chatStageSnapshot{
+						Phase:    "waiting",
+						Subphase: "upstream_wait",
+						Provider: prov,
+					})
+				}
+			}(account.Provider)
+		}
+	}
+
 	start := time.Now()
 	resp, e := s.Transport.RoundTrip(upstream)
+	stopProbe()
 	if e != nil {
 		problem(w, 502, "上游连接失败，请检查厂商地址、网络或稍后重试")
 		return
+	}
+	if stageTrack != nil {
+		prev := stageTrack.snapshot()
+		stageTrack.set(chatStageSnapshot{
+			Phase:       "waiting",
+			Subphase:    "stream_open",
+			Provider:    account.Provider,
+			LocalEngine: isNative || isLocalOllamaAccount(account, target) || isOtherLocalEngineAccount(account, target),
+			ColdLoad:    prev.ColdLoad,
+		})
 	}
 	defer resp.Body.Close()
 	tr := &tracker{ResponseWriter: w}

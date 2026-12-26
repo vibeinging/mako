@@ -1241,12 +1241,18 @@ func (s *Server) handleHubAPI(w http.ResponseWriter, r *http.Request, sub string
 			problem(w, 400, err.Error())
 			return
 		}
-		dirs, vols, err := s.Hub.AddExtraDir(in.Path)
+		clean, err := validateHubDir(in.Path)
+		if err != nil {
+			problem(w, 400, err.Error())
+			return
+		}
+		dirs, vols, err := s.Hub.AddExtraDir(clean)
 		if err != nil {
 			problem(w, 400, err.Error())
 			return
 		}
 		jsonOut(w, 200, map[string]any{
+			"added":      clean,
 			"extra_dirs": dirs,
 			"volumes":    vols,
 		})

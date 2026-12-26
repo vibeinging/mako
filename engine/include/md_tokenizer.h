@@ -21,12 +21,12 @@ struct ToolCallMessage {
 };
 
 struct ChatTurn {
-  std::string role;              // "system", "developer", "user", "assistant", "tool"
-  std::string content;
-  std::string reasoning_content; // optional assistant reasoning
-  std::string tool_call_id;
-  std::string tool_name;
-  std::vector<ToolCallMessage> tool_calls;
+  std::string role = "";              // "system", "developer", "user", "assistant", "tool"
+  std::string content = "";
+  std::string reasoning_content = ""; // optional assistant reasoning
+  std::string tool_call_id = "";
+  std::string tool_name = "";
+  std::vector<ToolCallMessage> tool_calls = {};
 };
 
 struct ChatFormatOptions {

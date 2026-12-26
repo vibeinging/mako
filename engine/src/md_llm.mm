@@ -750,11 +750,13 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
       return false;
     }
 
+    if (opts.stage_cb) opts.stage_cb("gguf_meta", 0u, 0u);
     if (!impl_->init_metal(opts, err)) return false;
 
     const bool is_ext = is_external_volume_path(blobs[0]);
     impl_->stats.external_volume = is_ext;
     if (opts.prewarm_cold_weights && g.file_size() > g.data_offset()) {
+      if (opts.stage_cb) opts.stage_cb("prewarm", 0u, c.n_layers);
       UbcPrewarmStats pw{};
       std::vector<std::pair<uint64_t, uint64_t>> ranges = {
           {g.data_offset(), g.file_size() - g.data_offset()},
@@ -781,6 +783,7 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
     }
 
     // Load global weights
+    if (opts.stage_cb) opts.stage_cb("metal_bind", 0u, c.n_layers);
     if (!impl_->load_weight("token_embd.weight", false, impl_->tok_embd, err)) return false;
     if (!impl_->load_vec_f32("output_norm.weight", true, impl_->out_norm, err)) return false;
     if (g.find_tensor("output.weight")) {
@@ -827,6 +830,7 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
       impl_->residency_allocs.push_back(lw.k_cache);
       impl_->residency_allocs.push_back(lw.v_cache);
       impl_->stats.kv_cache_bytes += kv_layer_bytes * 2u;
+      if (opts.stage_cb) opts.stage_cb("metal_bind", l + 1u, c.n_layers);
     }
 
     // Allocate activation scratch buffers
@@ -1037,6 +1041,9 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
 
     auto t_prefill0 = std::chrono::steady_clock::now();
     const uint32_t n_prompt = static_cast<uint32_t>(prompt_ids.size());
+    if (params.prefill_cb) {
+      params.prefill_cb(common, n_prompt, common);
+    }
     const uint32_t chunk_sz = params.cancel_flag ? 8u : 32u;
     for (uint32_t start = common; start < n_prompt; start += chunk_sz) {
       if (is_cancelled()) {
@@ -1063,6 +1070,9 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
       impl_->cached_tokens.insert(impl_->cached_tokens.end(),
                                   prompt_ids.begin() + static_cast<ptrdiff_t>(start),
                                   prompt_ids.begin() + static_cast<ptrdiff_t>(end));
+      if (params.prefill_cb) {
+        params.prefill_cb(end, n_prompt, common);
+      }
     }
     auto t_prefill1 = std::chrono::steady_clock::now();
     out_stats.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();

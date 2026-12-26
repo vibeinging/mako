@@ -92,6 +92,7 @@ public final class DesktopNativeBridge: NSObject, WKScriptMessageHandlerWithRepl
     public weak var dragSurface: WindowDragSurface?
     public var expectedPort: Int = 17321
     public var appearanceChanged: ((String) -> String)?
+    public var pickDirectory: ((@escaping (String?) -> Void) -> Void)?
 
     public func userContentController(
         _ userContentController: WKUserContentController,
@@ -125,6 +126,15 @@ public final class DesktopNativeBridge: NSObject, WKScriptMessageHandlerWithRepl
             dragSurface?.regions = regions
             dragSurface?.exclusions = exclusions
             replyHandler(true, nil); return
+        }
+        if action == "pick-directory" {
+            guard let pick = pickDirectory else {
+                replyHandler(nil, "当前环境不支持文件夹选择"); return
+            }
+            pick { path in
+                replyHandler(["path": path ?? ""], nil)
+            }
+            return
         }
         guard action == "copy", let text = body["text"] as? String, text.utf8.count < 1_000_000 else {
             replyHandler(nil, "不受支持的操作"); return
@@ -188,6 +198,25 @@ public final class DesktopShellAppDelegate: NSObject, NSApplicationDelegate, WKN
         webConfig.preferences.tabFocusesLinks = true
         installAppearanceScript(savedAppearance(), controller: webConfig.userContentController)
         bridge.appearanceChanged = { [weak self] preference in self?.applyAppearance(preference) ?? "light" }
+        bridge.pickDirectory = { [weak self] completion in
+            DispatchQueue.main.async {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.canCreateDirectories = true
+                panel.allowsMultipleSelection = false
+                panel.prompt = "选择目录"
+                panel.message = "选择用于存放本地 GGUF 模型的文件夹"
+                if let win = self?.window {
+                    panel.beginSheetModal(for: win) { response in
+                        completion(response == .OK ? panel.url?.path : nil)
+                    }
+                } else {
+                    let response = panel.runModal()
+                    completion(response == .OK ? panel.url?.path : nil)
+                }
+            }
+        }
         webConfig.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "native")
         webView = WKWebView(frame: .zero, configuration: webConfig)
         webView.navigationDelegate = self

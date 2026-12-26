@@ -88,6 +88,7 @@
 
   const downloadSvg = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>';
   const closeSvg = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>';
+  const folderSvg = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>';
 
   let hubState = null;
   let selectedDir = '';
@@ -316,7 +317,12 @@
   function buildDialog() {
     const dialog = document.createElement('dialog');
     dialog.className = 'hub-dialog';
+    dialog.tabIndex = -1;
     dialog.setAttribute('aria-labelledby', 'hub-dialog-title');
+    const hasNativePicker = Boolean(window.webkit?.messageHandlers?.native);
+    const pickBtnHtml = hasNativePicker
+      ? `<button type="button" class="button small" data-hub-pick-dir-btn>${folderSvg}选择文件夹…</button>`
+      : '';
     dialog.innerHTML = `<div class="dialog-head">
       <div>
         <div class="eyebrow">LOCAL MODEL HUB</div>
@@ -338,6 +344,7 @@
           </select>
         </label>
         <div class="hub-add-dir">
+          ${pickBtnHtml}
           <input type="text" data-hub-add-dir-input placeholder="添加自定义模型目录，例如 /Volumes/MySSD/MakoModels" autocomplete="off" spellcheck="false">
           <button type="button" class="button small" data-hub-add-dir-btn>添加目录</button>
         </div>
@@ -410,10 +417,56 @@
       }
     });
 
+    async function addAndSelectDir(rawPath, triggerBtn, clearInput) {
+      setInlineError('[data-hub-dir-error]', '');
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const res = await api('hub/dirs', 'POST', { path: rawPath });
+        if (hubState) {
+          hubState.extra_dirs = res.extra_dirs || [];
+          hubState.volumes = res.volumes || [];
+        }
+        selectedDir = res.added || rawPath.replace(/\/+$/, '') || rawPath;
+        if (clearInput) {
+          const input = dialog.querySelector('[data-hub-add-dir-input]');
+          if (input) input.value = '';
+        }
+        renderVolumes();
+        if (typeof toast === 'function') toast('已切换模型存储目录');
+      } catch (err) {
+        setInlineError('[data-hub-dir-error]', err.message);
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
     dialog.addEventListener('click', async e => {
       const closeBtn = e.target.closest('[data-hub-close]');
       if (closeBtn) {
         dialog.close();
+        return;
+      }
+
+      const pickDirBtn = e.target.closest('[data-hub-pick-dir-btn]');
+      if (pickDirBtn) {
+        const bridge = window.webkit?.messageHandlers?.native;
+        if (!bridge) return;
+        setInlineError('[data-hub-dir-error]', '');
+        pickDirBtn.disabled = true;
+        let pickedPath = '';
+        try {
+          const picked = await bridge.postMessage({ action: 'pick-directory' });
+          pickedPath = String(picked?.path || '').trim();
+        } catch (err) {
+          setInlineError('[data-hub-dir-error]', err?.message || '无法打开文件夹选择器');
+          pickDirBtn.disabled = false;
+          return;
+        }
+        if (!pickedPath) {
+          pickDirBtn.disabled = false;
+          return;
+        }
+        await addAndSelectDir(pickedPath, pickDirBtn, false);
         return;
       }
 
@@ -425,23 +478,7 @@
           setInlineError('[data-hub-dir-error]', '请填写绝对目录路径（以 / 开头）');
           return;
         }
-        setInlineError('[data-hub-dir-error]', '');
-        addDirBtn.disabled = true;
-        try {
-          const res = await api('hub/dirs', 'POST', { path: rawPath });
-          if (hubState) {
-            hubState.extra_dirs = res.extra_dirs || [];
-            hubState.volumes = res.volumes || [];
-          }
-          selectedDir = rawPath.replace(/\/+$/, '') || rawPath;
-          if (input) input.value = '';
-          renderVolumes();
-          if (typeof toast === 'function') toast('模型目录已添加');
-        } catch (err) {
-          setInlineError('[data-hub-dir-error]', err.message);
-        } finally {
-          addDirBtn.disabled = false;
-        }
+        await addAndSelectDir(rawPath, addDirBtn, true);
         return;
       }
 
@@ -560,6 +597,7 @@
     dialogEl = buildDialog();
     document.body.append(dialogEl);
     dialogEl.showModal();
+    dialogEl.focus({ preventScroll: true });
     try {
       await refreshState();
     } catch (err) {

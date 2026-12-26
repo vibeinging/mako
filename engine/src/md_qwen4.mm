@@ -3575,6 +3575,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     std::vector<std::string> blobs;
     if (!resolve_ollama_model_blobs(model_or_path, blobs, err)) return false;
     if (!impl_->gguf.open(blobs[0], err)) return false;
+    if (opts.stage_cb) opts.stage_cb("gguf_meta", 0u, 0u);
 
     const auto& g = impl_->gguf;
     if (g.get_string("general.architecture") != "qwen4exp") {
@@ -3788,9 +3789,12 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       if (!opts.memory_budget_bytes) pool = std::min<uint64_t>(pool, 1ull << 30);
     }
 
+    const uint32_t total_bind_layers = impl_->n_layers + (will_load_mtp ? 1u : 0u);
+
     // Sequentially pre-populate cold XNU UBC pages for the active GPU weight ranges BEFORE
     // dispatch_apply repacking and newBufferWithBytesNoCopy:, avoiding random USB page faults.
     if (opts.prewarm_cold_weights) {
+      if (opts.stage_cb) opts.stage_cb("prewarm", 0u, total_bind_layers);
       const std::string mtp_pfx = "blk." + std::to_string(impl_->n_layers) + ".";
       std::vector<std::pair<uint64_t, uint64_t>> warm_ranges;
       warm_ranges.reserve(g.tensors().size());
@@ -3830,6 +3834,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     }
 
     // Bind & repack global weights now that target GPU ranges are resident in UBC.
+    if (opts.stage_cb) opts.stage_cb("metal_bind", 0u, total_bind_layers);
     if (!impl_->tok_embd.buf && !impl_->map_raw("token_embd.weight", impl_->tok_embd, err)) return false;
     if (!impl_->load_f32_vec("output_hc_norm.weight", impl_->out_hc_norm, err)) return false;
     if (!impl_->load_mat("output_hc_down.weight", opts.repack_q4k_dense, impl_->out_hc_down, err)) return false;
@@ -3911,6 +3916,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       }
 
       if (!impl_->load_moe_weights(pfx, lw, err)) return false;
+      if (opts.stage_cb) opts.stage_cb("metal_bind", il + 1u, total_bind_layers);
     }
 
     // Load Native MTP Block (blk.40) only if DFlash2 is not active, MTP is enabled, and present in GGUF!
@@ -3953,6 +3959,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       if (!impl_->load_indexer_weights(pfx, lw, err)) return false;
       m.loaded = true;
       impl_->stats.mtp_enabled = true;
+      if (opts.stage_cb) opts.stage_cb("metal_bind", total_bind_layers, total_bind_layers);
     }
 
     bool scratch_oom = false;
@@ -4443,6 +4450,10 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       impl_->fill_ple_batch(init_keys, B0, ple_base);
     }
 
+    if (params.prefill_cb) {
+      params.prefill_cb(start_pos, n_prompt, start_pos);
+    }
+
     for (uint32_t pos = start_pos; pos < n_prompt; ) {
       if (is_cancelled()) {
         impl_->ple_accel.stop_and_wait_async();
@@ -4505,6 +4516,9 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       last_batch_B = B;
       pos = next_pos;
       cur_ple_slot = next_ple_slot;
+      if (params.prefill_cb) {
+        params.prefill_cb(pos, n_prompt, start_pos);
+      }
 
       if (params.checkpoint_pos > 0u && pos == params.checkpoint_pos && pos < n_prompt) {
         impl_->snapshot_checkpoint(impl_->active_seq, impl_->active_last_res_hc.data());

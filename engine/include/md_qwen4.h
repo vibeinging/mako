@@ -32,6 +32,7 @@ struct Qwen4LoadOptions {
   const std::atomic<bool>* cancel_flag = nullptr;
   std::function<void(uint64_t done_bytes, uint64_t total_bytes, uint64_t read_bps, bool external_vol)>
       progress_cb;
+  std::function<void(const char* subphase, uint32_t done_layers, uint32_t total_layers)> stage_cb;
 };
 
 struct Qwen4GenerateParams {
@@ -46,6 +47,7 @@ struct Qwen4GenerateParams {
   bool reuse_prefix_cache = true;
   bool disable_speculative = false; // Force pure M=1 decode (used for zero-reload parity benchmarks)
   const std::atomic<bool>* cancel_flag = nullptr;
+  std::function<void(uint32_t done_tokens, uint32_t total_tokens, uint32_t cached_tokens)> prefill_cb;
 };
 
 struct Qwen4Stats {

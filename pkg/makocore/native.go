@@ -100,6 +100,9 @@ type NativeEngineStatus struct {
 	Warming           bool                    `json:"warming"`
 	ExternalVolume    bool                    `json:"external_volume"`
 	LoadingModel      string                  `json:"loading_model,omitempty"`
+	LoadSubphase      string                  `json:"load_subphase,omitempty"`
+	LoadDoneLayers    int                     `json:"load_done_layers,omitempty"`
+	LoadTotalLayers   int                     `json:"load_total_layers,omitempty"`
 	WarmDoneBytes     uint64                  `json:"warm_done_bytes,omitempty"`
 	WarmTotalBytes    uint64                  `json:"warm_total_bytes,omitempty"`
 	WarmBPS           uint64                  `json:"warm_bps,omitempty"`
@@ -223,6 +226,17 @@ func (m *NativeManager) SetExternal(v bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.external = v
+}
+
+// IsRunning reports whether a managed md_serve subprocess (or external daemon)
+// is currently attached without performing a blocking network call.
+func (m *NativeManager) IsRunning() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.external || m.cmd != nil
 }
 
 func (m *NativeManager) IsNativeAccount(a Account) bool {

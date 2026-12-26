@@ -12,23 +12,20 @@
 dialog.hub-dialog {
   width: 760px;
   max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 36px);
-}
-
-dialog.hub-dialog[open] {
-  display: flex;
-  flex-direction: column;
+  max-height: calc(100vh - 40px);
   overflow: hidden;
 }
 
+.hub-dialog [hidden] {
+  display: none !important;
+}
+
 .hub-dialog .dialog-head {
-  flex-shrink: 0;
   border-bottom: 1px solid var(--ui-border-subtle);
   padding: 20px 24px 16px;
 }
 
 .hub-dialog .dialog-footer {
-  flex-shrink: 0;
   margin-top: 0;
   padding: 14px 24px;
   justify-content: space-between;
@@ -40,14 +37,18 @@ dialog.hub-dialog[open] {
   color: var(--ui-text-muted);
 }
 
+/* Use block layout (never flex-column with flex:1 inside auto-height <dialog>) so
+   macOS WKWebView/WebKit never collapses flex-basis:0% or shrinks .hub-catalog. */
 .hub-body {
-  flex: 1;
-  min-height: 0;
+  display: block;
+  max-height: min(600px, calc(100vh - 196px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 24px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+}
+
+.hub-body > :not([hidden]) ~ :not([hidden]) {
+  margin-top: 18px;
 }
 
 .hub-controls {

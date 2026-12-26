@@ -603,6 +603,7 @@
       } catch { /* best-effort */ }
     },
     loadedModel: () => (data?.running ? (data?.status?.loaded_model || '') : ''),
+    currentState: () => data,
     residencyInfo: () => residencySummary(data),
     loadingInfo: () => loadingSummary(data),
     busyKind: () => busyAction,

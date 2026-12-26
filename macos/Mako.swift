@@ -1,8 +1,209 @@
 import AppKit
 import Foundation
+import SwiftUI
+
+@MainActor
+final class MakoHybridAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let store: MakoStore
+    private var window: NSWindow!
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+
+    init(store: MakoStore) {
+        self.store = store
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        configureMainMenu()
+
+        let rootView = MakoRootView(store: store)
+        let host = NSHostingView(rootView: rootView)
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = store.appDisplayName
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: 940, height: 640)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentView = host
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        setupMenuBarPopover()
+        store.start()
+    }
+
+    private func setupMenuBarPopover() {
+        popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 344, height: 340)
+        let popRoot = MenuBarPopoverView(
+            store: store,
+            onOpenMainWindow: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.showMainWindow()
+            },
+            onQuit: { [weak self] in
+                self?.popover.performClose(nil)
+                NSApp.terminate(nil)
+            }
+        )
+        popover.contentViewController = NSHostingController(rootView: popRoot)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = statusItem.button {
+            btn.image = NSImage(systemSymbolName: "shippingbox", accessibilityDescription: store.appDisplayName)
+            btn.action = #selector(togglePopover(_:))
+            btn.target = self
+        }
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let btn = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    @objc private func showMainWindow() {
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func openAbout() {
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: store.appDisplayName,
+            .applicationVersion: "0.5.0",
+            .credits: NSAttributedString(string: "混合原生 macOS 本地模型工作台与 Metal 4 推理引擎。\n凭证与会话只保存在本机。"),
+        ])
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    @objc private func selectSectionFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let target = SidebarSection(rawValue: raw) else { return }
+        showMainWindow()
+        store.section = target
+        if target == .overview {
+            Task { await store.refreshDashboard() }
+        }
+    }
+
+    @objc private func menuRefresh() {
+        Task {
+            await store.refreshAll(includeHub: true)
+            if store.section == .chat { store.chatController.notifyStateChanged() }
+        }
+    }
+
+    @objc private func menuNewChat() {
+        showMainWindow()
+        store.openChat(withAlias: nil)
+    }
+
+    @objc private func menuOpenModelHub() {
+        showMainWindow()
+        store.section = .models
+        store.activeSheet = .modelHub
+    }
+
+    private func configureMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 \(store.appDisplayName)", action: #selector(openAbout), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "打开工作台", action: #selector(showMainWindow), keyEquivalent: "0")
+        appMenu.addItem(withTitle: "隐藏 \(store.appDisplayName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "退出 \(store.appDisplayName)", action: #selector(quitApp), keyEquivalent: "q")
+        for item in appMenu.items where item.action != #selector(NSApplication.hide(_:)) {
+            item.target = self
+        }
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        editItem.title = "编辑"
+        main.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        for (title, action, key) in [
+            ("撤销", Selector(("undo:")), "z"),
+            ("剪切", #selector(NSText.cut(_:)), "x"),
+            ("复制", #selector(NSText.copy(_:)), "c"),
+            ("粘贴", #selector(NSText.paste(_:)), "v"),
+            ("全选", #selector(NSText.selectAll(_:)), "a"),
+        ] {
+            editMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+        editItem.submenu = editMenu
+
+        let viewItem = NSMenuItem()
+        viewItem.title = "视图"
+        main.addItem(viewItem)
+        let viewMenu = NSMenu(title: "视图")
+        let navBindings: [(SidebarSection, String)] = [
+            (.overview, "1"), (.models, "2"), (.accounts, "3"),
+            (.activity, "4"), (.chat, "5"), (.integrate, "6"),
+        ]
+        for (sec, key) in navBindings {
+            let item = NSMenuItem(title: sec.title, action: #selector(selectSectionFromMenu(_:)), keyEquivalent: key)
+            item.representedObject = sec.rawValue
+            item.target = self
+            viewMenu.addItem(item)
+        }
+        viewMenu.addItem(NSMenuItem.separator())
+        let refreshItem = NSMenuItem(title: "刷新状态", action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        viewMenu.addItem(refreshItem)
+        viewItem.submenu = viewMenu
+
+        let actionItem = NSMenuItem()
+        actionItem.title = "操作"
+        main.addItem(actionItem)
+        let actionMenu = NSMenu(title: "操作")
+        let newChatItem = NSMenuItem(title: "新建对话", action: #selector(menuNewChat), keyEquivalent: "n")
+        newChatItem.target = self
+        actionMenu.addItem(newChatItem)
+        let hubItem = NSMenuItem(title: "下载本地 GGUF 模型…", action: #selector(menuOpenModelHub), keyEquivalent: "D")
+        hubItem.keyEquivalentModifierMask = [.command, .shift]
+        hubItem.target = self
+        actionMenu.addItem(hubItem)
+        actionItem.submenu = actionMenu
+
+        NSApp.mainMenu = main
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.shutdown()
+    }
+}
 
 @main
 enum MakoApp {
+    @MainActor
     static func main() {
         // Refuse service arguments if a packaging error ever launches the UI as the backend.
         if CommandLine.arguments.contains("--parent") {
@@ -21,34 +222,15 @@ enum MakoApp {
             ?? "Mako"
         let appDisplayName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "Mako"
 
-        var serviceEnv: [String: String] = [
-            "MAKO_APP_NAME": appDisplayName,
-            "MAKO_PORT": String(servicePort),
-            "MAKO_NATIVE_PORT": String(nativePort),
-        ]
-        if dataSubdir != "Mako",
-           let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            serviceEnv["MAKO_DATA_DIR"] = supportDir.appendingPathComponent(dataSubdir).path
-        }
-
-        let config = DesktopShellConfig(
-            appDisplayName: appDisplayName,
-            version: "0.5.0",
-            aboutCredits: "原生 macOS 本地模型网关与 Metal 4 推理引擎。\n凭证只保存在本机。",
-            serviceExecutableRelativePath: "Contents/MacOS/mako-service",
-            serviceArguments: [
-                "serve",
-                "--parent", String(ProcessInfo.processInfo.processIdentifier),
-                "--port", String(servicePort),
-                "--native-port", String(nativePort),
-            ],
-            serviceEnvironment: serviceEnv,
-            expectedPort: servicePort,
-            themeDefaultsKey: "MakoTheme",
-            legacyThemeDefaultsKey: "ModelDockTheme",
-            legacyThemeJSGlobal: "MakoNativeTheme",
-            statusSymbolName: "shippingbox"
+        let store = MakoStore(
+            servicePort: servicePort,
+            nativePort: nativePort,
+            dataSubdir: dataSubdir,
+            appDisplayName: appDisplayName
         )
-        runDesktopShell(config)
+        let app = NSApplication.shared
+        let delegate = MakoHybridAppDelegate(store: store)
+        app.delegate = delegate
+        app.run()
     }
 }

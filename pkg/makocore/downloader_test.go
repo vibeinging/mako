@@ -473,14 +473,19 @@ func TestHubStateAndDirsAuthAndValidation(t *testing.T) {
 		}
 	}
 
-	// 5. POST /api/hub/dirs valid directory creation, persistence, and deduplication.
+	// 5. POST /api/hub/dirs valid directory creation, canonical added path, persistence, and deduplication.
 	extra := filepath.Join(t.TempDir(), "MyGGUFs")
 	for attempt := 0; attempt < 2; attempt++ {
-		r := hubReq(t, ts, s.Token, "POST", "/api/hub/dirs", map[string]string{"path": extra})
+		raw := extra
+		if attempt == 1 {
+			raw = extra + string(os.PathSeparator)
+		}
+		r := hubReq(t, ts, s.Token, "POST", "/api/hub/dirs", map[string]string{"path": raw})
 		if r.StatusCode != 200 {
 			t.Fatalf("attempt %d: expected 200 adding dir, got %d: %s", attempt, r.StatusCode, read(t, r))
 		}
 		var out struct {
+			Added     string      `json:"added"`
 			ExtraDirs []string    `json:"extra_dirs"`
 			Volumes   []HubVolume `json:"volumes"`
 		}
@@ -488,6 +493,9 @@ func TestHubStateAndDirsAuthAndValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Body.Close()
+		if out.Added != extra {
+			t.Fatalf("attempt %d: expected canonical added=%q, got %q", attempt, extra, out.Added)
+		}
 		if len(out.ExtraDirs) != 1 || out.ExtraDirs[0] != extra {
 			t.Fatalf("expected deduplicated extra_dirs=[%s], got %v", extra, out.ExtraDirs)
 		}

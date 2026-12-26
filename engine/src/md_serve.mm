@@ -1588,6 +1588,13 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("warming", json::Value::boolean(st.warming));
   root.set("external_volume", json::Value::boolean(st.external_volume));
   root.set("loading_model", json::Value::string(st.loading_model));
+  if (!st.load_subphase.empty()) {
+    root.set("load_subphase", json::Value::string(st.load_subphase));
+  }
+  if (st.load_total_layers > 0u) {
+    root.set("load_done_layers", json::Value::integer(st.load_done_layers));
+    root.set("load_total_layers", json::Value::integer(st.load_total_layers));
+  }
   root.set("warm_done_bytes", json::Value::integer(static_cast<int64_t>(st.warm_done_bytes)));
   root.set("warm_total_bytes", json::Value::integer(static_cast<int64_t>(st.warm_total_bytes)));
   root.set("warm_bps", json::Value::integer(static_cast<int64_t>(st.warm_bps)));
@@ -1733,13 +1740,17 @@ struct StageLoadMeta {
   uint64_t total_bytes = 0;
   uint64_t read_bps = 0;
   bool external_volume = false;
+  std::string subphase;
+  uint32_t done_layers = 0;
+  uint32_t total_layers = 0;
 };
 
 std::string build_sse_stage_chunk(const std::string& id, int64_t created, const std::string& model,
                                   const char* phase, int64_t elapsed_ms, uint32_t prompt_tokens,
-                                  const StageLoadMeta& load_meta = {}) {
+                                  const StageLoadMeta& load_meta = {},
+                                  uint32_t done_tokens = 0, uint32_t cached_tokens = 0) {
   std::string out;
-  out.reserve(320 + id.size() + model.size());
+  out.reserve(384 + id.size() + model.size());
   out.append("data: {\"id\":");
   out.append(json::quote_string(id));
   out.append(",\"object\":\"chat.completion.chunk\",\"created\":");
@@ -1755,16 +1766,37 @@ std::string build_sse_stage_chunk(const std::string& id, int64_t created, const 
     out.append(",\"prompt_tokens\":");
     out.append(std::to_string(prompt_tokens));
   }
-  if (std::strcmp(phase, "loading") == 0 &&
-      (load_meta.total_bytes > 0u || load_meta.external_volume)) {
-    out.append(",\"done_bytes\":");
-    out.append(std::to_string(load_meta.done_bytes));
-    out.append(",\"total_bytes\":");
-    out.append(std::to_string(load_meta.total_bytes));
-    out.append(",\"read_bps\":");
-    out.append(std::to_string(load_meta.read_bps));
-    out.append(",\"external_volume\":");
-    out.append(load_meta.external_volume ? "true" : "false");
+  if (std::strcmp(phase, "prefill") == 0) {
+    if (done_tokens > 0u || cached_tokens > 0u) {
+      out.append(",\"done_tokens\":");
+      out.append(std::to_string(done_tokens));
+    }
+    if (cached_tokens > 0u) {
+      out.append(",\"cached_tokens\":");
+      out.append(std::to_string(cached_tokens));
+    }
+  }
+  if (std::strcmp(phase, "loading") == 0) {
+    if (!load_meta.subphase.empty()) {
+      out.append(",\"subphase\":");
+      out.append(json::quote_string(load_meta.subphase));
+    }
+    if (load_meta.total_layers > 0u) {
+      out.append(",\"done_layers\":");
+      out.append(std::to_string(load_meta.done_layers));
+      out.append(",\"total_layers\":");
+      out.append(std::to_string(load_meta.total_layers));
+    }
+    if (load_meta.total_bytes > 0u || load_meta.external_volume) {
+      out.append(",\"done_bytes\":");
+      out.append(std::to_string(load_meta.done_bytes));
+      out.append(",\"total_bytes\":");
+      out.append(std::to_string(load_meta.total_bytes));
+      out.append(",\"read_bps\":");
+      out.append(std::to_string(load_meta.read_bps));
+      out.append(",\"external_volume\":");
+      out.append(load_meta.external_volume ? "true" : "false");
+    }
   }
   out.append("}}\n\n");
   return out;
@@ -2682,6 +2714,9 @@ struct ServeServer::Impl {
     {
       std::lock_guard<std::mutex> lk(status_mu);
       status.loading_model = model;
+      status.load_subphase = "gguf_meta";
+      status.load_done_layers = 0;
+      status.load_total_layers = 0;
       status.external_volume = is_ext_vol;
       status.warm_done_bytes = 0;
       status.warm_total_bytes = 0;
@@ -2693,6 +2728,9 @@ struct ServeServer::Impl {
       ~LoadStatusGuard() {
         std::lock_guard<std::mutex> lk(self->status_mu);
         self->status.loading_model.clear();
+        self->status.load_subphase.clear();
+        self->status.load_done_layers = 0;
+        self->status.load_total_layers = 0;
         if (!succeeded) {
           self->status.external_volume = false;
           self->status.warm_done_bytes = 0;
@@ -2708,6 +2746,12 @@ struct ServeServer::Impl {
       status.warm_total_bytes = total;
       status.warm_bps = bps;
       status.external_volume = ext;
+    };
+    auto on_load_stage = [this](const char* subphase, uint32_t done_layers, uint32_t total_layers) {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.load_subphase = subphase ? subphase : "";
+      status.load_done_layers = done_layers;
+      status.load_total_layers = total_layers;
     };
 
     const uint32_t seq_len = (max_seq_len > 0) ? max_seq_len : config.default_max_seq_len;
@@ -2727,6 +2771,7 @@ struct ServeServer::Impl {
       opts.enable_ngram = true;
       opts.cancel_flag = cancel_flag;
       opts.progress_cb = on_load_progress;
+      opts.stage_cb = on_load_stage;
       auto getenv_compat = [](const char* primary, const char* legacy) -> const char* {
         if (const char* v = std::getenv(primary); v && v[0] != '\0') return v;
         if (const char* v = std::getenv(legacy); v && v[0] != '\0') return v;
@@ -2807,6 +2852,7 @@ struct ServeServer::Impl {
     opts.cache_path = cache_dir + "/md_llm_kernels.binarchive";
     opts.cancel_flag = cancel_flag;
     opts.progress_cb = on_load_progress;
+    opts.stage_cb = on_load_stage;
     if (!eng->load(blob_path, opts, err)) {
       out_http_status = (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ? 499 : 500;
       return false;
@@ -3538,6 +3584,9 @@ struct ServeServer::Impl {
                 status.warm_total_bytes,
                 status.warm_bps,
                 status.external_volume,
+                status.load_subphase,
+                status.load_done_layers,
+                status.load_total_layers,
             };
           };
           send_safe(build_sse_stage_chunk(comp_id, created, req.model, "loading", 0, 0,
@@ -3738,6 +3787,28 @@ struct ServeServer::Impl {
         gp.cancel_flag = cancel_flag.get();
 
         const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        std::atomic<uint32_t> prefill_done{0};
+        std::atomic<uint32_t> prefill_cached{0};
+        auto prefill_t0 = std::chrono::steady_clock::now();
+        auto last_prefill_push = prefill_t0 - std::chrono::milliseconds(200);
+        if (req.stream) {
+          gp.prefill_cb = [&](uint32_t done, uint32_t total, uint32_t cached) {
+            prefill_done.store(done, std::memory_order_release);
+            prefill_cached.store(cached, std::memory_order_release);
+            if (first_piece_seen.load(std::memory_order_acquire) ||
+                cancel_flag->load(std::memory_order_acquire)) {
+              return;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (done == total ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_prefill_push).count() >= 120) {
+              last_prefill_push = now;
+              int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - prefill_t0).count();
+              send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt,
+                                              {}, done, cached));
+            }
+          };
+        }
         StageHeartbeat prefill_hb;
         if (req.stream) {
           send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", 0, prompt_tok_cnt));
@@ -3746,7 +3817,9 @@ struct ServeServer::Impl {
                 cancel_flag->load(std::memory_order_acquire)) {
               return false;
             }
-            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt));
+            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt,
+                                                   {}, prefill_done.load(std::memory_order_acquire),
+                                                   prefill_cached.load(std::memory_order_acquire)));
           });
         }
 
@@ -3795,6 +3868,28 @@ struct ServeServer::Impl {
         gp.cancel_flag = cancel_flag.get();
 
         const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        std::atomic<uint32_t> prefill_done{0};
+        std::atomic<uint32_t> prefill_cached{0};
+        auto prefill_t0 = std::chrono::steady_clock::now();
+        auto last_prefill_push = prefill_t0 - std::chrono::milliseconds(200);
+        if (req.stream) {
+          gp.prefill_cb = [&](uint32_t done, uint32_t total, uint32_t cached) {
+            prefill_done.store(done, std::memory_order_release);
+            prefill_cached.store(cached, std::memory_order_release);
+            if (first_piece_seen.load(std::memory_order_acquire) ||
+                cancel_flag->load(std::memory_order_acquire)) {
+              return;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (done == total ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_prefill_push).count() >= 120) {
+              last_prefill_push = now;
+              int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - prefill_t0).count();
+              send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt,
+                                              {}, done, cached));
+            }
+          };
+        }
         StageHeartbeat prefill_hb;
         if (req.stream) {
           send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", 0, prompt_tok_cnt));
@@ -3803,7 +3898,9 @@ struct ServeServer::Impl {
                 cancel_flag->load(std::memory_order_acquire)) {
               return false;
             }
-            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt));
+            return send_safe(build_sse_stage_chunk(comp_id, created, req.model, "prefill", ms, prompt_tok_cnt,
+                                                   {}, prefill_done.load(std::memory_order_acquire),
+                                                   prefill_cached.load(std::memory_order_acquire)));
           });
         }
 

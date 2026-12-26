@@ -174,6 +174,9 @@ struct EngineStatus {
   bool warming = false;
   bool external_volume = false;
   std::string loading_model;
+  std::string load_subphase;
+  uint32_t load_done_layers = 0;
+  uint32_t load_total_layers = 0;
   uint64_t warm_done_bytes = 0;
   uint64_t warm_total_bytes = 0;
   uint64_t warm_bps = 0;

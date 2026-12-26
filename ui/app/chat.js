@@ -117,12 +117,40 @@
     const sec = formatWaitElapsed(elapsedMs);
     const suffix = sec ? ` · ${sec}` : '';
     const tokens = Number(stageTokens);
-    const tokText = Number.isFinite(tokens) && tokens > 0 ? ` (${Math.round(tokens)} tokens)` : '';
+    const doneTokens = Number(stageMeta?.doneTokens) || 0;
+    const tokText = Number.isFinite(tokens) && tokens > 0
+      ? (doneTokens > 0
+          ? ` (${Math.min(Math.round(doneTokens), Math.round(tokens))} / ${Math.round(tokens)} tokens)`
+          : ` (${Math.round(tokens)} tokens)`)
+      : '';
+    if (stage === 'waking') {
+      return `正在唤醒本机 Metal 推理引擎${suffix}…`;
+    }
+    if (stage === 'connecting') {
+      const prov = stageMeta?.provider ? ` ${stageMeta.provider}` : '';
+      return prov ? `正在连接${prov}${suffix}…` : `正在建立连接${suffix}…`;
+    }
     if (stage === 'loading') {
+      const sub = String(stageMeta?.subphase || '');
       const total = Number(stageMeta?.totalBytes) || 0;
       const done = Math.min(total, Math.max(0, Number(stageMeta?.doneBytes) || 0));
       const ext = Boolean(stageMeta?.externalVolume);
       const bps = Number(stageMeta?.readBps) || 0;
+      const totalLayers = Number(stageMeta?.totalLayers) || 0;
+      const doneLayers = Math.min(totalLayers, Math.max(0, Number(stageMeta?.doneLayers) || 0));
+      if (sub === 'gguf_meta' && total <= 0) {
+        return `正在解析模型结构与初始化 Metal 算子缓存${suffix}…`;
+      }
+      if (sub === 'metal_bind' && totalLayers > 0) {
+        return `正在绑定 GPU 层权重与重排量化矩阵 (${doneLayers}/${totalLayers} 层)${suffix}…`;
+      }
+      if (sub === 'ollama_load') {
+        const sizeLabel = total > 0 ? ` (${(total / (1024 ** 3)).toFixed(1)} GiB)` : '';
+        return `首次加载 · Ollama 正在从磁盘载入模型权重${sizeLabel}${suffix}…`;
+      }
+      if (sub === 'local_load') {
+        return `本机引擎正在载入模型权重或准备上下文${suffix}…`;
+      }
       if (total > 0) {
         const doneGiB = (done / (1024 ** 3)).toFixed(1);
         const totalGiB = (total / (1024 ** 3)).toFixed(1);
@@ -143,9 +171,166 @@
     return `正在等待模型响应${suffix}…`;
   }
 
-  // Allow Node unit tests to import renderMarkdown, formatNativeStats & formatWaitingStage cleanly without DOM globals
+  function formatIntComma(n) {
+    const num = Math.round(Number(n));
+    if (!Number.isFinite(num) || num <= 0) return '0';
+    return num.toLocaleString('en-US');
+  }
+
+  function describeWaitingStage(stage, stageTokens, elapsedMs, stageMeta) {
+    const meta = stageMeta && typeof stageMeta === 'object' ? stageMeta : {};
+    const phase = String(stage || '');
+    const sub = String(meta.subphase || '');
+    const elapsed = formatWaitElapsed(elapsedMs);
+    const elapsedNum = Number(elapsedMs) || 0;
+    const provider = String(meta.provider || '').trim();
+    const isColdStage = phase === 'waking' || phase === 'loading' || Boolean(meta.coldLoad);
+    const tokens = Math.max(0, Math.round(Number(stageTokens) || 0));
+    const doneTokens = Math.min(tokens || Infinity, Math.max(0, Math.round(Number(meta.doneTokens) || 0)));
+    const cachedTokens = Math.max(0, Math.round(Number(meta.cachedTokens) || 0));
+    const totalBytes = Number(meta.totalBytes) || 0;
+    const doneBytes = Math.min(totalBytes, Math.max(0, Number(meta.doneBytes) || 0));
+    const bps = Number(meta.readBps) || 0;
+    const ext = Boolean(meta.externalVolume);
+    const totalLayers = Math.max(0, Math.round(Number(meta.totalLayers) || 0));
+    const doneLayers = Math.min(totalLayers, Math.max(0, Math.round(Number(meta.doneLayers) || 0)));
+
+    // Only expand the staged progress card for real cold loads/queueing, long warm
+    // prefill (>= 1.8s), or long remote waits (>= 3.0s). Fast warm turns stay inline.
+    const isCard = isColdStage
+      || phase === 'queued'
+      || (phase === 'prefill' && elapsedNum >= 1800)
+      || elapsedNum >= 3000;
+    let pillLabel = (isColdStage || elapsedNum >= 2500) ? '等待响应' : '生成中';
+    let title = '正在等待模型响应';
+    let detail = '';
+    let hint = '';
+    let hintTone = '';
+    let progress = { mode: isCard ? 'indeterminate' : 'none', percent: 0 };
+
+    if (phase === 'waking') {
+      pillLabel = '启动引擎';
+      title = '正在启动本机 Metal 推理引擎';
+      detail = '初始化本地推理进程与统一内存上下文';
+      hint = '首次唤醒引擎约需 1–2 秒';
+      progress = { mode: 'indeterminate', percent: 0 };
+    } else if (phase === 'loading') {
+      pillLabel = '加载模型';
+      if (sub === 'metal_bind') {
+        title = '首次加载模型 · 初始化 GPU 层权重';
+        if (totalLayers > 0) {
+          const pct = Math.min(100, Math.max(2, Math.round((doneLayers / totalLayers) * 100)));
+          detail = `重排量化矩阵并绑定 Metal 驻留集 · 第 ${doneLayers} / ${totalLayers} 层`;
+          progress = { mode: 'determinate', percent: pct };
+        } else {
+          detail = '重排量化矩阵并提交 Metal 驻留集';
+          progress = { mode: 'indeterminate', percent: 0 };
+        }
+        hint = '即将完成模型装载并进入上下文预填充';
+      } else if (sub === 'ollama_load') {
+        title = '首次加载模型权重至内存';
+        detail = totalBytes > 0
+          ? `Ollama 正在从磁盘读取 ${(totalBytes / (1024 ** 3)).toFixed(1)} GiB 模型权重`
+          : 'Ollama 正在从磁盘读取模型权重至统一内存';
+        hint = '大模型首次冷启动通常需 20–40 秒，驻留内存后后续对话秒级响应';
+        progress = { mode: 'indeterminate', percent: 0 };
+      } else if (sub === 'local_load') {
+        title = '本机服务正在准备模型';
+        detail = `${provider || '本地引擎'} 正在加载模型权重或预填充上下文`;
+        hint = '首次冷启动耗时取决于模型体积与磁盘读写带宽';
+        progress = { mode: 'indeterminate', percent: 0 };
+      } else if (sub === 'gguf_meta' && totalBytes <= 0) {
+        title = '首次加载模型 · 解析权重结构';
+        detail = '读取 GGUF 元数据、词表与 Metal 算子二进制缓存';
+        hint = '首次加载需从磁盘读取权重，加载后将常驻内存，后续对话直接响应';
+        progress = { mode: 'indeterminate', percent: 0 };
+      } else if (totalBytes > 0) {
+        const doneGiB = (doneBytes / (1024 ** 3)).toFixed(1);
+        const totalGiB = (totalBytes / (1024 ** 3)).toFixed(1);
+        const pct = Math.min(100, Math.max(1, Math.round((doneBytes / totalBytes) * 100)));
+        const speed = formatThroughput(bps);
+        title = ext ? '首次加载模型 · 外置盘顺序读取权重' : '首次加载模型 · 载入权重至统一内存';
+        detail = `${doneGiB} / ${totalGiB} GiB${speed ? ` · ${speed}` : ''}`;
+        progress = { mode: 'determinate', percent: pct };
+        if (ext && elapsedNum >= 3000 && bps > 0 && bps < 150 * 1024 * 1024) {
+          hint = '检测到低速 USB 接口，建议改插雷电 / USB 3.2 接口以提升首次加载速度';
+          hintTone = 'warning';
+        } else {
+          hint = '首次加载完成后模型将常驻内存，后续对话无需重复读盘';
+        }
+      } else {
+        title = ext ? '首次加载模型 · 外置盘顺序读取权重' : '首次加载模型权重至统一内存';
+        detail = ext ? '正在从外置存储读取模型权重' : '正在从本机磁盘映射并载入模型权重';
+        hint = '首次加载完成后模型将常驻内存，后续对话无需重复读盘';
+        progress = { mode: 'indeterminate', percent: 0 };
+      }
+    } else if (phase === 'queued') {
+      pillLabel = '排队等待';
+      title = '正在等待上一条本机推理完成';
+      detail = '本机 GPU 按序执行推理请求，完成后自动开始';
+      progress = { mode: 'indeterminate', percent: 0 };
+    } else if (phase === 'prefill') {
+      pillLabel = (isColdStage || elapsedNum >= 1800) ? '预填充' : '生成中';
+      title = '正在预填充上下文';
+      if (sub === 'ollama_prefill') {
+        detail = '模型权重已驻留内存 · Ollama 正在计算上下文注意力';
+        progress = { mode: isCard ? 'indeterminate' : 'none', percent: 0 };
+      } else if (doneTokens > 0 && tokens > 0) {
+        const pct = Math.min(100, Math.max(2, Math.round((doneTokens / tokens) * 100)));
+        const cachePart = cachedTokens > 0 ? ` · 已复用前缀 ${formatIntComma(cachedTokens)}` : '';
+        detail = `${formatIntComma(doneTokens)} / ${formatIntComma(tokens)} tokens${cachePart}`;
+        progress = { mode: isCard ? 'determinate' : 'none', percent: isCard ? pct : 0 };
+      } else if (tokens > 0) {
+        const cachePart = cachedTokens > 0 ? ` · 已复用前缀 ${formatIntComma(cachedTokens)}` : '';
+        detail = `共 ${formatIntComma(tokens)} tokens${cachePart}`;
+        progress = { mode: isCard ? 'indeterminate' : 'none', percent: 0 };
+      } else {
+        detail = '模型已就绪 · 正在编码输入消息并计算首字';
+        progress = { mode: isCard ? 'indeterminate' : 'none', percent: 0 };
+      }
+    } else if (phase === 'connecting') {
+      pillLabel = elapsedNum >= 1800 ? '连接中' : '生成中';
+      title = '正在连接模型服务';
+      detail = provider ? `${provider} · 正在建立连接并发送消息` : '正在建立连接并发送消息';
+      progress = { mode: isCard ? 'indeterminate' : 'none', percent: 0 };
+    } else {
+      pillLabel = (isColdStage || elapsedNum >= 2500) ? '等待响应' : '生成中';
+      title = '正在等待模型响应';
+      detail = provider ? `${provider} · 请求已送达，等待首字返回` : '';
+      progress = { mode: isCard ? 'indeterminate' : 'none', percent: 0 };
+    }
+
+    // Only show the 3-step cold-start pipeline when an actual engine wake or model load occurred.
+    let steps = null;
+    if (isColdStage) {
+      const s1 = (phase === 'waking' || phase === 'connecting' || phase === 'queued') ? 'active' : 'done';
+      const s2 = phase === 'loading'
+        ? 'active'
+        : (phase === 'prefill' || sub === 'stream_open' ? 'done' : 'pending');
+      const s3 = (phase === 'prefill' || sub === 'stream_open') ? 'active' : 'pending';
+      steps = [
+        { label: '连接引擎', state: s1 },
+        { label: '加载模型', state: s2 },
+        { label: '预填充上下文', state: s3 },
+      ];
+    }
+
+    return {
+      mode: isCard ? 'card' : 'inline',
+      pillLabel,
+      title,
+      detail,
+      hint,
+      hintTone,
+      elapsed,
+      progress,
+      steps,
+    };
+  }
+
+  // Allow Node unit tests to import renderMarkdown, formatNativeStats, formatWaitingStage & describeWaitingStage cleanly without DOM globals
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { renderMarkdown, inlineMd, formatNativeStats, formatWaitingStage };
+    module.exports = { renderMarkdown, inlineMd, formatNativeStats, formatWaitingStage, describeWaitingStage };
     return;
   }
 
@@ -295,6 +480,106 @@
     return secs ? `已思考 ${secs}` : '思考过程';
   }
 
+  function streamPillLabel(m) {
+    if (m.content) return '生成中';
+    if (m.reasoning) return '思考中';
+    const elapsed = Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0;
+    return describeWaitingStage(m.stage, m.stageTokens, elapsed, m.stageMeta).pillLabel;
+  }
+
+  function stageStepsHtml(steps) {
+    if (!Array.isArray(steps) || !steps.length) return '';
+    return steps.map((s, idx) => {
+      const marker = s.state === 'done' ? '✓' : (s.state === 'active' ? '●' : String(idx + 1));
+      return `<span class="chat-stage-step is-${s.state}"><span class="chat-stage-step-dot" aria-hidden="true">${marker}</span><span>${h(s.label)}</span></span>`;
+    }).join('<span class="chat-stage-sep" aria-hidden="true">›</span>');
+  }
+
+  function waitingCardMetaText(info) {
+    const parts = [];
+    if (info.progress.mode === 'determinate') parts.push(`${info.progress.percent}%`);
+    if (info.elapsed) parts.push(info.elapsed);
+    return parts.join(' · ');
+  }
+
+  function waitingHtml(m) {
+    const elapsed = Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0;
+    const info = describeWaitingStage(m.stage, m.stageTokens, elapsed, m.stageMeta);
+    if (info.mode === 'inline') {
+      const waitText = formatWaitingStage(m.stage, m.stageTokens, elapsed, m.stageMeta);
+      return `<div class="chat-waiting"><div class="chat-typing"><span></span><span></span><span></span></div><span id="chat-stream-wait-label">${h(waitText)}</span></div>`;
+    }
+    const metaText = waitingCardMetaText(info);
+    const barHtml = info.progress.mode === 'determinate'
+      ? `<progress class="chat-stage-progress" id="chat-stage-progress" max="100" value="${info.progress.percent}"></progress>`
+      : `<div class="chat-stage-bar is-indeterminate" id="chat-stage-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="chat-stage-bar-fill"></div></div>`;
+    return `<div class="chat-stage-card" id="chat-stage-card" data-progress-mode="${info.progress.mode}">
+      ${info.steps ? `<div class="chat-stage-steps" id="chat-stage-steps">${stageStepsHtml(info.steps)}</div>` : '<div class="chat-stage-steps" id="chat-stage-steps" hidden></div>'}
+      <div class="chat-stage-head">
+        <span class="chat-stage-title" id="chat-stage-title">${h(info.title)}</span>
+        <span class="chat-stage-meta mono" id="chat-stage-meta">${h(metaText)}</span>
+      </div>
+      ${barHtml}
+      <div class="chat-stage-detail mono" id="chat-stage-detail"${info.detail ? '' : ' hidden'}>${h(info.detail)}</div>
+      <div class="chat-stage-hint${info.hintTone === 'warning' ? ' is-warning' : ''}" id="chat-stage-hint"${info.hint ? '' : ' hidden'}>${h(info.hint)}</div>
+    </div>`;
+  }
+
+  function patchWaitingDOM(m) {
+    const pill = $('chat-stream-pill');
+    if (pill) pill.textContent = streamPillLabel(m);
+    if (m.content || m.reasoning) return;
+    const body = $('chat-stream-body');
+    if (!body) return;
+    const elapsed = Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0;
+    const info = describeWaitingStage(m.stage, m.stageTokens, elapsed, m.stageMeta);
+    if (info.mode === 'inline') {
+      const waitEl = $('chat-stream-wait-label');
+      const waitText = formatWaitingStage(m.stage, m.stageTokens, elapsed, m.stageMeta);
+      if (waitEl) {
+        waitEl.textContent = waitText;
+      } else {
+        body.innerHTML = waitingHtml(m);
+      }
+      return;
+    }
+    const card = $('chat-stage-card');
+    if (!card || card.dataset.progressMode !== info.progress.mode) {
+      body.innerHTML = waitingHtml(m);
+      return;
+    }
+    const stepsEl = $('chat-stage-steps');
+    if (stepsEl) {
+      if (info.steps) {
+        stepsEl.hidden = false;
+        const nextSteps = stageStepsHtml(info.steps);
+        if (stepsEl.innerHTML !== nextSteps) stepsEl.innerHTML = nextSteps;
+      } else {
+        stepsEl.hidden = true;
+      }
+    }
+    const titleEl = $('chat-stage-title');
+    if (titleEl && titleEl.textContent !== info.title) titleEl.textContent = info.title;
+    const metaEl = $('chat-stage-meta');
+    const metaText = waitingCardMetaText(info);
+    if (metaEl && metaEl.textContent !== metaText) metaEl.textContent = metaText;
+    const progEl = $('chat-stage-progress');
+    if (info.progress.mode === 'determinate' && progEl) {
+      progEl.value = info.progress.percent;
+    }
+    const detailEl = $('chat-stage-detail');
+    if (detailEl) {
+      detailEl.hidden = !info.detail;
+      if (detailEl.textContent !== info.detail) detailEl.textContent = info.detail;
+    }
+    const hintEl = $('chat-stage-hint');
+    if (hintEl) {
+      hintEl.hidden = !info.hint;
+      hintEl.classList.toggle('is-warning', info.hintTone === 'warning');
+      if (hintEl.textContent !== info.hint) hintEl.textContent = info.hint;
+    }
+  }
+
   function bubbleHtml(m, index, isLast) {
     if (m.role === 'user') {
       const images = [];
@@ -349,14 +634,13 @@
     if (m.streaming) {
       let bodyInner = '';
       if (!m.content && !m.reasoning) {
-        const waitText = formatWaitingStage(m.stage, m.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0, m.stageMeta);
-        bodyInner = `<div class="chat-waiting"><div class="chat-typing"><span></span><span></span><span></span></div><span id="chat-stream-wait-label">${h(waitText)}</span></div>`;
+        bodyInner = waitingHtml(m);
       } else if (m.content) {
         bodyInner = renderMarkdown(m.content) + '<span class="chat-caret" aria-hidden="true"></span>';
       }
       return `<div class="chat-row assistant is-streaming" data-msg-index="${index}" id="chat-stream-row">
         <div class="chat-msg-col assistant">
-          <div class="chat-assistant-head"><span class="chat-assistant-badge streaming">${icon('spark')}</span><span>${h(modelLabel)}</span><span class="chat-stream-pill">生成中</span></div>
+          <div class="chat-assistant-head"><span class="chat-assistant-badge streaming">${icon('spark')}</span><span>${h(modelLabel)}</span><span class="chat-stream-pill" id="chat-stream-pill">${h(streamPillLabel(m))}</span></div>
           <div class="chat-bubble assistant">
             <div id="chat-stream-reasoning-slot">${reasoningHtml}</div>
             <div class="chat-body" id="chat-stream-body">${bodyInner}</div>
@@ -830,7 +1114,9 @@
       }
     }
 
-    // 2. Update answer body surgically
+    // 2. Update answer body & header pill surgically
+    const pill = $('chat-stream-pill');
+    if (pill) pill.textContent = streamPillLabel(last);
     const body = $('chat-stream-body');
     if (body) {
       if (last.content) {
@@ -838,13 +1124,7 @@
       } else if (last.reasoning) {
         body.innerHTML = '';
       } else {
-        const waitEl = $('chat-stream-wait-label');
-        const waitText = formatWaitingStage(last.stage, last.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0, last.stageMeta);
-        if (waitEl) {
-          waitEl.textContent = waitText;
-        } else {
-          body.innerHTML = `<div class="chat-waiting"><div class="chat-typing"><span></span><span></span><span></span></div><span id="chat-stream-wait-label">${h(waitText)}</span></div>`;
-        }
+        patchWaitingDOM(last);
       }
     }
 
@@ -869,7 +1149,17 @@
 
   // ---- Core Send / Retry / Regenerate ----
   async function runStream({ retry = false, regenerate = false } = {}) {
-    const assistant = { role: 'assistant', content: '', reasoning: '', streaming: true };
+    // Always start neutral (inline dots); only show the cold-load card when backend
+    // telemetry (/api/chat/stage or SSE x_mako_stage) confirms waking or loading.
+    const assistant = {
+      role: 'assistant',
+      content: '',
+      reasoning: '',
+      streaming: true,
+      stage: '',
+      stageTokens: 0,
+      stageMeta: null,
+    };
     Chat.messages.push(assistant);
     Chat.streaming = true;
     Chat.abort = new AbortController();
@@ -893,13 +1183,60 @@
       });
 
     let wasAborted = false;
+    let headersReceived = false;
+    let stagePollTimer = 0;
+    const reqId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID()
+      : `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+    const stopStagePoll = () => {
+      if (stagePollTimer) {
+        clearTimeout(stagePollTimer);
+        stagePollTimer = 0;
+      }
+    };
+
+    const scheduleStagePoll = (delayMs) => {
+      stopStagePoll();
+      if (headersReceived || !Chat.streaming) return;
+      stagePollTimer = setTimeout(async () => {
+        stagePollTimer = 0;
+        if (headersReceived || !Chat.streaming || assistant.content || assistant.reasoning) return;
+        try {
+          const snap = await api('chat/stage?id=' + encodeURIComponent(reqId));
+          if (!headersReceived && Chat.streaming && !assistant.content && !assistant.reasoning && snap && snap.phase) {
+            const prevMeta = assistant.stageMeta || {};
+            const snapPhase = snap.phase || '';
+            const snapCold = snapPhase === 'waking' || snapPhase === 'loading' || Boolean(snap.cold_load) || Boolean(prevMeta.coldLoad);
+            assistant.stage = snapPhase;
+            if (Number(snap.prompt_tokens) > 0) assistant.stageTokens = Number(snap.prompt_tokens);
+            assistant.stageMeta = {
+              subphase: snap.subphase || '',
+              provider: snap.provider || prevMeta.provider || '',
+              localEngine: Boolean(snap.local_engine || prevMeta.localEngine),
+              coldLoad: snapCold,
+              doneBytes: Number(snap.done_bytes) || 0,
+              totalBytes: Number(snap.total_bytes) || 0,
+              readBps: Number(snap.read_bps) || 0,
+              doneLayers: Number(snap.done_layers) || 0,
+              totalLayers: Number(snap.total_layers) || 0,
+              doneTokens: Number(snap.done_tokens) || 0,
+              cachedTokens: Number(snap.cached_tokens) || 0,
+              externalVolume: Boolean(snap.external_volume),
+            };
+            patchWaitingDOM(assistant);
+          }
+        } catch { /* best-effort */ }
+        if (!headersReceived && Chat.streaming && !assistant.content && !assistant.reasoning) {
+          scheduleStagePoll(380);
+        }
+      }, delayMs);
+    };
+
     const waitTicker = setInterval(() => {
       if (!Chat.streaming) return;
       if (!assistant.content && !assistant.reasoning) {
-        const waitEl = $('chat-stream-wait-label');
-        if (waitEl) {
-          waitEl.textContent = formatWaitingStage(assistant.stage, assistant.stageTokens, Chat.streamStartAt ? Date.now() - Chat.streamStartAt : 0, assistant.stageMeta);
-        }
+        patchWaitingDOM(assistant);
       } else if (assistant.reasoning && !assistant.content) {
         const rLabel = $('chat-stream-reasoning-label');
         if (rLabel) rLabel.textContent = reasoningSummaryLabel(assistant);
@@ -914,15 +1251,20 @@
       if (retry) payload.retry = true;
       if (regenerate) payload.regenerate = true;
 
+      scheduleStagePoll(180);
+
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: {
           Authorization: 'Bearer ' + sessionStorage.getItem('mako-session'),
           'Content-Type': 'application/json',
+          'X-Mako-Request-Id': reqId,
         },
         body: JSON.stringify(payload),
         signal: Chat.abort.signal,
       });
+      headersReceived = true;
+      stopStagePoll();
       if (!res.ok) {
         let msg = '请求失败（HTTP ' + res.status + '）';
         try { const d = await res.json(); msg = d.error?.message || msg; } catch {}
@@ -955,17 +1297,39 @@
             }
             const stageEv = ev.x_mako_stage || ev.x_modeldock_stage;
             if (stageEv && typeof stageEv === 'object') {
-              assistant.stage = stageEv.phase || '';
+              const prevMeta = assistant.stageMeta || {};
+              const phase = stageEv.phase || '';
+              assistant.stage = phase;
               assistant.stageTokens = Number(stageEv.prompt_tokens) || 0;
-              if (stageEv.phase === 'loading') {
+              const wasCold = Boolean(prevMeta.coldLoad || phase === 'loading');
+              if (phase === 'loading') {
                 assistant.stageMeta = {
+                  subphase: stageEv.subphase || '',
+                  provider: prevMeta.provider || 'Mako Native',
+                  localEngine: true,
+                  coldLoad: true,
                   doneBytes: Number(stageEv.done_bytes) || 0,
                   totalBytes: Number(stageEv.total_bytes) || 0,
                   readBps: Number(stageEv.read_bps) || 0,
+                  doneLayers: Number(stageEv.done_layers) || 0,
+                  totalLayers: Number(stageEv.total_layers) || 0,
                   externalVolume: Boolean(stageEv.external_volume),
                 };
+              } else if (phase === 'prefill') {
+                assistant.stageMeta = {
+                  subphase: stageEv.subphase || '',
+                  provider: prevMeta.provider || 'Mako Native',
+                  localEngine: true,
+                  coldLoad: wasCold,
+                  doneTokens: Number(stageEv.done_tokens) || 0,
+                  cachedTokens: Number(stageEv.cached_tokens) || 0,
+                };
               } else {
-                assistant.stageMeta = null;
+                assistant.stageMeta = {
+                  provider: prevMeta.provider || 'Mako Native',
+                  localEngine: true,
+                  coldLoad: wasCold,
+                };
               }
               chatSchedulePaint();
             }
@@ -998,6 +1362,8 @@
         assistant.error = e.message;
       }
     } finally {
+      headersReceived = true;
+      stopStagePoll();
       clearInterval(waitTicker);
       if (Chat.reasonStartAt && !Chat.reasonDurationMs) {
         Chat.reasonDurationMs = Date.now() - Chat.reasonStartAt;

@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const providers = require('../pkg/makocore/providers.json');
 const nativeUI = require('../ui/app/native.js');
-const { formatNativeStats, formatWaitingStage } = require('../ui/app/chat.js');
+const { formatNativeStats, formatWaitingStage, describeWaitingStage } = require('../ui/app/chat.js');
 
 test('providers.json includes native-metal at the top of 本机服务', () => {
   const localPresets = providers.filter(p => p.group === '本机服务');
@@ -78,6 +78,108 @@ test('chat.js formatWaitingStage formats loading, prefill, queued and default wa
   assert.equal(formatWaitingStage('prefill', 103, 65000), '正在预填充上下文 (103 tokens) · 1m 05s…');
   assert.equal(formatWaitingStage('queued', 0, 3000), '正在等待上一条本地推理完成 · 3s…');
   assert.equal(formatWaitingStage('', 0, 5000), '正在等待模型响应 · 5s…');
+  assert.equal(formatWaitingStage('waking', 0, 2000), '正在唤醒本机 Metal 推理引擎 · 2s…');
+  assert.equal(
+    formatWaitingStage('loading', 0, 4000, { subphase: 'metal_bind', doneLayers: 24, totalLayers: 41 }),
+    '正在绑定 GPU 层权重与重排量化矩阵 (24/41 层) · 4s…'
+  );
+  assert.equal(
+    formatWaitingStage('loading', 0, 15000, { subphase: 'ollama_load', totalBytes: 36077725280 }),
+    '首次加载 · Ollama 正在从磁盘载入模型权重 (33.6 GiB) · 15s…'
+  );
+  assert.equal(
+    formatWaitingStage('prefill', 2699, 3000, { doneTokens: 1024 }),
+    '正在预填充上下文 (1024 / 2699 tokens) · 3s…'
+  );
+});
+
+test('chat.js describeWaitingStage builds staged progress view-models for Native, Ollama, and cloud routes', () => {
+  // Fast cloud call stays lightweight inline mode
+  const fastCloud = describeWaitingStage('connecting', 0, 500, { subphase: 'remote_connect', provider: '百炼' });
+  assert.equal(fastCloud.mode, 'inline');
+  assert.equal(fastCloud.pillLabel, '生成中');
+  assert.equal(fastCloud.steps, null);
+
+  // Fast warm local turn (Native or Ollama already in memory) NEVER shows the loading card
+  const warmFast = describeWaitingStage('prefill', 128, 400, {
+    subphase: 'ollama_prefill',
+    provider: 'Ollama',
+    localEngine: true,
+    coldLoad: false,
+  });
+  assert.equal(warmFast.mode, 'inline');
+  assert.equal(warmFast.pillLabel, '生成中');
+  assert.equal(warmFast.steps, null);
+
+  // Native external-SSD prewarm determinate byte progress + slow USB warning (cold load -> immediate 3-step card)
+  const slowUsb = describeWaitingStage('loading', 0, 5000, {
+    subphase: 'prewarm',
+    localEngine: true,
+    coldLoad: true,
+    externalVolume: true,
+    doneBytes: 12.4 * (1024 ** 3),
+    totalBytes: 33.6 * (1024 ** 3),
+    readBps: 40 * (1024 ** 2),
+  });
+  assert.equal(slowUsb.mode, 'card');
+  assert.equal(slowUsb.pillLabel, '加载模型');
+  assert.equal(slowUsb.progress.mode, 'determinate');
+  assert.equal(slowUsb.progress.percent, 37);
+  assert.equal(slowUsb.hintTone, 'warning');
+  assert.equal(slowUsb.steps[0].state, 'done');
+  assert.equal(slowUsb.steps[1].state, 'active');
+  assert.equal(slowUsb.steps[2].state, 'pending');
+
+  // Native metal_bind determinate layer progress
+  const bind = describeWaitingStage('loading', 0, 28000, {
+    subphase: 'metal_bind',
+    localEngine: true,
+    coldLoad: true,
+    doneLayers: 20,
+    totalLayers: 40,
+  });
+  assert.equal(bind.progress.mode, 'determinate');
+  assert.equal(bind.progress.percent, 50);
+  assert.match(bind.detail, /20 \/ 40 层/);
+
+  // Local Ollama cold load -> immediate 3-step card even at 100ms
+  const ollamaCold = describeWaitingStage('loading', 0, 100, {
+    subphase: 'ollama_load',
+    provider: 'Ollama',
+    localEngine: true,
+    coldLoad: true,
+    totalBytes: 36077725280,
+  });
+  assert.equal(ollamaCold.mode, 'card');
+  assert.equal(ollamaCold.progress.mode, 'indeterminate');
+  assert.match(ollamaCold.detail, /33\.6 GiB/);
+  assert.equal(ollamaCold.steps[1].label, '加载模型');
+
+  // Post-cold prefill keeps 3-step cold pipeline so card doesn't collapse mid-cold-start
+  const postColdPrefill = describeWaitingStage('prefill', 1024, 300, {
+    localEngine: true,
+    coldLoad: true,
+    doneTokens: 512,
+  });
+  assert.equal(postColdPrefill.mode, 'card');
+  assert.equal(postColdPrefill.pillLabel, '预填充');
+  assert.equal(postColdPrefill.steps[1].state, 'done');
+  assert.equal(postColdPrefill.steps[2].state, 'active');
+
+  // Long warm prefill (>= 1.8s) shows prefill-only progress card with NO loading steps
+  const warmLongPrefill = describeWaitingStage('prefill', 2699, 2200, {
+    localEngine: true,
+    coldLoad: false,
+    doneTokens: 1024,
+    cachedTokens: 512,
+  });
+  assert.equal(warmLongPrefill.mode, 'card');
+  assert.equal(warmLongPrefill.pillLabel, '预填充');
+  assert.equal(warmLongPrefill.progress.mode, 'determinate');
+  assert.equal(warmLongPrefill.progress.percent, 38);
+  assert.equal(warmLongPrefill.steps, null);
+  assert.match(warmLongPrefill.detail, /1,024 \/ 2,699 tokens/);
+  assert.match(warmLongPrefill.detail, /已复用前缀 512/);
 });
 
 test('native.js specBadge and formatSpecFoot render DFlash2, MTP fallback, and none cleanly', () => {

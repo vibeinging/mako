@@ -3,6 +3,10 @@
 (() => {
   const valid = value => ['system', 'light', 'dark'].includes(value);
   const root = document.documentElement;
+  if (typeof location !== 'undefined' && location && typeof location.search === 'string') {
+    const embedMode = new URLSearchParams(location.search).get('embed');
+    if (embedMode === 'chat') root.dataset.embed = 'chat';
+  }
   const storageKey = root.dataset?.themeStorageKey || 'mako-theme';
   const media = matchMedia('(prefers-color-scheme: dark)');
   const bridge = window.webkit?.messageHandlers?.native;
@@ -42,6 +46,7 @@
     try { localStorage.setItem(storageKey, value); } catch {}
     apply();
   }
+  window.DesktopAppearance = { set: choose };
   apply();
   document.addEventListener('DOMContentLoaded', () => paint(root.dataset.colorMode), {once: true});
   document.addEventListener('change', event => {
