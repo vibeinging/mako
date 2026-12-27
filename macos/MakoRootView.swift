@@ -394,7 +394,7 @@ struct MakoRootView: View {
                 }
                 serviceStatusCard
                 HStack {
-                    Text("Mako v\(store.appState?.version ?? "0.6.0")")
+                    Text("Mako v\(store.appState?.version ?? "0.8.0")")
                     Spacer()
                     Text("LOCAL ONLY")
                         .font(.system(size: 9.5, design: .monospaced))
@@ -796,7 +796,7 @@ struct MenuBarPopoverView: View {
                         .frame(width: 7, height: 7)
                     Text("Mako")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("v\(store.appState?.version ?? "0.6.0")")
+                    Text("v\(store.appState?.version ?? "0.8.0")")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }

@@ -15,7 +15,7 @@ At the same time, a loopback gateway on `127.0.0.1:17321` keeps cloud API keys e
   <b>English</b> &nbsp;|&nbsp;
   <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp;
   <code>macOS 13+ Apple Silicon</code> &nbsp;|&nbsp;
-  <a href="https://github.com/vibeinging/mako/releases/tag/v0.7.0">Download v0.7.0</a> &nbsp;|&nbsp;
+  <a href="https://github.com/vibeinging/mako/releases/tag/v0.8.0">Download v0.8.0</a> &nbsp;|&nbsp;
   <a href="LICENSE">MIT License</a>
 </p>
 
@@ -31,7 +31,7 @@ At the same time, a loopback gateway on `127.0.0.1:17321` keeps cloud API keys e
 Weights, embedding tables, and long-context KV caches quickly exceed 16 GB / 24 GB Unified Memory; running `.gguf` directly from USB SSDs stalls on random page faults.
 - **CPU-side embedding offload**: Keeps `13.11 GiB` per-layer embeddings (PLE) of `Qwen4-35B` on CPU (`0 GiB` GPU memory).
 - **Lossless external-SSD paging & adaptive pruning**: Three-tier Flash-MoE paging (`L1` Unified Memory + `L2` internal NVMe `.l2cache` + `L3` external SSD) sustains **`33.7 ± 0.4 tok/s`** in a `16 GiB` budget (`100%` SHA-256 bit-exact), alongside optional zero-text REAP static pruning.
-- **Tiered NVMe KV caching (`v0.8` source branch)**: **Flash-KV** pages cold KV blocks to internal NVMe with hardware AES-256-GCM encryption (cutting `128K` GPU KV memory from `3,256.0 MiB` to **`180.81 MiB`**, `-94.4%`) and persists encrypted `.mkvc` prefix snapshots across restarts.
+- **Tiered NVMe KV caching (`v0.8.0`)**: **Flash-KV** pages cold KV blocks to internal NVMe with hardware AES-256-GCM encryption (cutting `128K` GPU KV memory from `3,256.0 MiB` to **`180.81 MiB`**, `-94.4%`) and persists encrypted `.mkvc` prefix snapshots across restarts.
 
 ### 2. Scattered plaintext `.env` keys across Coding Agents
 When using Claude Code, Codex CLI, and Cursor side by side, API keys often end up in plaintext project files, and switching between Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, and local models requires editing environment variables repeatedly.
@@ -81,13 +81,13 @@ Requires **`macOS 13+ Apple Silicon`** (building from source also requires Xcode
 ### Step 1: Install and launch
 
 ```bash
-# Option A: Prebuilt release (v0.7.0 from https://github.com/vibeinging/mako/releases/tag/v0.7.0)
-shasum -a 256 -c Mako-0.7.0-macos-arm64.zip.sha256
-unzip -q Mako-0.7.0-macos-arm64.zip -d /Applications/
+# Option A: Prebuilt release (v0.8.0 from https://github.com/vibeinging/mako/releases/tag/v0.8.0)
+shasum -a 256 -c Mako-0.8.0-macos-arm64.zip.sha256
+unzip -q Mako-0.8.0-macos-arm64.zip -d /Applications/
 xattr -dr com.apple.quarantine /Applications/Mako.app   # Ad-hoc signed open-source build
 open /Applications/Mako.app
 
-# Option B: Build from source (includes v0.8 Flash-KV; use ./scripts/build-next.sh --install for isolated side-by-side Mako Next)
+# Option B: Build from source (use ./scripts/build-next.sh --install for isolated side-by-side Mako Next)
 git clone https://github.com/vibeinging/mako.git && cd mako
 ./scripts/build.sh && cp -R build/Mako.app /Applications/ && open /Applications/Mako.app
 ```
@@ -177,7 +177,7 @@ Or link the built-in agent skill [`skills/mako/SKILL.md`](skills/mako/SKILL.md):
 
 - **General LLM Batched Prefill & Embeddings (`v0.7.0` real weights)**: `mma32` (`B=64`) accelerates dense `Qwen3-0.6B` prefill by **`6.49×`** and `Qwen3-MoE-2.4B` by **`2.71×`** with zero decode regression. Native Metal `bge-m3:latest` achieves **`0.999984–0.999994`** cosine parity vs local Ollama across 8 benchmarks up to `1,550` tokens at **`2,094 tok/s`** warm throughput.
 
-### C. Flash-KV Tiered NVMe Cache & Encrypted Prefix Store (`v0.8` source branch, `Qwen4-35B-A3B-Q4_K_M`, `--no-dflash`)
+### C. Flash-KV Tiered NVMe Cache & Encrypted Prefix Store (`v0.8.0`, `Qwen4-35B-A3B-Q4_K_M`, `--no-dflash`)
 
 | Experiment | Configuration & Scale | Measured Result | Baseline / Quality Check |
 | --- | --- | --- | --- |
@@ -193,7 +193,7 @@ Or link the built-in agent skill [`skills/mako/SKILL.md`](skills/mako/SKILL.md):
 - **Speculative Routing & Fast-Math Boundary**: Wide `M=5..7 DFlash2` suffers 30–42 unique expert fan-out in 256-expert MoE (`44.0–51.9 tok/s`), so greedy defaults to fused `M=2 MTP` while `DFlash2` serves `temp>0`. Under `MTLMathModeFast`, `M=2` matches `M=1` bit-for-bit for the first `230–1,621` tokens before rare FP32 FMA tie-flips on near-equal logits.
 - **`12 GiB` L2 Working-Set Ceiling**: Although `.l2cache` recycles cold slots via crash-safe Clock eviction across domain shifts within its `MAKO_L2_MAX_GIB` cap, `512`-token generation under `12 GiB` exceeds the `8 GiB` L2 working set (`17.9 tok/s`); use `16 GiB` budget or REAP pruning for heavy long-horizon workloads.
 - **Lossy Pruning & Scope**: Static REAP pruning increases out-of-domain KL divergence (keep the full model alongside slim variants). Dynamic Flash-MoE excels on high-sparsity MoE (`64–256` experts, `<10%` active) but thrashes on low-sparsity `4-expert / top-2` models when pool slots fall below `top_k`/layer (keep `auto`/`full` when RAM fits). Multi-segment HTTP `Range` downloads saturate link bandwidth on single-WAN-capped networks without exceeding link capacity.
-- **Flash-KV Thresholds & Negative Results (`v0.8` branch)**: `Qwen4` allocates a fixed `4,160`-token physical pool, so prompts with `<= 4,160` tokens see **zero GPU KV savings** (keep default `full` for short prompts). Per-step refresh (`ri=1`) is a clear negative result (`8K` decode drops to `35.7 ± 1.2 tok/s`, `-24.1%`, `p99=59.28 ms`; default is `ri=16`). At `16K`, `FP16` prefill averages `237.8 ± 17.0 tok/s` (`-25.9%` vs `full_fp16`). `.mkvc` currently saves snapshots only at the end of prefill (not at intermediate `checkpoint_pos` boundaries). General GQA/MHA `Quest` (`B=16`) passes synthetic unit tests (`md_llm_test` `10A`/`10B` max KL `< 7e-5`) and awaits real-weight long-context evaluation.
+- **Flash-KV Thresholds & Negative Results (`v0.8.0`)**: `Qwen4` allocates a fixed `4,160`-token physical pool, so prompts with `<= 4,160` tokens see **zero GPU KV savings** (keep default `full` for short prompts). Per-step refresh (`ri=1`) is a clear negative result (`8K` decode drops to `35.7 ± 1.2 tok/s`, `-24.1%`, `p99=59.28 ms`; default is `ri=16`). At `16K`, `FP16` prefill averages `237.8 ± 17.0 tok/s` (`-25.9%` vs `full_fp16`). `.mkvc` currently saves snapshots only at the end of prefill (not at intermediate `checkpoint_pos` boundaries). General GQA/MHA `Quest` (`B=16`) passes synthetic unit tests (`md_llm_test` `10A`/`10B` max KL `< 7e-5`) and awaits real-weight long-context evaluation.
 
 ---
 
@@ -271,7 +271,7 @@ Endpoints: `/v1/messages`, `/v1/messages/count_tokens`, `/v1/chat/completions`, 
    - **Flash-MoE Paging**: Coordinates `L1` unified-memory 2Q slots, `L2` persistent exclusive internal-NVMe `.l2cache` (single `preadv`, `250 ms` idle-gated writes, crash-safe Clock slot recycling at cap), and `L3` external SSD via First-Miss Trap-and-Resume (`100%` SHA-256 bit-exact).
    - **Zero-Text REAP Pruning (`md_prune` / `mako prune`)**: Tracks only committed-token expert hit counts and output-norm saliency in `.eprof`, then runs two-pass streaming export (`<50 MiB` peak RAM) with `--external-ple` and `--anchor-weight`.
 4. **Full-FP32 `B=512` Prefill, `32k` Context & 4-Slot LRU Hybrid Prefix Cache**: Combines 2D stride-padded MMA (`64×32` / `32×32`), 256-thread parallel Top-8 histogram routing + GPU indirect-dispatch cold/hot `mma16` MoE (`B=512` full residency; `B=128` dynamic Flash-MoE via `kMaxTrapMissingIds=256`), 4-row register-resident Gated DeltaNet recurrence, and single-pass causal GQA / `B=32` QSA sub-batching; auto-scales lossless FP16 KV up to `32,768` tokens, supports native OpenAI/Anthropic Tool Calling, and cancels at layer boundaries in `<5 ms`.
-5. **Flash-KV Tiered NVMe Cache & Persistent Prefix Store (`v0.8` source branch)**: `QsaTieredKvManager` (`4,160`-token fixed layout = `2,048` hot ring + `64` sinks + `2,048` working set, `1,024`-token `idx_k_raw` ring, `tail_cap=64` to prevent tail-batch read amplification) and `QuestTieredKvManager` (`B=16` outward-rounded FP16 `[min_k, max_k]` bounding boxes); ARMv8 hardware AES-256-GCM + PMULL GHASH, `F_NOCACHE` sorted contiguous run coalescing with `dispatch_apply` parallel I/O, and HMAC-SHA256 atomic `.mkvc` snapshots with LRU eviction.
+5. **Flash-KV Tiered NVMe Cache & Persistent Prefix Store (`v0.8.0`)**: `QsaTieredKvManager` (`4,160`-token fixed layout = `2,048` hot ring + `64` sinks + `2,048` working set, `1,024`-token `idx_k_raw` ring, `tail_cap=64` to prevent tail-batch read amplification) and `QuestTieredKvManager` (`B=16` outward-rounded FP16 `[min_k, max_k]` bounding boxes); ARMv8 hardware AES-256-GCM + PMULL GHASH, `F_NOCACHE` sorted contiguous run coalescing with `dispatch_apply` parallel I/O, and HMAC-SHA256 atomic `.mkvc` snapshots with LRU eviction.
 6. **Zero-Copy Loading & Standalone Model Hub**: Maps local weights via `MAP_SHARED` with multi-stream sequential UBC pre-warm (`-24.2%` external-SSD cold load), `MTLBinaryArchive`, and `MTLResidencySet`, paired with login-free ModelScope / `hf-mirror.com` / HuggingFace search and 4-connection HTTP `Range` downloads.
 
 ### Local Agent Gateway

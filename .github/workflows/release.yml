@@ -38,6 +38,7 @@ jobs:
       - name: Build native Metal engine & run C++/ObjC++ unit tests
         run: |
           bash engine/build.sh
+          ./build/engine/md_flash_kv_test
           ./build/engine/md_expert_test
           ./build/engine/md_llm_test
           ./build/engine/md_serve_test

@@ -55,7 +55,7 @@ if [ "$SKIP_NOTARIZE" -eq 0 ] && [ -n "${MAKO_APPLE_NOTARY_PROFILE:-}" ]; then
   TMP_NOTARY_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_NOTARY_DIR"' EXIT
   NOTARY_ZIP="$TMP_NOTARY_DIR/Mako-notary.zip"
-  /usr/bin/ditto -c -k --keepParent "$APP" "$NOTARY_ZIP"
+  /usr/bin/ditto -c -k --norsrc --keepParent "$APP" "$NOTARY_ZIP"
   xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$MAKO_APPLE_NOTARY_PROFILE" --wait
   xcrun stapler staple "$APP"
   rm -rf "$TMP_NOTARY_DIR"
@@ -68,7 +68,7 @@ mkdir -p "$DIST"
 rm -f "$ZIP_PATH" "$SHA_PATH" "$MANIFEST_PATH" "$CASK_OUT"
 
 echo "==> Packaging $ZIP_PATH"
-/usr/bin/ditto -c -k --keepParent "$APP" "$ZIP_PATH"
+/usr/bin/ditto -c -k --norsrc --keepParent "$APP" "$ZIP_PATH"
 
 if [ -n "${MAKO_UPDATE_SIGN_KEY:-}" ]; then
   echo "==> Signing update-manifest.json with Ed25519 key"

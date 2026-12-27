@@ -15,7 +15,7 @@
   <a href="README.md">English</a> &nbsp;|&nbsp;
   <b>简体中文</b> &nbsp;|&nbsp;
   <code>macOS 13+ Apple Silicon</code> &nbsp;|&nbsp;
-  <a href="https://github.com/vibeinging/mako/releases/tag/v0.7.0">下载预编译版 v0.7.0</a> &nbsp;|&nbsp;
+  <a href="https://github.com/vibeinging/mako/releases/tag/v0.8.0">下载预编译版 v0.8.0</a> &nbsp;|&nbsp;
   <a href="LICENSE">MIT License</a>
 </p>
 
@@ -31,7 +31,7 @@
 30B+ 模型权重、词嵌入与长上下文 KV 缓存叠加容易撑爆 16 GB / 24 GB 统一内存；直接把 `.gguf` 放在 USB 移动硬盘上又会因随机缺页掉速。
 - **逐层词嵌入卸载**：将 `Qwen4-35B` 的 `13.11 GiB` 逐层词嵌入（PLE）保留在 CPU 侧（`0 GiB` GPU 占用）。
 - **外置盘无损换页与按需裁剪**：通过三级无损 Flash-MoE 换页（`L1` 统一内存 + `L2` 内置 NVMe `.l2cache` + `L3` 外置 SSD），在 `16 GiB` 预算下维持 **`33.7 ± 0.4 tok/s`**（`100%` SHA-256 逐位一致），也支持基于零文本画像做 REAP 静态裁剪。
-- **长上下文分层 KV 缓存（`v0.8` 源码分支）**：**Flash-KV** 将冷 KV 块经硬件 AES-256-GCM 加密换页至内置 NVMe（`128K` 上下文下 GPU KV 池由 `3,256.0 MiB` 降至 **`180.81 MiB`**，`-94.4%`），并支持跨进程重启 `.mkvc` 加密前缀快照恢复。
+- **长上下文分层 KV 缓存（`v0.8.0`）**：**Flash-KV** 将冷 KV 块经硬件 AES-256-GCM 加密换页至内置 NVMe（`128K` 上下文下 GPU KV 池由 `3,256.0 MiB` 降至 **`180.81 MiB`**，`-94.4%`），并支持跨进程重启 `.mkvc` 加密前缀快照恢复。
 
 ### 2. 多个 Coding Agent 到处散落明文 `.env` Key，切换本地与云端模型繁琐
 同时使用 Claude Code、Codex CLI、Cursor 时，真实 API Key 常被明文写进各项目配置；在 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与本地模型间切换需要反复修改环境变量。
@@ -81,13 +81,13 @@
 ### 第 1 步：安装并启动
 
 ```bash
-# 方式 A：下载预编译包（v0.7.0：https://github.com/vibeinging/mako/releases/tag/v0.7.0）
-shasum -a 256 -c Mako-0.7.0-macos-arm64.zip.sha256
-unzip -q Mako-0.7.0-macos-arm64.zip -d /Applications/
+# 方式 A：下载预编译包（v0.8.0：https://github.com/vibeinging/mako/releases/tag/v0.8.0）
+shasum -a 256 -c Mako-0.8.0-macos-arm64.zip.sha256
+unzip -q Mako-0.8.0-macos-arm64.zip -d /Applications/
 xattr -dr com.apple.quarantine /Applications/Mako.app   # 本机 Ad-hoc 签名，首次打开移除隔离属性
 open /Applications/Mako.app
 
-# 方式 B：从当前源码构建（包含 v0.8 Flash-KV 分层缓存；并行隔离调试可用 ./scripts/build-next.sh --install）
+# 方式 B：从源码构建（并行隔离调试可用 ./scripts/build-next.sh --install）
 git clone https://github.com/vibeinging/mako.git && cd mako
 ./scripts/build.sh && cp -R build/Mako.app /Applications/ && open /Applications/Mako.app
 ```
@@ -177,7 +177,7 @@ mako prune --model qwen4:35b-a3b-q4_K_M --keep-ratio 0.625   # 默认共享原�
 
 - **通用 LLM 批处理预填充与向量模型（`v0.7.0` 实测）**：`mma32`（`B=64`）使 Dense `Qwen3-0.6B` 预填充提速 **`6.49×`**、`Qwen3-MoE-2.4B` 提速 **`2.71×`** 且解码速度零回退；原生 Metal `bge-m3:latest` 8 组异构文本（含 `1,550` tokens 长文档）与同机 Ollama 余弦相似度为 **`0.999984–0.999994`**，热态吞吐 **`2,094 tok/s`**。
 
-### C. Flash-KV 分层 NVMe 缓存与加密前缀存储（`v0.8` 源码分支，`Qwen4-35B-A3B-Q4_K_M`，`--no-dflash`）
+### C. Flash-KV 分层 NVMe 缓存与加密前缀存储（`v0.8.0`，`Qwen4-35B-A3B-Q4_K_M`，`--no-dflash`）
 
 | 实验项 | 配置与规模 | 实测结果 | 对照 / 质量核验 |
 | --- | --- | --- | --- |
@@ -193,7 +193,7 @@ mako prune --model qwen4:35b-a3b-q4_K_M --keep-ratio 0.625   # 默认共享原�
 - **推测路由与 `fast-math` 边界**：256 专家 MoE 下宽草稿 `DFlash2 (M=5..7)` 扇出 30–42 个专家（`44.0–51.9 tok/s`），因此贪心默认直连融合 `M=2 MTP`，`DFlash2` 保留给 `temp>0` 采样。在 `MTLMathModeFast` 下 `M=2` 与 `M=1` 前 `230–1,621` 步逐位一致，极少数近并列 Logit 处可能出现 FP32 FMA 结合律单点翻转。
 - **`12 GiB` 动态预算的 L2 工作集上限**：`.l2cache` 在触及 `MAKO_L2_MAX_GIB` 上限时已通过崩溃安全 Clock 淘汰适配跨领域切换，但 `12 GiB` 下 `512` Token 活跃非 L1 专家仍超过 `8 GiB` L2 容量（`17.9 tok/s`），重度长生成建议配齐 `16 GiB` 或使用 REAP 裁剪版。
 - **静态裁剪属有损压缩 & 适用边界**：REAP 裁剪会引入跨领域 KL 上升，建议与完整原模型并存。动态 Flash-MoE 适用于高稀疏度 MoE（64–256 专家、激活率 `<10%`）；在 4 专家 Top-2 等低稀疏度模型上压缩专家池至低于每层 `top_k` 会引发换页抖动，内存充足时应保持 `auto`/`full`。多段并发 `Range` 下载在单出口带宽打满环境下不突破物理带宽上限。
-- **Flash-KV 适用阈值与负结果边界（`v0.8` 分支）**：`Qwen4` 物理池固定为 `4,160` tokens，`prompt <= 4,160` tokens 时**不节省 GPU KV 显存**（短上下文保持默认 `full` 即可）。每步刷新（`ri=1`）属于显著负结果（`8K` 解码跌至 `35.7 ± 1.2 tok/s`，`-24.1%`，`p99=59.28 ms`，默认取 `ri=16`）；`16K` 下 `FP16` 预填充均值 `237.8 ± 17.0 tok/s` 仍低于 `full_fp16`（`-25.9%`）。`.mkvc` 当前仅在 prefill 结束时保存完整序列（尚未在中间 `checkpoint_pos` 断点单独落盘）。通用 GQA/MHA 的 `Quest`（`B=16`）目前已完成合成单测（`md_llm_test` `10A`/`10B` max KL `< 7e-5`），尚待补充真实 GQA 权重长上下文实测。
+- **Flash-KV 适用阈值与负结果边界（`v0.8.0`）**：`Qwen4` 物理池固定为 `4,160` tokens，`prompt <= 4,160` tokens 时**不节省 GPU KV 显存**（短上下文保持默认 `full` 即可）。每步刷新（`ri=1`）属于显著负结果（`8K` 解码跌至 `35.7 ± 1.2 tok/s`，`-24.1%`，`p99=59.28 ms`，默认取 `ri=16`）；`16K` 下 `FP16` 预填充均值 `237.8 ± 17.0 tok/s` 仍低于 `full_fp16`（`-25.9%`）。`.mkvc` 当前仅在 prefill 结束时保存完整序列（尚未在中间 `checkpoint_pos` 断点单独落盘）。通用 GQA/MHA 的 `Quest`（`B=16`）目前已完成合成单测（`md_llm_test` `10A`/`10B` max KL `< 7e-5`），尚待补充真实 GQA 权重长上下文实测。
 
 ---
 
@@ -271,7 +271,7 @@ mako prune --model qwen4:35b-a3b-q4_K_M --keep-ratio 0.625   # 默认共享原�
    - **Flash-MoE**：协同 `L1` 统一内存 2Q 池、`L2` 内置 APFS NVMe 持久化排他 `.l2cache`（单次 `preadv`、`250 ms` 空闲门控写、触顶时崩溃安全 Clock 槽位原地回收）与 `L3` 外置 SSD，通过 First-Miss Trap-and-Resume 实现 `100%` SHA-256 无损运行。
    - **REAP 裁剪（`md_prune` / `mako prune`）**：`.eprof` 仅累计已提交 Token 的每层专家命中次数与输出范数显著度，支持两遍流式导出（峰值内存 `<50 MiB`）与 `--external-ple` / `--anchor-weight`。
 4. **全 FP32 `B=512` 预填充、`32k` 上下文与 4 槽位 LRU 混合前缀缓存**：整合 2D 步长填充 MMA（`64×32` / `32×32`）、256 线程并行 Top-8 直方图路由 + GPU 间接派发冷/热 `mma16` MoE（全常驻 `B=512`，动态 Flash-MoE `B=128`）、4 行寄存器驻留 Gated DeltaNet 递推与单趟因果 GQA / `B=32` QSA 稀疏子批；自动扩展无损 FP16 上下文至 `32,768` tokens，支持原生 OpenAI/Anthropic Tool Calling 与层边界 `<5 ms` 取消。
-5. **Flash-KV 分层 NVMe 缓存与持久前缀（`v0.8` 源码分支）**：`QsaTieredKvManager`（`4,160` 固定物理槽 = `2,048` hot ring + `64` sinks + `2,048` working set，配合 `1,024`-token `idx_k_raw` 环与 `tail_cap=64` 避免尾批读放大）与 `QuestTieredKvManager`（`B=16` 外扩舍入 FP16 `[min_k, max_k]` 边界盒）；底层使用 ARMv8 硬件 AES-256-GCM + PMULL GHASH、`F_NOCACHE` 排序连续段合并 + `dispatch_apply` 并行读写，以及 HMAC-SHA256 原子校验与 LRU 淘汰的 `.mkvc` 持久前缀快照。
+5. **Flash-KV 分层 NVMe 缓存与持久前缀（`v0.8.0`）**：`QsaTieredKvManager`（`4,160` 固定物理槽 = `2,048` hot ring + `64` sinks + `2,048` working set，配合 `1,024`-token `idx_k_raw` 环与 `tail_cap=64` 避免尾批读放大）与 `QuestTieredKvManager`（`B=16` 外扩舍入 FP16 `[min_k, max_k]` 边界盒）；底层使用 ARMv8 硬件 AES-256-GCM + PMULL GHASH、`F_NOCACHE` 排序连续段合并 + `dispatch_apply` 并行读写，以及 HMAC-SHA256 原子校验与 LRU 淘汰的 `.mkvc` 持久前缀快照。
 6. **零拷贝加载与独立 Model Hub**：通过 `MAP_SHARED` 直接加载本机权重，配合外置盘多流顺序 UBC 预热（冷加载 `-24.2%`）、`MTLBinaryArchive` 与 `MTLResidencySet`；内置免登录 ModelScope / `hf-mirror.com` / HuggingFace 在线搜索与 4 路并发 `Range` 下载。
 
 ### 本机 Agent 安全网关
