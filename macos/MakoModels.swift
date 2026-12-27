@@ -43,6 +43,7 @@ enum ActiveSheet: Identifiable {
     case modelHub
     case pricing(alias: String?)
     case slimMoE(modelID: String)
+    case updater
 
     var id: String {
         switch self {
@@ -54,6 +55,7 @@ enum ActiveSheet: Identifiable {
         case .modelHub: return "modelHub"
         case .pricing(let a): return "pricing-\(a ?? "default")"
         case .slimMoE(let m): return "slimMoE-\(m)"
+        case .updater: return "updater"
         }
     }
 }
@@ -551,6 +553,7 @@ struct HubCatalogItem: Codable, Identifiable, Equatable {
     var minRAMGiB: Int
     var recommendedExternal: Bool
     var hfRepo: String
+    var msRepo: String?
     var filename: String
     var summary: String
 
@@ -560,6 +563,14 @@ struct HubCatalogItem: Codable, Identifiable, Equatable {
         case minRAMGiB = "min_ram_gib"
         case recommendedExternal = "recommended_external"
         case hfRepo = "hf_repo"
+        case msRepo = "ms_repo"
+    }
+
+    func repo(forMirror mirror: String) -> String {
+        if mirror == "modelscope", let ms = msRepo, !ms.isEmpty {
+            return ms
+        }
+        return hfRepo
     }
 }
 
@@ -602,9 +613,11 @@ struct HubJobItem: Codable, Identifiable, Equatable {
     var sha256: String?
     var error: String?
     var external: Bool
+    var connections: Int?
+    var resumeMode: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, url, mirror, filename, state, sha256, error, external
+        case id, name, url, mirror, filename, state, sha256, error, external, connections
         case hfRepo = "hf_repo"
         case targetDir = "target_dir"
         case outputPath = "output_path"
@@ -612,11 +625,76 @@ struct HubJobItem: Codable, Identifiable, Equatable {
         case downloadedBytes = "downloaded_bytes"
         case totalBytes = "total_bytes"
         case speedBPS = "speed_bps"
+        case resumeMode = "resume_mode"
     }
 
     var progressRatio: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1, max(0, Double(downloadedBytes) / Double(totalBytes)))
+    }
+}
+
+typealias HubDownloadJob = HubJobItem
+
+struct HubSearchResult: Codable, Identifiable, Equatable {
+    var id: String { "\(mirror ?? "")|\(repo)" }
+    var repo: String
+    var owner: String?
+    var name: String?
+    var downloads: Int64?
+    var likes: Int64?
+    var lastModified: String?
+    var summary: String?
+    var mirror: String?
+    var pageURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case repo, owner, name, downloads, likes, summary, mirror
+        case lastModified = "last_modified"
+        case pageURL = "page_url"
+    }
+}
+
+struct HubSearchResponse: Codable, Equatable {
+    var query: String?
+    var mirror: String?
+    var results: [HubSearchResult]?
+}
+
+struct HubRepoFile: Codable, Identifiable, Equatable {
+    var id: String { path ?? filename }
+    var filename: String
+    var path: String?
+    var sizeBytes: Int64?
+    var quant: String?
+    var sha256: String?
+    var url: String?
+    var isSplit: Bool?
+    var shardIndex: Int?
+    var shardTotal: Int?
+    var ramFit: String?
+    var ramFitLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case filename, path, quant, sha256, url
+        case sizeBytes = "size_bytes"
+        case isSplit = "is_split"
+        case shardIndex = "shard_index"
+        case shardTotal = "shard_total"
+        case ramFit = "ram_fit"
+        case ramFitLabel = "ram_fit_label"
+    }
+}
+
+struct HubFilesResponse: Codable, Equatable {
+    var repo: String?
+    var mirror: String?
+    var ramBytes: UInt64?
+    var files: [HubRepoFile]?
+
+    enum CodingKeys: String, CodingKey {
+        case repo, mirror, files
+        case ramBytes = "ram_bytes"
     }
 }
 
@@ -682,6 +760,82 @@ struct APIErrorEnvelope: Codable {
 
 struct GenericOKResponse: Codable {
     var ok: Bool?
+}
+
+// MARK: - Self-Updater Models (/api/update/*)
+
+struct UpdateReleaseItem: Codable, Equatable {
+    var version: String
+    var tagName: String?
+    var name: String?
+    var notes: String?
+    var publishedAt: String?
+    var releaseURL: String?
+    var assetName: String?
+    var assetURL: String?
+    var assetSize: Int64?
+    var sha256: String?
+    var signature: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version, name, notes, sha256, signature
+        case tagName = "tag_name"
+        case publishedAt = "published_at"
+        case releaseURL = "release_url"
+        case assetName = "asset_name"
+        case assetURL = "asset_url"
+        case assetSize = "asset_size"
+    }
+}
+
+struct UpdateStateResponse: Codable, Equatable {
+    var state: String
+    var currentVersion: String
+    var autoCheck: Bool
+    var skippedVersion: String?
+    var lastCheckedAt: String?
+    var release: UpdateReleaseItem?
+    var downloadedBytes: Int64?
+    var totalBytes: Int64?
+    var speedBPS: Int64?
+    var stagedAppPath: String?
+    var canInstallInPlace: Bool
+    var installHint: String?
+    var appBundlePath: String?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, release, error
+        case currentVersion = "current_version"
+        case autoCheck = "auto_check"
+        case skippedVersion = "skipped_version"
+        case lastCheckedAt = "last_checked_at"
+        case downloadedBytes = "downloaded_bytes"
+        case totalBytes = "total_bytes"
+        case speedBPS = "speed_bps"
+        case stagedAppPath = "staged_app_path"
+        case canInstallInPlace = "can_install_in_place"
+        case installHint = "install_hint"
+        case appBundlePath = "app_bundle_path"
+    }
+
+    var progressRatio: Double {
+        let total = totalBytes ?? release?.assetSize ?? 0
+        let done = downloadedBytes ?? 0
+        guard total > 0 else { return 0 }
+        return min(1, max(0, Double(done) / Double(total)))
+    }
+
+    var hasVisibleUpdateBadge: Bool {
+        guard ["available", "downloading", "verifying", "ready"].contains(state) else { return false }
+        if state == "available",
+           let ver = release?.version, !ver.isEmpty,
+           let skipped = skippedVersion, !skipped.isEmpty,
+           ver == skipped {
+            return false
+        }
+        return true
+    }
 }
 
 // MARK: - Formatting Helpers

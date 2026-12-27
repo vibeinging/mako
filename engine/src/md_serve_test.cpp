@@ -1152,6 +1152,94 @@ void test_prune_lifecycle() {
   c.port = server.bound_port();
   CHECK(c.wait_for("cancelled"), "shutdown joined active job");
 }
+
+void test_embeddings_endpoint_float_base64_and_errors() {
+  mdock::ServeConfig cfg;
+  cfg.port = 0;
+  cfg.embed_handler = [](const mdock::EmbedRequest& req,
+                         std::vector<mdock::EmbedResponseItem>& out,
+                         int& out_http_status, std::string& err) -> bool {
+    if (req.model == "bad-arch") {
+      out_http_status = 400;
+      err = "unsupported embedding arch";
+      return false;
+    }
+    for (size_t i = 0; i < req.inputs.size(); ++i) {
+      mdock::EmbedResponseItem item;
+      item.prompt_tokens = static_cast<int32_t>(req.inputs[i].size());
+      item.embedding = {1.0f, 0.0f, static_cast<float>(i), 0.5f};
+      out.push_back(std::move(item));
+    }
+    return true;
+  };
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), "start embed server");
+  EngineClient c{server.bound_port(), 0, {}};
+
+  // Error cases
+  for (auto bad : {"{}", R"({"model":"bge-m3"})", R"({"model":"bge-m3","input":[]})",
+                   R"({"model":"bge-m3","input":[123]})",
+                   R"({"model":"bge-m3","input":"hi","encoding_format":"xml"})",
+                   R"({"model":"bge-m3","input":"hi","dimensions":0})",
+                   R"({"model":"bad-arch","input":"hi"})"}) {
+    CHECK(c.request("POST", "/v1/embeddings", bad) && c.status == 400, "reject invalid embed req");
+  }
+
+  // Single string float
+  CHECK(c.request("POST", "/v1/embeddings", R"({"model":"bge-m3","input":"hello"})") && c.status == 200,
+        "single float embed");
+  CHECK(c.json.get("object")->as_string() == "list" &&
+        c.json.get("data")->arr.size() == 1 &&
+        c.json.get("data")->arr[0].get("embedding")->arr.size() == 4 &&
+        c.json.get("usage")->get("prompt_tokens")->as_int() == 5,
+        "single float embed payload");
+
+  // Batch + dimensions truncation & L2 renorm
+  CHECK(c.request("POST", "/v1/embeddings",
+                  R"({"model":"bge-m3","input":["a","bb"],"dimensions":2})") && c.status == 200,
+        "batch dim embed");
+  CHECK(c.json.get("data")->arr.size() == 2 &&
+        c.json.get("data")->arr[0].get("embedding")->arr.size() == 2 &&
+        std::fabs(c.json.get("data")->arr[0].get("embedding")->arr[0].as_double() - 1.0) < 1e-6 &&
+        c.json.get("usage")->get("total_tokens")->as_int() == 3,
+        "batch dim payload");
+
+  // Base64 encoding of {1.0f, 0.0f} -> 8 bytes -> 12 base64 chars ("AACAPwAAAAA=")
+  CHECK(c.request("POST", "/v1/embeddings",
+                  R"({"model":"bge-m3","input":"hi","dimensions":2,"encoding_format":"base64"})") &&
+            c.status == 200,
+        "base64 embed");
+  CHECK(c.json.get("data")->arr[0].get("embedding")->is_string() &&
+        c.json.get("data")->arr[0].get("embedding")->as_string() == "AACAPwAAAAA=",
+        "base64 exact IEEE754 bytes");
+}
+
+void test_idle_unload_watchdog() {
+  mdock::ServeConfig cfg;
+  cfg.port = 0;
+  cfg.idle_unload_sec = 1;
+  cfg.models_handler = [] {
+    mdock::LocalModelInfo item;
+    item.id = "idle-test";
+    item.arch = "qwen3";
+    item.supported = true;
+    return std::vector<mdock::LocalModelInfo>{item};
+  };
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), "start idle watchdog server");
+  EngineClient c{server.bound_port(), 0, {}};
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"idle-test"})") && c.status == 200,
+        "load model for idle test");
+  CHECK(server.status().loaded_model == "idle-test" && server.status().idle_unload_sec == 1,
+        "loaded before timeout");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  CHECK(server.status().loaded_model.empty(), "auto-unloaded after idle timeout");
+  CHECK(c.request("POST", "/v1/engine/autopilot", R"({"idle_unload_sec":0})") && c.status == 200 &&
+        c.json.get("idle_unload_sec")->as_int(-1) == 0,
+        "disable idle timeout via autopilot");
+}
 #endif
 
 }  // namespace
@@ -1174,6 +1262,8 @@ int main() {
 #ifdef MD_SERVE_MOCK_ONLY
   RUN_TEST(test_autopilot_defaults_and_reload);
   RUN_TEST(test_prune_lifecycle);
+  RUN_TEST(test_embeddings_endpoint_float_base64_and_errors);
+  RUN_TEST(test_idle_unload_watchdog);
 #endif
   std::filesystem::remove_all(home);
 

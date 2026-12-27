@@ -1065,7 +1065,8 @@ bool peek_gguf_arch(const std::string& model_or_path,
 }
 
 static bool is_supported_arch(const std::string& arch) {
-  return arch == "qwen4exp" || arch == "llama" || arch == "qwen2" || arch == "qwen3";
+  return arch == "qwen4exp" || arch == "llama" || arch == "qwen2" || arch == "qwen3" ||
+         arch == "qwen3moe" || arch == "qwen2moe" || arch == "bert";
 }
 
 static bool has_gguf_extension(const std::filesystem::path& p) {

@@ -10,8 +10,13 @@
 
 namespace mdock {
 
+// Hardware-aware lossless context recommendation (checks MAKO_MAX_SEQ_LEN first,
+// else hw.memsize bounded by optional memory_budget_bytes: >=24 GiB -> 32768,
+// >=16 GiB -> 16384, <16 GiB -> 8192).
+uint32_t recommended_qwen4_max_seq_len(uint64_t memory_budget_bytes = 0);
+
 struct Qwen4LoadOptions {
-  uint32_t max_seq_len = 8192;
+  uint32_t max_seq_len = 0; // 0 = auto via recommended_qwen4_max_seq_len(), clamped to model ctx & 65536
   bool repack_q4k_dense = true; // Lossless Q4_K -> Swizzled Q4_32 on hot dense matrices
   bool enable_mtp = true;       // Native blk.40 MTP speculative decoding fallback (100% lossless greedy!)
   bool enable_dflash = true;    // Auto-attach DFlash2 block-diffusion drafter if available
@@ -125,7 +130,7 @@ class Qwen4Engine {
                        std::string& err);
   bool ensure_anchor_profile(const std::atomic<bool>* cancel_flag, std::string& err);
   void reset_state();
-  void clear_prefix_cache(); // drops saved ~63 MiB checkpoint on macOS memory pressure WARN
+  void clear_prefix_cache(); // drops saved multi-slot hybrid state + KV prefix cache on memory pressure WARN
 
   const Tokenizer& tokenizer() const;
   const Qwen4Stats& stats() const;

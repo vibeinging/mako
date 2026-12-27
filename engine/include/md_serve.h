@@ -193,9 +193,22 @@ struct EngineStatus {
   std::string memory_mode = "auto";
   uint64_t memory_budget_bytes = 0;
   bool enable_expert_profile = true;
+  uint32_t idle_unload_sec = 0;
   ExpertCacheStats expert_cache;
   SlimReadiness slim;
   uint64_t model_fingerprint = 0;
+};
+
+struct EmbedRequest {
+  std::string model;
+  std::vector<std::string> inputs;
+  std::string encoding_format = "float";  // "float" or "base64"
+  int32_t dimensions = 0;                 // 0 = model native dim
+};
+
+struct EmbedResponseItem {
+  std::vector<float> embedding;
+  int32_t prompt_tokens = 0;
 };
 
 struct ChatRequest {
@@ -249,13 +262,19 @@ using ChatHandler = std::function<bool(
 
 using ModelsHandler = std::function<std::vector<LocalModelInfo>()>;
 
+using EmbedHandler = std::function<bool(
+    const EmbedRequest& req,
+    std::vector<EmbedResponseItem>& out_items,
+    int& out_http_status,
+    std::string& err)>;
+
 struct ServeConfig {
   std::string host = "127.0.0.1";
   int port = 17322;
   int parent_pid = 0;
   std::string shader_dir;
   std::string cache_dir;
-  uint32_t default_max_seq_len = 8192;
+  uint32_t default_max_seq_len = 0; // 0 = auto hardware-scaled (32768 on >=24GiB, 16384 on 16GiB, 8192 on <16GiB)
   bool default_enable_mtp = true;
   bool unload_on_critical = true;
   bool enable_page_warmer = true;
@@ -263,10 +282,12 @@ struct ServeConfig {
   std::string memory_mode = "auto";
   uint64_t memory_budget_bytes = 0;
   bool enable_expert_profile = true;
+  uint32_t idle_unload_sec = 0;
 
   // Test-only hooks (leave empty in production).
   ChatHandler chat_handler;
   ModelsHandler models_handler;
+  EmbedHandler embed_handler;
 };
 
 class ServeServer {

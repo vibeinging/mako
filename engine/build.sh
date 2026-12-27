@@ -23,6 +23,7 @@ clang++ -std=c++20 -O3 -arch arm64 \
   -I"$ROOT/engine/include" \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
+  "$ROOT/engine/src/md_expert.mm" \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_run.cpp" \
   -framework Metal -framework Foundation \
@@ -33,6 +34,8 @@ clang++ -std=c++20 -O3 -arch arm64 \
   -I"$ROOT/engine/include" \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
+  "$ROOT/engine/src/md_expert.mm" \
+  "$ROOT/engine/src/md_embed.mm" \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_llm_test.cpp" \
   -framework Metal -framework Foundation \
@@ -83,6 +86,7 @@ clang++ -std=c++20 -O3 -arch arm64 \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
   "$ROOT/engine/src/md_expert.mm" \
+  "$ROOT/engine/src/md_embed.mm" \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_dflash2.mm" \
   "$ROOT/engine/src/md_qwen4.mm" \

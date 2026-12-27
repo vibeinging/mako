@@ -2,12 +2,12 @@
 
 **让有限内存的 Mac 更快跑动 MoE 大模型——35B 少占 `13.11 GiB` GPU 显存、持续生成比同机 Ollama 快 `17%`，支持外置盘无损换页与面向用户画像的自适应专家裁剪；同时内置钥匙串加密网关，把本地与云端模型统一接入 Claude Code 和 Codex。**
 
-[English](README.md) · **简体中文** · `macOS 13+ Apple Silicon` · [**Metal 4 引擎**](#1-原生-metal-4-推理引擎) · [**Agent 网关**](#2-本机-agent-安全网关) · [**MIT License**](LICENSE) · [**Release v0.5.0**](https://github.com/vibeinging/mako/releases/tag/v0.5.0)
+[English](README.md) · **简体中文** · `macOS 13+ Apple Silicon` · [**Metal 4 引擎**](#1-原生-metal-4-推理引擎) · [**Agent 网关**](#2-本机-agent-安全网关) · [**MIT License**](LICENSE) · [**Release v0.7.0**](https://github.com/vibeinging/mako/releases/tag/v0.7.0)
 
-- **低显存更快解码**：`Qwen4-35B` 将 `13.11 GiB` 词嵌入卸载至 CPU（`0 GiB` GPU 占用）并将默认 `State+KV` 压至 `329.7 MiB`（`-62.9%`，按需挂载 `DFlash2`）；M4 Pro 上持续解码宏平均 **`55.0 tok/s`**（同机 Ollama `+17.0%`），全 FP32 `B=256` 预填充达 **`345–361 tok/s`**（`192` / `6.8k` 上下文达 Ollama 的 `87%–93%`）。
-- **MoE Autopilot（三级无损换页 + 画像裁剪）**：外置盘 `16 GiB` 预算借助带 Clock 槽位回收的内置 NVMe 排他 L2 无损跑出 **`33.7–38.8 tok/s`**；或按零文本 `.eprof` 画像流式裁剪冷门专家（`13.18 GiB` GPU，恢复 **`~52 tok/s`** 全常驻速度）。
-- **Agent 钥匙串安全网关**：macOS 钥匙串 AES-GCM 托管真实 API Key，`127.0.0.1:17321` 双向流式桥接 Anthropic `/v1/messages` ↔ OpenAI 与本机 Metal 模型。
-- **零依赖原生应用**：整包 `~11 MB`（C++20/Metal 4 引擎 `~910 KB`，无 Electron / Python / `llama.cpp` / `MLX`），`MAP_SHARED` 直接加载本机已有 GGUF（热重载 `~440 ms`）。
+- **低显存更快解码与通用批处理预填充**：`Qwen4-35B` 将 `13.11 GiB` 词嵌入卸载至 CPU（`0 GiB` GPU 占用），`>= 24 GiB` Mac 自动启用 `32k` 无损 FP16 上下文，M4 Pro 持续解码宏平均 **`55.0 tok/s`**（同机 Ollama `+17.0%`）；通用 `llama` / `qwen2` / `qwen3` / `qwen3moe` / `qwen2moe` 启用 `32×32` `mma32` 批处理预填充（`B=64`，Dense `Qwen3-0.6B` 提速 **`6.49×`**、`Qwen3-MoE-2.4B` 提速 **`2.71×`**，解码速度零回退）。
+- **原生 Metal `/v1/embeddings` 与 MoE Autopilot**：零拷贝运行本地 `bert`（`bge-m3:latest` 8 组异构文本含 `1,550` token 长文档与 Ollama 余弦相似度 **`0.999984–0.999994`**，热态 **`2,094 tok/s`**，支持 `float` / `base64` / `dimensions`）与 LLM 向量接口；通用 Flash-MoE 动态换页扩展至 64 层 `qwen3moe`/`qwen2moe`，`Qwen4-35B` 外置盘 `16 GiB` 预算仍保持 **`33.7–38.8 tok/s`** 无损运行。
+- **Agent 钥匙串安全网关与场景化一键接入**：macOS 钥匙串 AES-GCM 托管真实 API Key，`127.0.0.1:17321` 双向流式桥接 Anthropic `/v1/messages` ↔ OpenAI 与本机 Metal，提供 `Claude Code` / `Codex CLI` / `Cursor & Cline` / `.env.mako & MCP` 四场景一键接入。
+- **原生后台驻留、在线 GGUF 检索与多段并发下载**：整包 `~18 MB`（SwiftUI + AppKit，无 Electron / Python / `llama.cpp` / `MLX`），支持 `SMAppService` 开机自启与关窗常驻菜单栏；Model Hub 支持 **魔搭社区（ModelScope）** / **`hf-mirror.com`** / **HuggingFace** 免登录在线搜 GGUF、内存适配评估、官方 LFS SHA-256 与 4 路并发 HTTP `Range` 断点续传（`.part.meta`），并内置零遥测安全自升级。
 
 ---
 
@@ -34,15 +34,15 @@
 
 ### 1. 原生 Metal 4 推理引擎
 
-[`engine/`](engine/) 为独立实现的 C++20 / Objective-C++ / Metal 4 推理引擎（`md_serve`，`~910 KB`），当前已验证 **`qwen4exp`**（`Qwen4-35B-A3B` 混合 Gated DeltaNet + Full Attention + 256 专家 MoE + PLE）及标准 **`llama` / `qwen2` / `qwen3`**：
+[`engine/`](engine/) 为独立实现的 C++20 / Objective-C++ / Metal 4 推理引擎（`md_serve`），当前支持 **`qwen4exp`**（`Qwen4-35B-A3B` 混合 Gated DeltaNet + Full Attention + 256 专家 MoE + PLE）、标准 **`llama` / `qwen2` / `qwen3`**、通用 GGUF MoE **`qwen3moe` / `qwen2moe`**（支持 `mma32` 批处理预填充与 64 层动态 Flash-MoE），以及 **`bert`** 原生向量模型（`bge-m3:latest` SentencePiece Unigram + Metal Post-LN Transformer）：
 
 1. **自适应无损推测解码与按需草稿挂载**：贪心解码（`temp=0`）默认走融合 `blk.40 MTP (M=2)`（每步约 12 个唯一专家），仅分配 2 槽状态环（`State+KV` `329.7 MiB`、`0 MiB` `DFlash2` 常驻权重）；首次遇到随机采样（`temp>0`）再按需热挂载 5 层块扩散 `DFlash2 (M=8)` + 8 槽状态环 + `4-Gram` 与 Leviathan-Chen 无损拒绝采样。
 2. **`13.11 GiB` PLE 的 CPU 按需映射（`PleAccelerator`）**：将逐层词嵌入保留在 CPU 侧（`0.00 GiB` GPU 占用），通过 `192 MiB` 4 路组相联行缓存、8 线程排序 `F_NOCACHE` `pread` 与双缓冲异步预取掩盖缺页延迟。
 3. **MoE Autopilot（三级排他换页 + 零文本 REAP 裁剪）**：
    - **Flash-MoE 动态换页**：协同 `L1` 统一内存 2Q 池、`L2` 内置 APFS NVMe 持久化排他 `.l2cache`（单次 `preadv`、`250 ms` 空闲门控写规避 vnode 锁竞争，以及触顶时崩溃安全 Clock 槽位原地回收）与 `L3` 外置 SSD，通过 First-Miss Trap-and-Resume 实现 100% SHA-256 无损运行。
    - **零文本 REAP 裁剪（`md_prune` / `mako prune`）**：`.eprof` 仅累计已提交 Token 的每层专家命中次数与输出范数显著度（不记录任何提示词、回复或 Token ID），支持两遍流式导出（峰值内存 `<50 MiB`）与 `--external-ple` / `--anchor-weight`。
-4. **全 FP32 `B=256` 预填充、混合量化与 Hybrid Prefix Cache**：整合 2D 步长填充 MMA（`64×32` / `32×32`）、256 线程并行 Top-8 直方图路由 + 冷/热（`cnt>=5`）`mma16` MoE 分流、4 行寄存器驻留 Gated DeltaNet 递推与单趟因果 GQA / `B=32` QSA 稀疏子批（较 `B=8` 提速 `3.36×–3.58×`）；解码全 40 层编入单个 `MTLCommandBuffer`（`Q4_K`/`Q4_32`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`F32`），跨轮快照 GDN + PLE + KV，断连后层边界 `<5 ms` 取消。
-5. **零拷贝加载本机 GGUF**：自动扫描 `~/.ollama/models`（`OLLAMA_MODELS`）、`~/.lmstudio/models` 与 Mako 本地目录，经 `MAP_SHARED`、`MTLBinaryArchive` 与 `MTLResidencySet` 直接加载（热重加载约 `440 ms`）。
+4. **全 FP32 `B=512` 预填充、`32k` 上下文与 4 槽位 LRU 混合前缀缓存**：整合 2D 步长填充 MMA（`64×32` / `32×32`）、256 线程并行 Top-8 直方图路由 + GPU 间接派发冷/热 `mma16` MoE（全常驻 `B=512`，动态 Flash-MoE `B=128`）、4 行寄存器驻留 Gated DeltaNet 递推与单趟因果 GQA / `B=32` QSA 稀疏子批；自动按内存扩展无损 FP16 上下文至 `32,768` tokens，支持 4 槽位并发会话快照（GDN + PLE + KV + QSA）、原生 OpenAI/Anthropic Tool Calling 与层边界 `<5 ms` 取消。
+5. **零拷贝加载与独立 Model Hub**：自动扫描 `~/.ollama/models`（`OLLAMA_MODELS`）、`~/.lmstudio/models`、Finder 拖拽 `.gguf` 与内置断点续传 Model Hub 下载目录（支持 **魔搭社区 `modelscope.cn`**、**`hf-mirror.com`** 与 **HuggingFace**），配合外置盘多流顺序 UBC 预热（冷加载 `-24.2%`）、`MTLBinaryArchive` 与 `MTLResidencySet` 直接加载。
 
 ### 2. 本机 Agent 安全网关
 
@@ -89,7 +89,7 @@
 - **全 FP32 冷预填充与懒挂载边界**：`B=256` 全 FP32 预填充实测 `344.9–361.2 tok/s`（`192` / `6.8k` 上下文达 Ollama 的 `86.8%–93.0%`；`1.3k` 处为 `76.2%`，主因 Ollama 使用 `n_ubatch=512` 与部分 FP16 激活矩阵乘）。`6.8k` 超长上下文（跨 `2,048` QSA 阈值）下 `B=256` 可能相对 `B=8/128` 出现单点 ULP 分叉（严格逐比特复现可设 `MD_QWEN4_PREFILL_BATCH=128`）；动态 Flash-MoE 将预填充锁在 `B=8` 以保护 L1 2Q 工作集；会话内首次从 `temp=0` 切到 `temp>0` 会承担一次约 `~195 ms` 的 `DFlash2` 懒加载与 tap KV 重同步。
 - **推测路由与 `fast-math` 边界**：256 专家 MoE 下宽草稿 `DFlash2 (M=5..7)` 扇出 30–42 个专家（`44.0–51.9 tok/s`），因此贪心默认直连融合 `M=2 MTP`，`DFlash2` 保留给 `temp>0` 采样。在 `MTLMathModeFast` 下 `M=2` 与 `M=1` 前 `230–1,621` 步逐位一致，极少数近并列 Logit 处可能出现 FP32 FMA 结合律单点翻转。
 - **`12 GiB` 动态预算的 L2 工作集天花板**：`.l2cache` 在触及 `MAKO_L2_MAX_GIB` 上限时已通过崩溃安全 Clock 淘汰适配跨领域切换，但 `12 GiB` 下 `512` Token 活跃非 L1 专家仍超过 `8 GiB` L2 容量（`17.9 tok/s`），重度长生成建议配齐 `16 GiB` 或使用 REAP 裁剪版。
-- **静态裁剪属有损压缩 & 架构范围**：REAP 裁剪会引入跨领域 KL 上升，建议与完整原模型并存。原生 Metal 4 引擎仅面向 Apple Silicon macOS，当前支持 `qwen4exp`、`llama`、`qwen2`、`qwen3`。
+- **静态裁剪属有损压缩 & 适用边界**：REAP 裁剪会引入跨领域 KL 上升，建议与完整原模型并存。动态 Flash-MoE 适用于高稀疏度 MoE（64–256 专家、激活率 `<10%`）；在 4 专家 Top-2 等低稀疏度模型上压缩专家池至低于每层 `top_k` 会引发换页抖动，内存充足时应保持 `auto`/`full`。多段并发 `Range` 下载在单出口带宽打满环境下不突破物理带宽上限。完整 `v0.7.0` 真机实测报告见 [`v0.7-llm-prefill-embeddings-hub-search.md`](docs/reports/2026-12-27_v0.7-llm-prefill-embeddings-hub-search.md)。
 
 ---
 
@@ -100,9 +100,9 @@
 ### 安装
 
 ```bash
-# 方式一：下载预编译包（v0.5.0：https://github.com/vibeinging/mako/releases/tag/v0.5.0）
-shasum -a 256 -c Mako-0.5.0-macos-arm64.zip.sha256
-unzip -q Mako-0.5.0-macos-arm64.zip -d /Applications/
+# 方式一：下载预编译包（v0.7.0：https://github.com/vibeinging/mako/releases/tag/v0.7.0）
+shasum -a 256 -c Mako-0.7.0-macos-arm64.zip.sha256
+unzip -q Mako-0.7.0-macos-arm64.zip -d /Applications/
 xattr -dr com.apple.quarantine /Applications/Mako.app   # 本机 Ad-hoc 签名，首次打开移除隔离属性
 open /Applications/Mako.app
 

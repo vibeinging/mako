@@ -1,19 +1,31 @@
 import AppKit
 import SwiftUI
 
-// MARK: - 1. Native Model Hub Sheet (Resumable GGUF Downloader + NSOpenPanel)
+// MARK: - 1. Native Model Hub Sheet (Resumable GGUF Downloader + Online Search + NSOpenPanel)
+
+private enum ModelHubTab: String, CaseIterable, Identifiable {
+    case catalog = "推荐目录"
+    case search = "在线搜索 GGUF"
+    case custom = "自定义链接"
+
+    var id: String { rawValue }
+}
 
 struct ModelHubSheet: View {
     @ObservedObject var store: MakoStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var activeTab: ModelHubTab = .catalog
     @State private var selectedDir: String = ""
     @State private var selectedMirror: String = "hf"
+    @State private var didSyncMirror: Bool = false
     @State private var customDirInput: String = ""
     @State private var dirError: String?
     @State private var isAddingDir = false
 
-    @State private var customExpanded = false
+    @State private var searchQuery = ""
+    @State private var expandedRepos: Set<String> = []
+
     @State private var customRepo = ""
     @State private var customFile = ""
     @State private var customURL = ""
@@ -50,7 +62,7 @@ struct ModelHubSheet: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     // Storage & Mirror Controls
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 12) {
@@ -76,11 +88,18 @@ struct ModelHubSheet: View {
                                 Text("下载源")
                                     .font(.system(size: 12, weight: .medium))
                                 Picker("下载源", selection: $selectedMirror) {
-                                    Text("HuggingFace 官方 (huggingface.co)").tag("hf")
-                                    Text("国内镜像 (hf-mirror.com)").tag("hf-mirror")
+                                    Text("ModelScope 魔搭社区").tag("modelscope")
+                                    Text("HF-Mirror 国内镜像").tag("hf-mirror")
+                                    Text("HuggingFace 官方").tag("hf")
                                 }
                                 .labelsHidden()
-                                .frame(width: 240, alignment: .leading)
+                                .frame(width: 230, alignment: .leading)
+                                .onChange(of: selectedMirror) { newMirror in
+                                    expandedRepos.removeAll()
+                                    if activeTab == .search && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Task { await store.searchHubModels(query: searchQuery, mirror: newMirror) }
+                                    }
+                                }
                             }
                         }
 
@@ -129,7 +148,7 @@ struct ModelHubSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
                     .cornerRadius(9)
 
-                    // Active / Recent Download Jobs
+                    // Active / Recent Download Queue (always visible)
                     if let jobs = store.hubState?.jobs, !jobs.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
@@ -146,77 +165,23 @@ struct ModelHubSheet: View {
                         }
                     }
 
-                    // Curated Mac-Tested Catalog
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("常用 Mac 实测 GGUF 模型")
-                                .font(.system(size: 13, weight: .semibold))
-                            Spacer()
-                            Text("支持断点续传 · 下载完成后自动加入模型库")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
+                    // Segmented Tab Switcher
+                    Picker("模型来源", selection: $activeTab) {
+                        ForEach(ModelHubTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
                         }
-
-                        VStack(spacing: 0) {
-                            let catalog = store.hubState?.catalog ?? []
-                            if catalog.isEmpty {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.small)
-                                    Text("正在加载模型目录…")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.secondary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(24)
-                            } else {
-                                ForEach(catalog) { item in
-                                    catalogRow(item)
-                                    if item.id != catalog.last?.id { Divider() }
-                                }
-                            }
-                        }
-                        .background(MakoPalette.panel)
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
-                        .cornerRadius(9)
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
 
-                    // Custom Download Disclosure
-                    DisclosureGroup("自定义 GGUF 下载（HuggingFace 仓库或 HTTPS 链接）", isExpanded: $customExpanded) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 10) {
-                                labeledField("HuggingFace 仓库（owner/repo）", placeholder: "Qwen/Qwen3-8B-GGUF", text: $customRepo, mono: true)
-                                labeledField("GGUF 文件名", placeholder: "Qwen3-8B-Q4_K_M.gguf", text: $customFile, mono: true)
-                            }
-                            labeledField("或直接填写 HTTPS 下载地址（可选）", placeholder: "https://huggingface.co/.../model.gguf", text: $customURL, mono: true)
-                            HStack(spacing: 10) {
-                                labeledField("显示名称（可选）", placeholder: "留空使用文件名", text: $customName)
-                                labeledField("SHA-256 校验和（可选）", placeholder: "64 位十六进制", text: $customSHA, mono: true)
-                            }
-                            if let customError {
-                                Text(customError)
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(MakoPalette.dangerText)
-                            }
-                            HStack {
-                                Text("仅支持 .gguf 文件，将保存至上方所选存储位置。")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Button("开始下载") {
-                                    Task { await startCustomDownload() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(startingID == "__custom__")
-                            }
-                        }
-                        .padding(.top, 10)
+                    switch activeTab {
+                    case .catalog:
+                        curatedCatalogSection
+                    case .search:
+                        onlineSearchSection
+                    case .custom:
+                        customDownloadSection
                     }
-                    .font(.system(size: 12.5, weight: .medium))
-                    .padding(13)
-                    .background(MakoPalette.canvas)
-                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
-                    .cornerRadius(9)
                 }
                 .padding(22)
             }
@@ -224,7 +189,7 @@ struct ModelHubSheet: View {
             Divider()
 
             HStack {
-                Text("支持外置盘存放大模型，暂停后保留 .part 临时文件以便续传。")
+                Text("支持外置盘存放大模型与断点续传，暂停后保留 .part 临时文件。")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                 Spacer()
@@ -234,7 +199,7 @@ struct ModelHubSheet: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 12)
         }
-        .frame(width: 740, height: 610)
+        .frame(width: 780, height: 640)
         .onAppear {
             Task {
                 await store.refreshHub()
@@ -246,13 +211,425 @@ struct ModelHubSheet: View {
         }
     }
 
+    private var curatedCatalogSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("常用 Mac 实测 GGUF 模型")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text("支持断点续传 · 下载完成后自动加入模型库")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(spacing: 0) {
+                let catalog = store.hubState?.catalog ?? []
+                if catalog.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载模型目录…")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+                } else {
+                    ForEach(catalog) { item in
+                        catalogRow(item)
+                        if item.id != catalog.last?.id { Divider() }
+                    }
+                }
+            }
+            .background(MakoPalette.panel)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
+            .cornerRadius(9)
+        }
+    }
+
+    private var onlineSearchSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                    TextField("搜索 GGUF 仓库，例如 Qwen3、bge-m3、Llama-3.2、DeepSeek…", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .onSubmit {
+                            Task { await runOnlineSearch() }
+                        }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                            expandedRepos.removeAll()
+                            store.hubSearchResults = []
+                            store.hubSearchError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(MakoPalette.panel)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MakoPalette.border, lineWidth: 1))
+                .cornerRadius(7)
+
+                Button(store.hubSearchLoading ? "搜索中…" : "搜索") {
+                    Task { await runOnlineSearch() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(store.hubSearchLoading || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            HStack(spacing: 6) {
+                Text("当前搜索源：\(mirrorDisplayName(selectedMirror))")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text("点击仓库展开并选择量化版本 (.gguf)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            if let err = store.hubSearchError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(MakoPalette.dangerText)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(MakoPalette.dangerText.opacity(0.09))
+                    .cornerRadius(7)
+            }
+
+            if store.hubSearchLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在从 \(mirrorDisplayName(selectedMirror)) 检索 GGUF 仓库…")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(32)
+                .background(MakoPalette.panel)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
+                .cornerRadius(9)
+            } else if store.hubSearchResults.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 18))
+                        .foregroundColor(.secondary)
+                    Text(store.hubLastSearchQuery.isEmpty ? "输入模型关键词开始在线搜索" : "未找到匹配的 GGUF 仓库")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(store.hubLastSearchQuery.isEmpty
+                         ? "支持按模型名或组织名检索，自动识别量化版本、分片信息与本机内存适配度。"
+                         : "可尝试更换关键词，或在上方切换其他下载源。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 34)
+                .padding(.horizontal, 20)
+                .background(MakoPalette.panel)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
+                .cornerRadius(9)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(store.hubSearchResults) { result in
+                        searchRepoRow(result)
+                        if result.id != store.hubSearchResults.last?.id {
+                            Divider()
+                        }
+                    }
+                }
+                .background(MakoPalette.panel)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
+                .cornerRadius(9)
+            }
+        }
+    }
+
+    private func searchRepoRow(_ item: HubSearchResult) -> some View {
+        let mirror = (item.mirror?.isEmpty == false) ? item.mirror! : selectedMirror
+        let key = store.hubFilesCacheKey(repo: item.repo, mirror: mirror)
+        let isExpanded = expandedRepos.contains(key)
+        let isLoadingFiles = store.hubRepoFilesLoading.contains(key)
+        let filesResp = store.hubRepoFilesCache[key]
+        let filesErr = store.hubRepoFilesError[key]
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if isExpanded {
+                    expandedRepos.remove(key)
+                } else {
+                    expandedRepos.insert(key)
+                    Task { await store.fetchHubRepoFiles(repo: item.repo, mirror: mirror) }
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 14, height: 18)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(item.repo)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            if let dl = item.downloads, dl > 0 {
+                                Label(MakoFormat.compact(dl), systemImage: "arrow.down.circle")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            if let likes = item.likes, likes > 0 {
+                                Label(MakoFormat.compact(likes), systemImage: "heart")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        if let summary = item.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                            Text(summary)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 0) {
+                    Divider()
+                    if isLoadingFiles {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在获取仓库内的 .gguf 文件列表…")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 38)
+                        .padding(.vertical, 14)
+                    } else if let err = filesErr, !err.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(err)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(MakoPalette.dangerText)
+                            Spacer()
+                            Button("重试") {
+                                Task { await store.fetchHubRepoFiles(repo: item.repo, mirror: mirror, force: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 38)
+                        .padding(.vertical, 12)
+                    } else if let files = filesResp?.files, !files.isEmpty {
+                        if let ram = filesResp?.ramBytes, ram > 0 {
+                            HStack {
+                                Text("共 \(files.count) 个 GGUF 文件 · 本机统一内存 \(MakoFormat.bytes(Double(ram)))")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                if let page = item.pageURL, let url = URL(string: page) {
+                                    Button {
+                                        NSWorkspace.shared.open(url)
+                                    } label: {
+                                        Label("查看仓库页", systemImage: "arrow.up.right.square")
+                                            .font(.system(size: 10.5))
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            .padding(.horizontal, 38)
+                            .padding(.vertical, 7)
+                            .background(MakoPalette.subtle)
+                            Divider()
+                        }
+                        ForEach(files) { file in
+                            repoFileRow(repo: item.repo, mirror: mirror, file: file)
+                            if file.id != files.last?.id {
+                                Divider().padding(.leading, 38)
+                            }
+                        }
+                    } else {
+                        Text("该仓库未发现可下载的 .gguf 文件。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 38)
+                            .padding(.vertical, 12)
+                    }
+                }
+                .background(MakoPalette.canvas.opacity(0.65))
+            }
+        }
+    }
+
+    private func repoFileRow(repo: String, mirror: String, file: HubRepoFile) -> some View {
+        let jobs = store.hubState?.jobs ?? []
+        let activeJob = jobs.first { $0.filename == file.filename && $0.state == "running" }
+        let doneJob = jobs.first { $0.filename == file.filename && $0.state == "done" }
+        let rowKey = "\(repo)|\(file.filename)"
+        let btnTitle = activeJob != nil ? "下载中…" : (doneJob != nil ? "重新下载" : "下载")
+        let fitBadge = ramFitDisplay(fit: file.ramFit, label: file.ramFitLabel)
+        let hasSHA = !(file.sha256?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(file.filename)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if hasSHA {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 11))
+                            .foregroundColor(MakoPalette.successText)
+                            .help("提供 SHA-256 摘要校验")
+                    }
+                }
+                HStack(spacing: 6) {
+                    if let q = file.quant, !q.isEmpty {
+                        MakoTag(text: q)
+                    }
+                    if let sz = file.sizeBytes, sz > 0 {
+                        MakoTag(text: MakoFormat.bytes(Double(sz)))
+                    }
+                    if let badge = fitBadge {
+                        MakoTag(text: badge.label, tone: badge.tone)
+                    }
+                    if file.isSplit == true {
+                        let shardText: String = {
+                            if let idx = file.shardIndex, let total = file.shardTotal, total > 0 {
+                                return "分片 \(idx)/\(total)"
+                            }
+                            return "多分片"
+                        }()
+                        MakoTag(text: shardText, tone: .warning)
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            Button(btnTitle) {
+                Task {
+                    dirError = nil
+                    startingID = rowKey
+                    defer { startingID = nil }
+                    do {
+                        let stem = URL(fileURLWithPath: file.filename).deletingPathExtension().lastPathComponent
+                        _ = try await store.startHubDownload(
+                            url: file.url ?? "",
+                            hfRepo: repo,
+                            filename: file.filename,
+                            mirror: mirror,
+                            targetDir: selectedDir,
+                            sha256: file.sha256,
+                            displayName: stem
+                        )
+                        store.showToast("已开始下载 \(file.filename)")
+                    } catch {
+                        dirError = error.localizedDescription
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(activeJob != nil || startingID == rowKey)
+        }
+        .padding(.leading, 38)
+        .padding(.trailing, 14)
+        .padding(.vertical, 9)
+    }
+
+    private func ramFitDisplay(fit: String?, label: String?) -> (label: String, tone: MakoTagTone)? {
+        let rawFit = (fit ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLabel = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawFit.isEmpty && rawLabel.isEmpty {
+            return nil
+        }
+        if rawFit == "comfortable" || rawFit == "ok" || rawFit == "good" || rawFit == "fit" || rawLabel.contains("充裕") {
+            return (rawLabel.isEmpty ? "内存充裕" : rawLabel, .success)
+        }
+        if rawFit == "tight" || rawFit == "warn" || rawFit == "warning" || rawLabel.contains("偏紧") {
+            return (rawLabel.isEmpty ? "内存偏紧" : rawLabel, .warning)
+        }
+        return (rawLabel.isEmpty ? "需按需换页 / 外置盘" : rawLabel, .neutral)
+    }
+
+    private func mirrorDisplayName(_ mirror: String) -> String {
+        switch mirror {
+        case "modelscope": return "ModelScope 魔搭社区"
+        case "hf-mirror": return "HF-Mirror 国内镜像"
+        default: return "HuggingFace 官方"
+        }
+    }
+
+    private func runOnlineSearch() async {
+        expandedRepos.removeAll()
+        await store.searchHubModels(query: searchQuery, mirror: selectedMirror)
+    }
+
+    private var customDownloadSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("自定义 GGUF 下载（HuggingFace / 魔搭仓库或 HTTPS 直链）")
+                .font(.system(size: 13, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    labeledField("模型仓库（owner/repo，随下载源切换）", placeholder: "Qwen/Qwen3-8B-GGUF", text: $customRepo, mono: true)
+                    labeledField("GGUF 文件名", placeholder: "Qwen3-8B-Q4_K_M.gguf", text: $customFile, mono: true)
+                }
+                labeledField("或直接填写 HTTPS 下载地址（可选）", placeholder: "https://modelscope.cn/models/.../model.gguf", text: $customURL, mono: true)
+                HStack(spacing: 10) {
+                    labeledField("显示名称（可选）", placeholder: "留空使用文件名", text: $customName)
+                    labeledField("SHA-256 校验和（可选）", placeholder: "64 位十六进制", text: $customSHA, mono: true)
+                }
+                if let customError {
+                    Text(customError)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(MakoPalette.dangerText)
+                }
+                HStack {
+                    Text("仅支持 .gguf 文件，将保存至上方所选存储位置。")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("开始下载") {
+                        Task { await startCustomDownload() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(startingID == "__custom__")
+                }
+            }
+            .padding(14)
+            .background(MakoPalette.panel)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(MakoPalette.border, lineWidth: 1))
+            .cornerRadius(9)
+        }
+    }
+
     private func syncDefaults() {
         guard let st = store.hubState else { return }
         if selectedDir.isEmpty || !st.volumes.contains(where: { $0.path == selectedDir }) {
             selectedDir = st.volumes.first?.path ?? ""
         }
-        if !st.mirror.isEmpty && selectedMirror.isEmpty {
+        if !didSyncMirror && !st.mirror.isEmpty {
             selectedMirror = st.mirror
+            didSyncMirror = true
         }
     }
 
@@ -275,6 +652,7 @@ struct ModelHubSheet: View {
         let activeJob = jobs.first { $0.filename == item.filename && $0.state == "running" }
         let doneJob = jobs.first { $0.filename == item.filename && $0.state == "done" }
         let btnTitle = activeJob != nil ? "下载中…" : (doneJob != nil ? "重新下载" : "下载")
+        let activeRepo = item.repo(forMirror: selectedMirror)
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
@@ -293,7 +671,7 @@ struct ModelHubSheet: View {
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("\(item.hfRepo) / \(item.filename)")
+                Text("\(activeRepo) / \(item.filename)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.secondary.opacity(0.85))
                     .lineLimit(1)
@@ -307,7 +685,7 @@ struct ModelHubSheet: View {
                     defer { startingID = nil }
                     do {
                         _ = try await store.startHubDownload(
-                            hfRepo: item.hfRepo,
+                            hfRepo: activeRepo,
                             filename: item.filename,
                             mirror: selectedMirror,
                             targetDir: selectedDir,
@@ -353,6 +731,9 @@ struct ModelHubSheet: View {
                         Text(job.name.isEmpty ? job.filename : job.name)
                             .font(.system(size: 13, weight: .medium))
                         MakoTag(text: stateLabel, tone: tone)
+                        if let conns = job.connections, conns > 1 {
+                            MakoTag(text: "\(conns) 并发连接", tone: .info)
+                        }
                         if job.external { MakoTag(text: "外置盘") }
                     }
                     Text(job.outputPath)
@@ -383,7 +764,7 @@ struct ModelHubSheet: View {
                                     filename: job.filename,
                                     mirror: job.mirror ?? selectedMirror,
                                     targetDir: job.targetDir,
-                                    sha256: job.sha256 ?? "",
+                                    sha256: job.sha256,
                                     displayName: job.name
                                 )
                             }
@@ -436,7 +817,7 @@ struct ModelHubSheet: View {
         let r = customRepo.trimmingCharacters(in: .whitespacesAndNewlines)
         let f = customFile.trimmingCharacters(in: .whitespacesAndNewlines)
         if u.isEmpty && (r.isEmpty || f.isEmpty) {
-            customError = "请填写 HTTPS 下载地址，或同时填写 HuggingFace 仓库与 GGUF 文件名。"
+            customError = "请填写 HTTPS 下载地址，或同时填写模型仓库与 GGUF 文件名。"
             return
         }
         customError = nil
@@ -1370,6 +1751,387 @@ struct MoESlimSheet: View {
             }
         } catch {
             statusMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 7. Software Update Sheet
+
+struct UpdateSheet: View {
+    @ObservedObject var store: MakoStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var upd: UpdateStateResponse? { store.updateState }
+
+    private var stateLabel: (text: String, tone: MakoTagTone) {
+        switch upd?.state ?? "idle" {
+        case "checking": return ("正在检查", .neutral)
+        case "up_to_date": return ("已是最新版本", .success)
+        case "available": return ("有可用更新", .neutral)
+        case "downloading": return ("下载中", .neutral)
+        case "verifying": return ("校验中", .neutral)
+        case "ready": return ("已校验就绪", .success)
+        case "installing": return ("正在安装", .neutral)
+        case "error": return ("检查或更新失败", .danger)
+        default: return ("未检查", .neutral)
+        }
+    }
+
+    var body: some View {
+        let curVer = upd?.currentVersion ?? store.appState?.version ?? "0.6.0"
+        let state = upd?.state ?? "idle"
+        let rel = upd?.release
+        let hasDigest = !(rel?.sha256 ?? "").isEmpty
+        let hasAsset = !(rel?.assetURL ?? "").isEmpty
+        let canAutoDownload = hasDigest && hasAsset
+        let canInstall = upd?.canInstallInPlace ?? false
+
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("SOFTWARE UPDATE")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .tracking(1.2)
+                        .foregroundColor(.secondary)
+                    Text("检查 Mako 更新")
+                        .font(.system(size: 18, weight: .semibold))
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.borderless)
+                .disabled(state == "installing")
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Version summary card
+                    MakoCard(padding: 14) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("当前版本")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                    Text("v\(curVer)")
+                                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                                }
+                                if let rel, !rel.version.isEmpty {
+                                    Image(systemName: "arrow.right")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 12)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("最新版本")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.secondary)
+                                        Text("v\(rel.version)")
+                                            .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                                    }
+                                }
+                                Spacer()
+                                MakoTag(text: stateLabel.text, tone: stateLabel.tone)
+                            }
+
+                            if let checkedAt = upd?.lastCheckedAt, !checkedAt.isEmpty {
+                                let formatted = MakoFormat.shortTime(checkedAt)
+                                Text("上次检查：\(formatted.date) \(formatted.time)")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    // Auto-check toggle (zero telemetry)
+                    Toggle(
+                        "启动时自动检查更新（仅查询 GitHub Release 版本，不上传任何本机数据）",
+                        isOn: Binding(
+                            get: { upd?.autoCheck ?? true },
+                            set: { val in Task { await store.saveUpdatePrefs(autoCheck: val) } }
+                        )
+                    )
+                    .font(.system(size: 12))
+                    .disabled(state == "installing")
+
+                    // Download / Verifying progress card
+                    if state == "downloading" || state == "verifying" || state == "ready" {
+                        MakoCard(padding: 14) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if state == "downloading" {
+                                    let done = Double(upd?.downloadedBytes ?? 0)
+                                    let total = Double(upd?.totalBytes ?? rel?.assetSize ?? 0)
+                                    let ratio = upd?.progressRatio ?? 0
+                                    HStack {
+                                        Text("正在下载安装包")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                        Spacer()
+                                        if total > 0 {
+                                            Text("\(Int(ratio * 100))%")
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    if total > 0 {
+                                        ProgressView(value: ratio)
+                                            .progressViewStyle(.linear)
+                                    } else {
+                                        ProgressView()
+                                            .progressViewStyle(.linear)
+                                    }
+                                    HStack {
+                                        Text("\(MakoFormat.bytes(done)) / \(total > 0 ? MakoFormat.bytes(total) : "未知")")
+                                        Spacer()
+                                        Text(MakoFormat.speed(Double(upd?.speedBPS ?? 0)))
+                                    }
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                } else if state == "verifying" {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在验证 SHA-256 摘要、代码签名与新版本服务自检…")
+                                            .font(.system(size: 12, weight: .medium))
+                                    }
+                                } else if state == "ready" {
+                                    HStack(spacing: 7) {
+                                        Image(systemName: "checkmark.seal")
+                                            .foregroundColor(MakoPalette.successText)
+                                        Text("安装包已通过完整性与代码签名校验，可立即替换并重启。")
+                                            .font(.system(size: 12, weight: .medium))
+                                    }
+                                }
+
+                                if let sha = rel?.sha256, !sha.isEmpty {
+                                    HStack(spacing: 6) {
+                                        Text("SHA-256")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(.secondary)
+                                        Text(sha)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                    } else if let sha = rel?.sha256, !sha.isEmpty, state == "available" {
+                        HStack(spacing: 6) {
+                            Text("SHA-256")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            Text(sha)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                            Spacer()
+                            if let sz = rel?.assetSize, sz > 0 {
+                                Text(MakoFormat.bytes(Double(sz)))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(MakoPalette.canvas)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(MakoPalette.border, lineWidth: 1))
+                        .cornerRadius(7)
+                    }
+
+                    // Release notes
+                    if let notes = rel?.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("更新说明")
+                                .font(.system(size: 12, weight: .semibold))
+                            ScrollView {
+                                Text(notes)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .padding(11)
+                            }
+                            .frame(minHeight: 90, maxHeight: 170)
+                            .background(MakoPalette.canvas)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.border, lineWidth: 1))
+                            .cornerRadius(8)
+                        }
+                    }
+
+                    // Missing digest fallback banner
+                    if state == "available" && !canAutoDownload {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("此版本缺少可供应用内校验的 SHA-256 摘要或对应架构安装包，已禁用自动下载。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(MakoPalette.warningText)
+                            if let urlStr = rel?.releaseURL, let url = URL(string: urlStr) {
+                                Button("在浏览器中打开 GitHub Release") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MakoPalette.warningText.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.warningText.opacity(0.25), lineWidth: 1))
+                        .cornerRadius(8)
+                    }
+
+                    // Read-only / non-inplace install hint
+                    if !canInstall, let hint = upd?.installHint, !hint.isEmpty,
+                       ["available", "downloading", "verifying", "ready"].contains(state) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(MakoPalette.warningText)
+                                Text(hint)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let urlStr = rel?.releaseURL, let url = URL(string: urlStr) {
+                                Button("前往 GitHub Release 手动下载") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MakoPalette.canvas)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.border, lineWidth: 1))
+                        .cornerRadius(8)
+                    }
+
+                    // Error box
+                    if let err = upd?.error, !err.isEmpty {
+                        Text(err)
+                            .font(.system(size: 12))
+                            .foregroundColor(MakoPalette.dangerText)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(MakoPalette.dangerText.opacity(0.09))
+                            .cornerRadius(7)
+                    }
+                }
+                .padding(22)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                if state == "available", let ver = rel?.version, !ver.isEmpty, upd?.skippedVersion != ver {
+                    Button("跳过此版本") {
+                        Task {
+                            await store.saveUpdatePrefs(skippedVersion: ver)
+                            store.showToast("已跳过 v\(ver)")
+                            dismiss()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                } else if state == "downloading" {
+                    Button("取消下载") {
+                        Task { await store.cancelUpdateDownload() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let urlStr = rel?.releaseURL, let url = URL(string: urlStr) {
+                    Button("GitHub Release") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 12))
+                }
+
+                Spacer()
+
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(state == "installing")
+
+                primaryActionButton(state: state, canAutoDownload: canAutoDownload, canInstall: canInstall, releaseURL: rel?.releaseURL)
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 560, height: 500)
+        .onAppear {
+            Task { await store.refreshUpdateState() }
+        }
+    }
+
+    @ViewBuilder
+    private func primaryActionButton(state: String, canAutoDownload: Bool, canInstall: Bool, releaseURL: String?) -> some View {
+        switch state {
+        case "checking":
+            Button("正在检查…") {}
+                .buttonStyle(.borderedProminent)
+                .disabled(true)
+        case "downloading":
+            Button("下载中…") {}
+                .buttonStyle(.borderedProminent)
+                .disabled(true)
+        case "verifying":
+            Button("校验中…") {}
+                .buttonStyle(.borderedProminent)
+                .disabled(true)
+        case "installing":
+            Button("正在安装…") {}
+                .buttonStyle(.borderedProminent)
+                .disabled(true)
+        case "ready":
+            if canInstall {
+                Button("立即安装并重启") {
+                    Task { await store.installUpdateAndRelaunch() }
+                }
+                .buttonStyle(.borderedProminent)
+            } else if let urlStr = releaseURL, let url = URL(string: urlStr) {
+                Button("前往 GitHub Release") {
+                    NSWorkspace.shared.open(url)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button("检查更新") {
+                    Task { await store.checkForUpdates() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        case "available":
+            if canAutoDownload {
+                Button("下载更新") {
+                    Task { await store.startUpdateDownload() }
+                }
+                .buttonStyle(.borderedProminent)
+            } else if let urlStr = releaseURL, let url = URL(string: urlStr) {
+                Button("前往 GitHub Release") {
+                    NSWorkspace.shared.open(url)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button("检查更新") {
+                    Task { await store.checkForUpdates() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        default:
+            Button("检查更新") {
+                Task { await store.checkForUpdates() }
+            }
+            .buttonStyle(.borderedProminent)
         }
     }
 }

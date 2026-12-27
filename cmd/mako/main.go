@@ -83,7 +83,7 @@ func dataDir() string {
 }
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("Mako " + makocore.Version + "\n\nserve          启动本机服务（支持 --headless 无头网关模式）\nprune          --model <id> [--keep-ratio 0.625] [--standalone] 生成本机精简版\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nversion        查看版本")
+		fmt.Println("Mako " + makocore.Version + "\n\nserve          启动本机服务（支持 --headless 无头网关模式）\nprune          --model <id> [--keep-ratio 0.625] [--standalone] 生成本机精简版\nmodels         列出可用模型（JSON）\nresolve <词语> 查找厂商 / 项目 / 模型，输出接入配置\nconnect        --route <别名> --dir <项目目录> 生成独立配置\nmcp            启动 MCP stdio 服务\nupdate-keygen  生成 Ed25519 更新签名密钥对\nupdate-sign    --zip <path> --version <ver> [--out <manifest.json>] 签名发布包\nversion        查看版本")
 		return nil
 	}
 	switch args[0] {
@@ -113,6 +113,10 @@ func run(args []string) error {
 		return connect(args[1:])
 	case "mcp":
 		return mcp()
+	case "update-keygen":
+		return updateKeygen()
+	case "update-sign":
+		return updateSign(args[1:])
 	default:
 		return errors.New("未知命令，运行 mako 查看用法")
 	}
@@ -145,6 +149,7 @@ func serve(args []string) error {
 	port := f.Int("port", envPort("MAKO_PORT", "MODELDOCK_PORT", 17321), "监听端口")
 	nativePort := f.Int("native-port", envPort("MAKO_NATIVE_PORT", "MODELDOCK_NATIVE_PORT", 17322), "原生 Metal 引擎端口")
 	dirFlag := f.String("data-dir", "", "数据目录")
+	appBundle := f.String("app-bundle", "", "当前运行的 Mako.app 路径")
 	headless := f.Bool("headless", false, "无头网关模式（不挂载内置 Web 前端）")
 	if e := f.Parse(args); e != nil {
 		return e
@@ -186,6 +191,15 @@ func serve(args []string) error {
 		app.UIFS = ui.WebFS()
 	}
 	app.Native.SetBaseURL(fmt.Sprintf("http://127.0.0.1:%d", *nativePort))
+	if app.Updater != nil {
+		if strings.TrimSpace(*appBundle) != "" {
+			app.Updater.SetAppBundlePath(*appBundle)
+		}
+		if *parent > 0 {
+			app.Updater.SetParentPID(*parent)
+		}
+		app.Updater.Start()
+	}
 	defer app.Close()
 	app.Chats = chats
 	server := &http.Server{Handler: app, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
@@ -426,4 +440,71 @@ func mcp() error {
 		}
 	}
 	return sc.Err()
+}
+
+func updateKeygen() error {
+	pubHex, privHex, err := makocore.GenerateUpdateKeypair()
+	if err != nil {
+		return err
+	}
+	return output(map[string]string{
+		"public_key":  pubHex,
+		"private_key": privHex,
+	})
+}
+
+func updateSign(args []string) error {
+	f := flag.NewFlagSet("update-sign", flag.ContinueOnError)
+	zipPath := f.String("zip", "", "待签名的发布 zip 路径")
+	ver := f.String("version", "", "发布版本号（如 0.6.0）")
+	outPath := f.String("out", "", "输出 update-manifest.json 路径（默认与 zip 同目录）")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*zipPath) == "" || strings.TrimSpace(*ver) == "" {
+		return errors.New("用法：mako update-sign --zip <path> --version <ver> [--out <manifest.json>]")
+	}
+	rawKey := strings.TrimSpace(os.Getenv("MAKO_UPDATE_SIGN_KEY"))
+	if rawKey == "" {
+		return errors.New("请通过环境变量 MAKO_UPDATE_SIGN_KEY 提供 Ed25519 私钥")
+	}
+	privKey, err := makocore.ParseEd25519PrivateKey(rawKey)
+	if err != nil {
+		return err
+	}
+	shaHex, size, err := makocore.HashFileSHA256(*zipPath)
+	if err != nil {
+		return err
+	}
+	cleanVer := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(*ver), "v"), "V")
+	sig := makocore.SignUpdatePayload(privKey, cleanVer, shaHex, size)
+	manifest := makocore.UpdateManifest{
+		Version:    cleanVer,
+		SHA256:     shaHex,
+		Size:       size,
+		Ed25519Sig: sig,
+	}
+	manifestPath := strings.TrimSpace(*outPath)
+	if manifestPath == "" {
+		manifestPath = filepath.Join(filepath.Dir(*zipPath), "update-manifest.json")
+	}
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(manifestPath, append(manifestBytes, '\n'), 0644); err != nil {
+		return err
+	}
+	shaFilePath := *zipPath + ".sha256"
+	shaLine := fmt.Sprintf("%s  %s\n", shaHex, filepath.Base(*zipPath))
+	if err := os.WriteFile(shaFilePath, []byte(shaLine), 0644); err != nil {
+		return err
+	}
+	return output(map[string]any{
+		"manifest": manifestPath,
+		"sha256":   shaFilePath,
+		"version":  cleanVer,
+		"size":     size,
+		"digest":   shaHex,
+	})
 }

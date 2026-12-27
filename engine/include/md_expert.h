@@ -20,21 +20,21 @@ namespace mdock {
 //   4. ExpertPruner       (layer-adaptive REAP streaming GGUF slicer)
 // ============================================================================
 
-inline constexpr uint32_t kMaxExpertLayers = 41u;      // 40 trunk + 1 optional blk.40 MTP
-inline constexpr uint32_t kMaxTrunkExpertLayers = 40u; // trunk layers eligible for dynamic cache
+inline constexpr uint32_t kMaxExpertLayers = 65u;      // up to 64 trunk + 1 optional MTP
+inline constexpr uint32_t kMaxTrunkExpertLayers = 64u; // trunk layers eligible for dynamic cache
 inline constexpr uint32_t kMaxExpertsPerLayer = 256u;
-inline constexpr uint32_t kMaxExpertBuckets = 4u;
-inline constexpr uint32_t kMaxTrapMissingIds = 64u;    // M=8 * top-8 = 64 max unique routed experts
-inline constexpr uint32_t kMaxExpertObsBatch = 512u;   // B<=512 prefill observation stride per layer
+inline constexpr uint32_t kMaxExpertBuckets = 8u;
+inline constexpr uint32_t kMaxTrapMissingIds = kMaxExpertsPerLayer; // up to 256 unique routed experts per layer
+inline constexpr uint32_t kMaxExpertObsBatch = 512u;                // B<=512 prefill observation stride per layer
 
 // Exact POD shared with Metal shaders (md_qwen4_kernels.metal).
 struct alignas(4) ExpertTrapState {
   uint32_t epoch = 0u;
   uint32_t tripped = 0u;        // 0 = all hit; 1 = first cache miss at miss_layer
   uint32_t miss_layer = 0u;     // 0..39
-  uint32_t batch_size = 0u;     // 1..8
-  uint32_t required_count = 0u; // unique logical_eids needed by miss_layer (<= 64)
-  uint32_t missing_count = 0u;  // subset whose slot_table[eid] < 0 (<= 64)
+  uint32_t batch_size = 0u;     // 1..128
+  uint32_t required_count = 0u; // unique logical_eids needed by miss_layer (<= 256)
+  uint32_t missing_count = 0u;  // subset whose slot_table[eid] < 0 (<= 256)
   uint32_t required_ids[kMaxTrapMissingIds] = {};
   uint32_t missing_ids[kMaxTrapMissingIds] = {};
 };
@@ -70,9 +70,22 @@ inline ExpertMemoryMode parse_expert_memory_mode(const std::string& s) {
   return ExpertMemoryMode::AUTO;
 }
 
-// Quantization format index matching md_qwen4.mm's moe_quant_fmt():
-//   0 = Q4_K, 1 = Q5_K, 2 = Q6_K, 3 = Q8_0
+// Quantization format index matching md_qwen4.mm & md_llm.mm:
+//   0 = Q4_K, 1 = Q5_K, 2 = Q6_K, 3 = Q8_0, 4 = F16, 5 = BF16, 6 = F32, 7 = Q4_0, 8 = Q5_0
+enum class ExpertQuantType : uint32_t {
+  Q4_K = 0u,
+  Q5_K = 1u,
+  Q6_K = 2u,
+  Q8_0 = 3u,
+  F16  = 4u,
+  BF16 = 5u,
+  F32  = 6u,
+  Q4_0 = 7u,
+  Q5_0 = 8u,
+};
+
 bool expert_quant_fmt(GgmlType t, uint32_t& out_fmt);
+uint64_t expert_row_bytes(GgmlType t, uint32_t K);
 
 struct ExpertBucketSpec {
   uint32_t bucket_id = 0u;
@@ -86,17 +99,21 @@ struct ExpertBucketSpec {
   uint64_t total_exp_bytes = 0u; // gate + up + down for 1 expert
   uint32_t layer_count = 0u;
   uint32_t total_logical_experts = 0u;
+  GgmlType up_type = GgmlType::Q4_K;
+  uint32_t up_fmt = 0u;
 };
 
 struct ExpertLayerLayout {
-  uint32_t layer_idx = 0u;    // 0..39 trunk, 40 = blk.40 MTP
+  uint32_t layer_idx = 0u;    // 0..63 trunk, 40 = blk.40 MTP (for qwen4exp)
   bool is_mtp = false;
-  uint32_t n_experts = 256u;  // 8..256 (multiple of 8 for pruned models)
+  uint32_t n_experts = 256u;  // 2..256 (multiple of 8 for qwen4exp pruned models)
   uint32_t bucket_id = 0u;
   GgmlType gu_type = GgmlType::Q4_K;
   GgmlType down_type = GgmlType::Q4_K;
   uint32_t gu_fmt = 0u;
   uint32_t down_fmt = 0u;
+  GgmlType up_type = GgmlType::Q4_K;
+  uint32_t up_fmt = 0u;
 
   uint64_t router_file_off = 0u;
   uint64_t router_bytes = 0u;
@@ -143,8 +160,15 @@ struct ExpertModelLayout {
   std::vector<std::pair<uint64_t, uint64_t>> non_dynamic_warm_ranges;
 };
 
+using ExpertLayout = ExpertModelLayout;
+
 // Inspects a qwen4exp GGUF file and builds the unified expert layout & WarmPlan ranges.
 bool inspect_qwen4_expert_layout(const GgufFile& gguf, ExpertModelLayout& out, std::string& err);
+
+// Inspects a general MoE GGUF file (qwen3moe / qwen2moe, <= 64 layers, 2..256 experts)
+// and builds the unified expert layout & WarmPlan ranges for Dynamic Flash-MoE.
+bool inspect_general_moe_expert_layout(const GgufFile& gguf, ExpertModelLayout& out, std::string& err);
+bool inspect_general_moe_expert_layout(const GgufFile& gguf, ExpertLayout* out, std::string* err);
 
 // Resolves ~/Library/Application Support/Mako/models (or $MAKO_MODELS_DIR) and ensures 0700.
 std::string resolve_mako_models_dir();
@@ -289,7 +313,7 @@ class ExpertCacheManager {
   bool active() const;
 
   // Underlying id<MTLBuffer> handles (cast with (__bridge id<MTLBuffer>) in .mm files).
-  void* slot_table_buf() const;                     // int32_t[40 * 256], layer l at offset l*256*4
+  void* slot_table_buf() const;                     // int32_t[64 * 256], layer l at offset l*256*4
   void* bucket_gate_buf(uint32_t bucket_id) const;  // [capacity_slots * gate_exp_bytes]
   void* bucket_up_buf(uint32_t bucket_id) const;    // [capacity_slots * up_exp_bytes]
   void* bucket_down_buf(uint32_t bucket_id) const;  // [capacity_slots * down_exp_bytes]

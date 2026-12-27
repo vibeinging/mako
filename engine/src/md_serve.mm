@@ -39,6 +39,9 @@
 #include <utility>
 #include <vector>
 
+#ifndef MD_SERVE_MOCK_ONLY
+#include "md_embed.h"
+#endif
 #include "md_gguf.h"
 #include "md_llm.h"
 #include "md_qwen4.h"
@@ -1608,6 +1611,7 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("memory_mode", Value::string(st.memory_mode));
   root.set("memory_budget_bytes", Value::integer(st.memory_budget_bytes));
   root.set("enable_expert_profile", Value::boolean(st.enable_expert_profile));
+  root.set("idle_unload_sec", Value::integer(st.idle_unload_sec));
   const auto& cache = st.expert_cache;
   Value experts = Value::object();
   experts.set("active", Value::boolean(cache.active));
@@ -2103,6 +2107,93 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
   return true;
 }
 
+std::string base64_encode_bytes(const uint8_t* data, size_t len) {
+  static constexpr char kTable[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2u) / 3u) * 4u);
+  size_t i = 0;
+  while (i + 3u <= len) {
+    uint32_t v = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | uint32_t(data[i + 2]);
+    out.push_back(kTable[(v >> 18) & 0x3Fu]);
+    out.push_back(kTable[(v >> 12) & 0x3Fu]);
+    out.push_back(kTable[(v >> 6) & 0x3Fu]);
+    out.push_back(kTable[v & 0x3Fu]);
+    i += 3u;
+  }
+  if (i < len) {
+    uint32_t v = uint32_t(data[i]) << 16;
+    if (i + 1u < len) v |= uint32_t(data[i + 1]) << 8;
+    out.push_back(kTable[(v >> 18) & 0x3Fu]);
+    out.push_back(kTable[(v >> 12) & 0x3Fu]);
+    out.push_back(i + 1u < len ? kTable[(v >> 6) & 0x3Fu] : '=');
+    out.push_back('=');
+  }
+  return out;
+}
+
+bool parse_embed_request(const json::Value& body, EmbedRequest& req, std::string& err) {
+  if (!body.is_object()) {
+    err = "request body must be a JSON object";
+    return false;
+  }
+  const json::Value* model_v = body.get("model");
+  if (!model_v || !model_v->is_string() || model_v->s.empty()) {
+    err = "missing required string field: model";
+    return false;
+  }
+  req.model = model_v->s;
+
+  const json::Value* input_v = body.get("input");
+  if (!input_v) {
+    err = "missing required field: input";
+    return false;
+  }
+  req.inputs.clear();
+  if (input_v->is_string()) {
+    req.inputs.push_back(input_v->s);
+  } else if (input_v->is_array()) {
+    if (input_v->arr.empty()) {
+      err = "input array must not be empty";
+      return false;
+    }
+    if (input_v->arr.size() > 256u) {
+      err = "input batch size exceeds maximum (256)";
+      return false;
+    }
+    req.inputs.reserve(input_v->arr.size());
+    for (const auto& item : input_v->arr) {
+      if (!item.is_string()) {
+        err = "each entry in input array must be a string";
+        return false;
+      }
+      req.inputs.push_back(item.s);
+    }
+  } else {
+    err = "input must be a string or array of strings";
+    return false;
+  }
+
+  req.encoding_format = "float";
+  if (const json::Value* fmt_v = body.get("encoding_format"); fmt_v && !fmt_v->is_null()) {
+    if (!fmt_v->is_string() || (fmt_v->s != "float" && fmt_v->s != "base64")) {
+      err = "encoding_format must be 'float' or 'base64'";
+      return false;
+    }
+    req.encoding_format = fmt_v->s;
+  }
+
+  req.dimensions = 0;
+  if (const json::Value* dim_v = body.get("dimensions"); dim_v && !dim_v->is_null()) {
+    if (!dim_v->is_int() || dim_v->i <= 0 || dim_v->i > 65536) {
+      err = "dimensions must be a positive integer";
+      return false;
+    }
+    req.dimensions = static_cast<int32_t>(dim_v->i);
+  }
+  return true;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2110,6 +2201,15 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
 // ============================================================================
 struct ServeServer::Impl {
   explicit Impl(ServeConfig cfg) : config(std::move(cfg)) {
+    if (config.idle_unload_sec == 0) {
+      if (const char* env = std::getenv("MAKO_IDLE_UNLOAD_SEC"); env && env[0] != '\0') {
+        char* endp = nullptr;
+        long val = std::strtol(env, &endp, 10);
+        if (endp && *endp == '\0' && val > 0 && val <= 86400 * 7) {
+          config.idle_unload_sec = static_cast<uint32_t>(val);
+        }
+      }
+    }
     publish_defaults();
     status.ok = true;
     status.engine = "mako-native-metal";
@@ -2119,9 +2219,20 @@ struct ServeServer::Impl {
     status.spec_mode = "none";
     status.mean_accept_len = 0.0;
     status.draft_accept_rate = 0.0;
+    touch_activity();
   }
 
   ~Impl() { stop(); }
+
+  static int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  void touch_activity() {
+    last_activity_ms.store(steady_now_ms(), std::memory_order_release);
+  }
 
   ServeConfig config;
   std::string shader_dir;
@@ -2131,6 +2242,7 @@ struct ServeServer::Impl {
   std::mutex infer_mu;
   mutable std::mutex status_mu;
   EngineStatus status;
+  std::atomic<int64_t> last_activity_ms{0};
 
   std::mutex cancel_mu;
   std::shared_ptr<std::atomic<bool>> active_cancel;
@@ -2139,6 +2251,7 @@ struct ServeServer::Impl {
 #ifndef MD_SERVE_MOCK_ONLY
   std::unique_ptr<Qwen4Engine> qwen4;
   std::unique_ptr<NativeLlmEngine> llm;
+  std::unique_ptr<NativeEmbedEngine> embed_eng;
 #endif
   std::string active_model;
   std::string active_arch;
@@ -2152,26 +2265,35 @@ struct ServeServer::Impl {
     status.memory_mode = config.memory_mode;
     status.memory_budget_bytes = config.memory_budget_bytes;
     status.enable_expert_profile = config.enable_expert_profile;
+    status.idle_unload_sec = config.idle_unload_sec;
   }
 
 #ifndef MD_SERVE_MOCK_ONLY
   // Called under infer_mu. Keep profile evaluation outside the status lock.
   void refresh_expert_status() {
-    if (!qwen4) return;
-    const auto cache = qwen4->expert_cache_stats();
-    const auto slim = qwen4->slim_readiness();
-    const auto& st = qwen4->stats();
-    std::lock_guard<std::mutex> lk(status_mu);
-    status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes;
-    status.expert_cache = cache;
-    status.slim = slim;
-    status.model_fingerprint = st.model_fingerprint;
+    if (qwen4) {
+      const auto cache = qwen4->expert_cache_stats();
+      const auto slim = qwen4->slim_readiness();
+      const auto& st = qwen4->stats();
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes;
+      status.expert_cache = cache;
+      status.slim = slim;
+      status.model_fingerprint = st.model_fingerprint;
+    } else if (llm) {
+      const auto cache = llm->expert_cache_stats();
+      const auto& st = llm->stats();
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.gpu_bytes = st.zerocopy_bytes + st.repacked_bytes + cache.capacity_bytes;
+      status.expert_cache = cache;
+    }
   }
 #endif
 
   // Background page warmer
   std::atomic<bool> stop_warmer_flag{false};
   std::thread warmer_thread;
+  std::thread idle_thread;
 
   // macOS Memory Pressure GCD source
   dispatch_queue_t mp_queue = nil;
@@ -2620,6 +2742,7 @@ struct ServeServer::Impl {
 #ifndef MD_SERVE_MOCK_ONLY
     qwen4.reset();
     llm.reset();
+    embed_eng.reset();
 #endif
     active_model.clear();
     active_arch.clear();
@@ -2668,8 +2791,10 @@ struct ServeServer::Impl {
         if (item.id != model || !item.supported) continue;
         unload_locked();
         active_model = model;
+        active_arch = item.arch;
         active_max_seq_len = max_seq_len;
         active_enable_mtp = enable_mtp;
+        touch_activity();
         std::lock_guard<std::mutex> lk(status_mu);
         status.loaded_model = model;
         status.arch = item.arch;
@@ -2700,8 +2825,10 @@ struct ServeServer::Impl {
     }
 
     const bool is_qwen4 = (arch == "qwen4exp");
-    const bool is_std_llm = (arch == "llama" || arch == "qwen2" || arch == "qwen3");
-    if (!is_qwen4 && !is_std_llm) {
+    const bool is_std_llm = (arch == "llama" || arch == "qwen2" || arch == "qwen3" ||
+                             arch == "qwen3moe" || arch == "qwen2moe");
+    const bool is_embed = NativeEmbedEngine::is_supported_embed_arch(arch);
+    if (!is_qwen4 && !is_std_llm && !is_embed) {
       out_http_status = 400;
       err = "unsupported GGUF architecture '" + arch + "' for model '" + model + "'";
       return false;
@@ -2841,6 +2968,50 @@ struct ServeServer::Impl {
       start_warmer(blob_path, qwen4->mapped_base(), qwen4->mapped_size(),
                    st.cpu_ple_file_offset, st.cpu_ple_mmap_bytes,
                    st.expert_cache.active, st.non_dynamic_warm_ranges);
+      touch_activity();
+      return true;
+    }
+
+    if (is_embed) {
+      if (!shader_dir.empty()) {
+        ::setenv("MAKO_SHADER_DIR", shader_dir.c_str(), 0);
+      }
+      GgufFile gguf;
+      if (!gguf.open(blob_path, err)) {
+        out_http_status = 500;
+        return false;
+      }
+      auto eng = std::make_unique<NativeEmbedEngine>();
+      if (!eng->load(gguf, &err)) {
+        out_http_status = (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ? 499 : 500;
+        return false;
+      }
+      const uint64_t res_bytes = eng->resident_bytes();
+      embed_eng = std::move(eng);
+      active_model = model;
+      active_arch = arch;
+      active_blob_path = blob_path;
+      active_enable_ngram = false;
+      load_guard.succeeded = true;
+      {
+        std::lock_guard<std::mutex> lk(status_mu);
+        status.loaded_model = model;
+        status.arch = arch;
+        status.external_volume = is_ext_vol;
+        status.warm_done_bytes = res_bytes;
+        status.warm_total_bytes = res_bytes;
+        status.warm_bps = 0;
+        status.mtp_enabled = false;
+        status.dflash_enabled = false;
+        status.spec_mode = "none";
+        status.mean_accept_len = 0.0;
+        status.draft_accept_rate = 0.0;
+        status.gpu_bytes = res_bytes;
+        status.cpu_mmap_bytes = 0;
+        status.state_kv_bytes = 0;
+        status.expert_cache = {};
+      }
+      touch_activity();
       return true;
     }
 
@@ -2848,6 +3019,8 @@ struct ServeServer::Impl {
     LlmLoadOptions opts;
     opts.max_seq_len = seq_len;
     opts.repack_q4k = true;
+    opts.memory_mode = config.memory_mode;
+    opts.memory_budget_bytes = config.memory_budget_bytes;
     opts.shader_path = shader_dir + "/md_llm_kernels.metal";
     opts.cache_path = cache_dir + "/md_llm_kernels.binarchive";
     opts.cancel_flag = cancel_flag;
@@ -2858,6 +3031,7 @@ struct ServeServer::Impl {
       return false;
     }
     const auto& st = eng->stats();
+    const auto ecache = eng->expert_cache_stats();
     llm = std::move(eng);
     active_model = model;
     active_arch = arch;
@@ -2877,11 +3051,13 @@ struct ServeServer::Impl {
       status.spec_mode = "none";
       status.mean_accept_len = 0.0;
       status.draft_accept_rate = 0.0;
-      status.gpu_bytes = st.zerocopy_bytes + st.repacked_bytes;
+      status.gpu_bytes = st.zerocopy_bytes + st.repacked_bytes + ecache.capacity_bytes;
+      status.expert_cache = ecache;
       status.cpu_mmap_bytes = 0;
       status.state_kv_bytes = st.kv_cache_bytes;
     }
-    start_warmer(blob_path, llm->mapped_base(), llm->mapped_size());
+    start_warmer(blob_path, llm->mapped_base(), llm->mapped_size(), 0, 0, ecache.active);
+    touch_activity();
     return true;
 #endif
   }
@@ -2891,9 +3067,13 @@ struct ServeServer::Impl {
   std::atomic<bool> pending_trim{false};
 
   void trim_if_pending() {
-    if (pending_trim.exchange(false) && qwen4) {
+    if (!pending_trim.exchange(false)) return;
+    if (qwen4) {
       qwen4->clear_prefix_cache();
       qwen4->trim_expert_cache(0.60);
+      refresh_expert_status();
+    } else if (llm && llm->is_flash_moe_active()) {
+      llm->trim_expert_cache(0.60);
       refresh_expert_status();
     }
   }
@@ -3083,6 +3263,30 @@ struct ServeServer::Impl {
     }
 
     accept_thread = std::thread([this]() { accept_loop(); });
+    idle_thread = std::thread([this]() {
+      while (!stop_requested.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (stop_requested.load(std::memory_order_acquire)) break;
+        uint32_t timeout_sec = 0;
+        bool has_model = false;
+        bool is_busy = false;
+        {
+          std::lock_guard<std::mutex> slk(status_mu);
+          timeout_sec = status.idle_unload_sec;
+          has_model = !status.loaded_model.empty();
+          is_busy = status.busy;
+        }
+        if (timeout_sec == 0 || !has_model || is_busy) continue;
+        const int64_t idle_ms = steady_now_ms() - last_activity_ms.load(std::memory_order_acquire);
+        if (idle_ms < static_cast<int64_t>(timeout_sec) * 1000LL) continue;
+        std::unique_lock<std::mutex> ilk(infer_mu, std::try_to_lock);
+        if (!ilk.owns_lock()) continue;
+        const int64_t recheck_ms = steady_now_ms() - last_activity_ms.load(std::memory_order_acquire);
+        if (!active_model.empty() && recheck_ms >= static_cast<int64_t>(timeout_sec) * 1000LL) {
+          unload_locked();
+        }
+      }
+    });
     return true;
   }
 
@@ -3123,6 +3327,9 @@ struct ServeServer::Impl {
 
     if (watchdog_thread.joinable()) {
       watchdog_thread.join();
+    }
+    if (idle_thread.joinable()) {
+      idle_thread.join();
     }
     if (listen_fd >= 0) {
       ::close(listen_fd);
@@ -3288,6 +3495,11 @@ struct ServeServer::Impl {
       return;
     }
 
+    if (req.method == "POST" && req.path == "/v1/embeddings") {
+      handle_embeddings(fd, req.body);
+      return;
+    }
+
     if (req.method == "OPTIONS") {
       send_str(fd,
                "HTTP/1.1 204 No Content\r\n"
@@ -3338,13 +3550,15 @@ struct ServeServer::Impl {
     const auto* budget = parsed.get("memory_budget_bytes");
     const auto* profile = parsed.get("enable_expert_profile");
     const auto* reload = parsed.get("reload_if_loaded");
+    const auto* idle_sec = parsed.get("idle_unload_sec");
     if (!autopilot && (!mv || !mv->is_string() || mv->s.empty())) {
       send_error_response(fd, 400, "missing required string field: model", "invalid_request_error");
       return;
     }
     if ((mode && (!mode->is_string() || (mode->s != "auto" && mode->s != "full" && mode->s != "budget"))) ||
         (budget && (!budget->is_int() || budget->i < 0)) ||
-        (profile && !profile->is_bool()) || (reload && !reload->is_bool())) {
+        (profile && !profile->is_bool()) || (reload && !reload->is_bool()) ||
+        (idle_sec && (!idle_sec->is_int() || idle_sec->i < 0 || idle_sec->i > 86400 * 7))) {
       send_error_response(fd, 400, "invalid autopilot settings", "invalid_request_error");
       return;
     }
@@ -3364,6 +3578,7 @@ struct ServeServer::Impl {
     if (mode) config.memory_mode = mode->s;
     if (budget) config.memory_budget_bytes = budget->i;
     if (profile) config.enable_expert_profile = profile->b;
+    if (idle_sec) config.idle_unload_sec = static_cast<uint32_t>(idle_sec->i);
     if (load) {
       std::lock_guard<std::mutex> slk(status_mu);
       status.busy = true;
@@ -3380,6 +3595,7 @@ struct ServeServer::Impl {
         config.memory_mode = status.memory_mode;
         config.memory_budget_bytes = status.memory_budget_bytes;
         config.enable_expert_profile = status.enable_expert_profile;
+        config.idle_unload_sec = status.idle_unload_sec;
       }
       snapshot = status;
     }
@@ -3426,9 +3642,19 @@ struct ServeServer::Impl {
 #ifndef MD_SERVE_MOCK_ONLY
     if (!config.chat_handler) {
       bool need_check = false;
+      std::string loaded_arch;
       {
         std::lock_guard<std::mutex> slk(status_mu);
         need_check = (status.loaded_model != req.model);
+        loaded_arch = status.arch;
+      }
+      if (!need_check && NativeEmbedEngine::is_supported_embed_arch(loaded_arch)) {
+        send_error_response(
+            fd, 400,
+            "model '" + req.model + "' is an embedding model (arch '" + loaded_arch +
+                "'); use /v1/embeddings",
+            "invalid_request_error");
+        return;
       }
       if (need_check) {
         std::string pre_arch, pre_blob, pre_err;
@@ -3438,8 +3664,17 @@ struct ServeServer::Impl {
                               "invalid_request_error");
           return;
         }
+        if (NativeEmbedEngine::is_supported_embed_arch(pre_arch)) {
+          send_error_response(
+              fd, 400,
+              "model '" + req.model + "' is an embedding model (arch '" + pre_arch +
+                  "'); use /v1/embeddings",
+              "invalid_request_error");
+          return;
+        }
         const bool is_qwen4 = (pre_arch == "qwen4exp");
-        const bool is_std_llm = (pre_arch == "llama" || pre_arch == "qwen2" || pre_arch == "qwen3");
+        const bool is_std_llm = (pre_arch == "llama" || pre_arch == "qwen2" || pre_arch == "qwen3" ||
+                                 pre_arch == "qwen3moe" || pre_arch == "qwen2moe");
         if (!is_qwen4 && !is_std_llm) {
           send_error_response(
               fd, 400,
@@ -3636,6 +3871,7 @@ struct ServeServer::Impl {
     struct BusyGuard {
       Impl* self;
       ~BusyGuard() {
+        self->touch_activity();
         if (self->pending_critical_unload.exchange(false, std::memory_order_acq_rel)) {
           self->unload_locked();
         }
@@ -3646,6 +3882,7 @@ struct ServeServer::Impl {
         self->status.busy = false;
       }
     } busy_guard{this};
+    touch_activity();
 
     bool prompt_starts_in_think = false;
     std::unique_ptr<ThinkStreamSplitter> splitter;
@@ -4076,6 +4313,167 @@ struct ServeServer::Impl {
     resp.set("usage", build_usage_json(stats));
     resp.set("x_mako_native", build_native_ext_json(stats));
 
+    send_json_response(fd, 200, json::stringify(resp));
+  }
+
+  void handle_embeddings(int fd, const std::string& body) {
+    json::Value parsed;
+    std::string err;
+    if (!json::parse(body, parsed, err)) {
+      send_error_response(fd, 400, "invalid JSON: " + err, "invalid_request_error");
+      return;
+    }
+    EmbedRequest req;
+    if (!parse_embed_request(parsed, req, err)) {
+      send_error_response(fd, 400, err, "invalid_request_error");
+      return;
+    }
+
+    std::unique_lock<std::mutex> infer_lk(infer_mu);
+    {
+      std::lock_guard<std::mutex> slk(status_mu);
+      status.busy = true;
+    }
+    struct EmbedBusyGuard {
+      Impl* self;
+      ~EmbedBusyGuard() {
+        self->touch_activity();
+        if (self->pending_critical_unload.exchange(false, std::memory_order_acq_rel)) {
+          self->unload_locked();
+        }
+        std::lock_guard<std::mutex> slk(self->status_mu);
+        self->status.busy = false;
+      }
+    } busy_guard{this};
+    touch_activity();
+
+    std::vector<EmbedResponseItem> items;
+    int http_status = 500;
+    bool ok = false;
+
+    if (config.embed_handler) {
+      ok = config.embed_handler(req, items, http_status, err);
+    } else {
+#ifdef MD_SERVE_MOCK_ONLY
+      http_status = 500;
+      err = "native Metal engine disabled in MD_SERVE_MOCK_ONLY build";
+      ok = false;
+#else
+      if (active_model != req.model) {
+        std::string pre_arch, pre_blob, pre_err;
+        if (!peek_gguf_arch(req.model, pre_arch, pre_blob, pre_err)) {
+          infer_lk.unlock();
+          send_error_response(fd, 404,
+                              pre_err.empty() ? ("model not found: " + req.model) : pre_err,
+                              "invalid_request_error");
+          return;
+        }
+        const bool can_embed =
+            NativeEmbedEngine::is_supported_embed_arch(pre_arch) ||
+            pre_arch == "llama" || pre_arch == "qwen2" || pre_arch == "qwen3" ||
+            pre_arch == "qwen3moe" || pre_arch == "qwen2moe";
+        if (!can_embed) {
+          infer_lk.unlock();
+          send_error_response(
+              fd, 400,
+              "model '" + req.model + "' (arch '" + pre_arch +
+                  "') does not support /v1/embeddings",
+              "invalid_request_error");
+          return;
+        }
+        if (!load_model_locked(req.model, config.default_max_seq_len, config.default_enable_mtp,
+                               http_status, err)) {
+          infer_lk.unlock();
+          send_error_response(fd, http_status, err,
+                              http_status == 500 ? "server_error" : "invalid_request_error");
+          return;
+        }
+      }
+
+      if (embed_eng) {
+        items.reserve(req.inputs.size());
+        ok = true;
+        for (const auto& text : req.inputs) {
+          EmbedResult res = embed_eng->embed(text, /*normalize=*/req.dimensions <= 0);
+          if (!res.ok()) {
+            ok = false;
+            http_status = 500;
+            err = res.error.empty() ? "embedding failed" : res.error;
+            break;
+          }
+          items.push_back(EmbedResponseItem{std::move(res.embedding), res.prompt_tokens});
+        }
+      } else if (llm) {
+        items.reserve(req.inputs.size());
+        ok = true;
+        for (const auto& text : req.inputs) {
+          EmbedResponseItem item;
+          if (!llm->embed(text, &item.embedding, &item.prompt_tokens, &err,
+                          /*normalize=*/req.dimensions <= 0)) {
+            ok = false;
+            http_status = 500;
+            if (err.empty()) err = "embedding failed";
+            break;
+          }
+          items.push_back(std::move(item));
+        }
+      } else {
+        http_status = 400;
+        err = "loaded model '" + active_model + "' (arch '" + active_arch +
+              "') does not support /v1/embeddings";
+        ok = false;
+      }
+#endif
+    }
+
+    if (!ok) {
+      infer_lk.unlock();
+      send_error_response(fd, http_status, err.empty() ? "embedding failed" : err,
+                          http_status == 500 ? "server_error" : "invalid_request_error");
+      return;
+    }
+
+    int64_t total_tokens = 0;
+    json::Value data_arr = json::Value::array();
+    data_arr.arr.reserve(items.size());
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+      auto& vec = items[idx].embedding;
+      if (req.dimensions > 0 && static_cast<size_t>(req.dimensions) < vec.size()) {
+        vec.resize(static_cast<size_t>(req.dimensions));
+        double sq = 0.0;
+        for (float v : vec) sq += double(v) * double(v);
+        const double inv = (sq > 1e-24) ? (1.0 / std::sqrt(sq)) : 0.0;
+        for (float& v : vec) v = static_cast<float>(double(v) * inv);
+      }
+      total_tokens += items[idx].prompt_tokens;
+
+      json::Value entry = json::Value::object();
+      entry.set("object", json::Value::string("embedding"));
+      entry.set("index", json::Value::integer(static_cast<int64_t>(idx)));
+      if (req.encoding_format == "base64") {
+        std::string b64 = base64_encode_bytes(
+            reinterpret_cast<const uint8_t*>(vec.data()), vec.size() * sizeof(float));
+        entry.set("embedding", json::Value::string(std::move(b64)));
+      } else {
+        json::Value emb_arr = json::Value::array();
+        emb_arr.arr.reserve(vec.size());
+        for (float v : vec) {
+          emb_arr.arr.push_back(json::Value::number(static_cast<double>(v)));
+        }
+        entry.set("embedding", std::move(emb_arr));
+      }
+      data_arr.arr.push_back(std::move(entry));
+    }
+
+    json::Value usage = json::Value::object();
+    usage.set("prompt_tokens", json::Value::integer(total_tokens));
+    usage.set("total_tokens", json::Value::integer(total_tokens));
+
+    json::Value resp = json::Value::object();
+    resp.set("object", json::Value::string("list"));
+    resp.set("data", std::move(data_arr));
+    resp.set("model", json::Value::string(req.model));
+    resp.set("usage", std::move(usage));
     send_json_response(fd, 200, json::stringify(resp));
   }
 };

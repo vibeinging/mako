@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--runs" && i + 1 < argc) runs = std::atoi(argv[++i]);
-    else if ((a == "--ctx" || a == "--max-seq") && i + 1 < argc) opts.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
+    else if ((a == "--ctx" || a == "--max-seq" || a == "--max-seq-len") && i + 1 < argc) opts.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--temp" && i + 1 < argc) temperature = static_cast<float>(std::atof(argv[++i]));
     else if (a == "--no-repack") opts.repack_q4k_dense = false;
     else if (a == "--no-mtp") opts.enable_mtp = false;

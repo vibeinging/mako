@@ -38,6 +38,24 @@ test('native.js formatting helpers handle bytes, speeds, latencies, percentages,
   assert.equal(nativeUI.sourceLabel('ollama'), 'Ollama 零拷贝');
   assert.equal(nativeUI.sourceLabel('lmstudio'), 'LM Studio');
   assert.equal(nativeUI.sourceLabel('gguf'), '本机 GGUF');
+  assert.deepEqual(nativeUI.archBadge('bert', true), {
+    label: '向量 · bert',
+    tone: 'info',
+    kind: 'embedding',
+    hint: '支持 /v1/embeddings',
+  });
+  assert.deepEqual(nativeUI.archBadge('qwen3moe', true), {
+    label: 'qwen3moe',
+    tone: '',
+    kind: 'chat',
+    hint: '',
+  });
+  assert.deepEqual(nativeUI.archBadge('unknown', false), {
+    label: '不支持生成 · unknown',
+    tone: 'paused',
+    kind: 'unsupported',
+    hint: '仅索引（非对话模型）',
+  });
 
   assert.deepEqual(nativeUI.memoryPressureBadge('normal'), { label: '内存正常', tone: 'success' });
   assert.deepEqual(nativeUI.memoryPressureBadge('warning'), { label: '内存偏高', tone: 'warning' });

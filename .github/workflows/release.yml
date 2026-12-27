@@ -1,0 +1,165 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      skip_notarize:
+        description: 'Skip Apple notarization even if secrets are configured'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build, Test & Package macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build native Metal engine & run C++/ObjC++ unit tests
+        run: |
+          bash engine/build.sh
+          ./build/engine/md_expert_test
+          ./build/engine/md_llm_test
+          ./build/engine/md_serve_test
+          ./build/engine/md_dflash2_test
+
+      - name: Run frontend unit tests
+        run: node --test scripts/*.test.cjs
+
+      - name: Run Go unit tests with race detector
+        run: go test -race -count=1 ./pkg/makocore/... ./pkg/makovault/... ./ui/...
+
+      - name: Configure optional Developer ID signing & notarization
+        id: signing
+        env:
+          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          INPUT_SKIP_NOTARIZE: ${{ github.event.inputs.skip_notarize }}
+        run: |
+          set -euo pipefail
+          SKIP_NOTARIZE="true"
+
+          if [ -n "${MACOS_SIGNING_CERT_P12:-}" ] && [ -n "${MACOS_SIGNING_CERT_PASSWORD:-}" ] && [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            echo "==> Importing Developer ID signing certificate into temporary keychain"
+            KEYCHAIN_PATH="${RUNNER_TEMP}/mako-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/mako-signing-cert.p12"
+
+            printf '%s' "$MACOS_SIGNING_CERT_P12" | base64 --decode > "$CERT_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$MACOS_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            rm -f "$CERT_PATH"
+
+            echo "MAKO_CODESIGN_IDENTITY=${MACOS_SIGNING_IDENTITY}" >> "$GITHUB_ENV"
+            echo "MAKO_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+            if [ "${INPUT_SKIP_NOTARIZE:-false}" != "true" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+              echo "==> Storing Apple notarytool credentials"
+              xcrun notarytool store-credentials "mako-notary" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --keychain "$KEYCHAIN_PATH"
+              echo "MAKO_APPLE_NOTARY_PROFILE=mako-notary" >> "$GITHUB_ENV"
+              SKIP_NOTARIZE="false"
+            else
+              echo "==> Apple notarization secrets unset or skipped; proceeding without notarization"
+            fi
+          else
+            echo "==> Signing secrets unset; falling back to ad-hoc signing with --skip-notarize"
+          fi
+
+          echo "skip_notarize=${SKIP_NOTARIZE}" >> "$GITHUB_OUTPUT"
+
+      - name: Package macOS release artifacts
+        env:
+          MAKO_UPDATE_SIGN_KEY: ${{ secrets.MAKO_UPDATE_ED25519_PRIVATE_KEY }}
+          MAKO_UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.MAKO_UPDATE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          RELEASE_ARGS=()
+          if [ "${{ steps.signing.outputs.skip_notarize }}" = "true" ]; then
+            RELEASE_ARGS+=(--skip-notarize)
+          fi
+          bash scripts/release-macos.sh "${RELEASE_ARGS[@]}"
+          ls -lh dist/
+
+      - name: Publish GitHub Release (tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          shopt -s nullglob
+          ASSETS=(
+            dist/Mako-*.dmg
+            dist/Mako-*.app.zip
+            dist/Mako-*.zip
+            dist/Mako-*.zip.sha256
+            dist/SHA256SUMS.txt
+            dist/update-manifest.json
+          )
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found in dist/" >&2
+            exit 1
+          fi
+          echo "Uploading assets for ${TAG}: ${ASSETS[*]}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Mako ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Upload workflow artifacts (manual dispatch)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: mako-macos-dist-${{ github.run_number }}
+          path: |
+            dist/Mako-*.dmg
+            dist/Mako-*.app.zip
+            dist/Mako-*.zip
+            dist/Mako-*.zip.sha256
+            dist/SHA256SUMS.txt
+            dist/update-manifest.json
+          if-no-files-found: error
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          if [ -n "${MAKO_SIGNING_KEYCHAIN:-}" ] && [ -f "${MAKO_SIGNING_KEYCHAIN}" ]; then
+            security delete-keychain "${MAKO_SIGNING_KEYCHAIN}" || true
+          fi
+          rm -f "${RUNNER_TEMP}/mako-signing-cert.p12" || true

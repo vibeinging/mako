@@ -2,12 +2,12 @@
 
 **Run large MoE models faster on memory-constrained Macs — saving `13.11 GiB` of GPU memory and outperforming local Ollama by `17%` in sustained 35B decoding, with lossless external-SSD paging and profile-driven adaptive expert pruning — while routing local and cloud models into Claude Code and Codex through a Keychain-isolated gateway.**
 
-**English** · [简体中文](README.zh-CN.md) · `macOS 13+ Apple Silicon` · [**Metal 4 Engine**](#1-native-metal-4-engine) · [**Agent Gateway**](#2-local-agent-gateway) · [**MIT License**](LICENSE) · [**Release v0.5.0**](https://github.com/vibeinging/mako/releases/tag/v0.5.0)
+**English** · [简体中文](README.zh-CN.md) · `macOS 13+ Apple Silicon` · [**Metal 4 Engine**](#1-native-metal-4-engine) · [**Agent Gateway**](#2-local-agent-gateway) · [**MIT License**](LICENSE) · [**Release v0.7.0**](https://github.com/vibeinging/mako/releases/tag/v0.7.0)
 
-- **Lower Memory, Faster MoE Decode**: Offloads `13.11 GiB` PLE of `Qwen4-35B` to CPU (`0 GiB` GPU) and cuts default `State+KV` to `329.7 MiB` (`-62.9%`, lazy `DFlash2`); fused `M=2 MTP` averages **`55.0 tok/s`** decode (`+17.0%` over local Ollama) with **`345–361 tok/s`** full-FP32 `B=256` prefill (`87%–93%` of Ollama on `192` / `6.8k` prompts).
-- **MoE Autopilot (3-Tier Paging + REAP Pruning)**: Runs `35B` bit-exact in `16 GiB` RAM from external SSD at **`33.7–38.8 tok/s`** via an exclusive internal-NVMe L2 cache with bounded Clock slot recycling, or prunes cold experts from zero-text `.eprof` profiles (`13.18 GiB` GPU, **`~52 tok/s`**).
-- **Keychain-Isolated Agent Gateway**: Encrypts API keys in macOS Keychain (AES-GCM) and bridges Anthropic `/v1/messages` ↔ OpenAI / local Metal on `127.0.0.1:17321`.
-- **Zero-Dependency Native App**: Single `~11 MB` macOS app (`~910 KB` C++20/Metal 4 `md_serve`, no Electron, Python, `llama.cpp`, or `MLX`); maps existing local GGUF blobs via `MAP_SHARED` (`~440 ms` warm reload).
+- **Lower Memory, Faster MoE Decode & Batched Prefill**: Offloads `13.11 GiB` PLE of `Qwen4-35B` to CPU (`0 GiB` GPU) with auto-scaled `32k` lossless FP16 context (`940.2 MiB` `State+KV` on `>= 24 GiB` Macs, lazy `DFlash2`); fused `M=2 MTP` averages **`55.0 tok/s`** decode (`+17.0%` over local Ollama). Standard LLMs & general MoE (`llama` / `qwen2` / `qwen3` / `qwen3moe` / `qwen2moe`) now use `32×32` `mma32` batched prefill (`B=64`, **`6.49×`** faster on Dense `Qwen3-0.6B`, **`2.71×`** faster on `Qwen3-MoE-2.4B` with zero decode regression).
+- **Native Metal `/v1/embeddings` & MoE Autopilot**: Zero-copy native Metal `bert` (`bge-m3:latest`, **`0.999984–0.999994`** cosine parity vs Ollama across 8 benchmarks up to `1,550` tokens, **`2,094 tok/s`** warm throughput, `float`/`base64`/`dimensions`) and LLM embeddings via `POST /v1/embeddings`; plus 3-tier lossless Flash-MoE paging (`33.7–38.8 tok/s` on `Qwen4-35B` in `16 GiB` RAM, now generalized up to 64-layer `qwen3moe`/`qwen2moe`) and zero-text REAP pruning.
+- **Keychain-Isolated Agent Gateway & 1-Click Onboarding**: Encrypts API keys in macOS Keychain (AES-GCM), bridges Anthropic `/v1/messages` ↔ OpenAI / local Metal on `127.0.0.1:17321`, parses native OpenAI + Anthropic `tool_use`, and provides 4-tab 1-click onboarding (`Claude Code`, `Codex CLI`, `Cursor / Cline`, and `.env.mako` / MCP project setup).
+- **Native Residency, Live Model Hub Search & Self-Updater**: Single `~18 MB` SwiftUI + AppKit app (no Electron, Python, `llama.cpp`, or `MLX`) with `SMAppService` Launch at Login, close-to-Menu-Bar background residency, live online GGUF search & multi-segment resumable HTTP `Range` downloader across **ModelScope (`modelscope.cn`)**, **`hf-mirror.com`**, and **HuggingFace** (with RAM-fit badges & LFS SHA-256), and a zero-telemetry in-app updater (SHA-256 + Ed25519 + atomic swap).
 
 ---
 
@@ -34,15 +34,15 @@
 
 ### 1. Native Metal 4 Engine
 
-Standalone C++20 / Objective-C++ / Metal 4 runtime in [`engine/`](engine/) (`md_serve`, `~910 KB`), currently verified on **`qwen4exp`** (`Qwen4-35B-A3B` hybrid Gated DeltaNet + Full Attention + 256-Expert MoE + PLE) and standard **`llama` / `qwen2` / `qwen3`**:
+Standalone C++20 / Objective-C++ / Metal 4 runtime in [`engine/`](engine/) (`md_serve`), currently supporting **`qwen4exp`** (`Qwen4-35B-A3B` hybrid Gated DeltaNet + Full Attention + 256-Expert MoE + PLE), standard **`llama` / `qwen2` / `qwen3`**, general GGUF MoE **`qwen3moe` / `qwen2moe`** (batched `mma32` prefill & up to 64-layer dynamic Flash-MoE), and **`bert`** embeddings (`bge-m3:latest` via SentencePiece Unigram + Metal Post-LN Transformer):
 
 1. **Adaptive Lossless Speculative Decoding & Lazy Drafter**: Greedy decoding (`temp=0`) defaults to fused `blk.40 MTP (M=2)` (~12 unique experts/step) with only a 2-slot state ring (`329.7 MiB` `State+KV`, `0 MiB` resident `DFlash2` weights); random sampling (`temp>0`) hot-attaches 5-layer block-diffusion `DFlash2 (M=8)` + 8-slot ring + `4-Gram` on demand with Leviathan-Chen rejection sampling.
 2. **CPU-Mapped `13.11 GiB` PLE (`PleAccelerator`)**: Keeps per-layer embeddings at `0.00 GiB` GPU memory via a `192 MiB` 4-way set-associative line cache, sorted 8-thread `F_NOCACHE` `pread`, and double-buffered prefetch.
 3. **MoE Autopilot (3-Tier Exclusive Paging & REAP Pruning)**:
    - **Flash-MoE Paging**: Coordinates `L1` unified-memory 2Q slots, `L2` persistent exclusive internal-NVMe `.l2cache` (single `preadv`, `250 ms` idle-gated writes avoiding APFS vnode contention, and crash-safe Clock slot recycling at cap), and `L3` external SSD via First-Miss Trap-and-Resume (100% SHA-256 bit-exact).
    - **Zero-Text REAP Pruning (`md_prune` / `mako prune`)**: Tracks only committed-token expert hit counts and output-norm saliency in `.eprof` (no prompts, replies, or token IDs), then runs two-pass streaming export (`<50 MiB` peak RAM) with `--external-ple` and `--anchor-weight`.
-4. **Full-FP32 `B=256` Prefill, Mixed Quantization & Hybrid Prefix Cache**: Combines 2D stride-padded MMA (`64×32` / `32×32`), 256-thread parallel Top-8 histogram routing + cold/hot (`cnt>=5`) `mma16` MoE dispatch, 4-row register-resident Gated DeltaNet recurrence, and single-pass causal GQA / `B=32` QSA sub-batching (`3.36×–3.58×` over `B=8`); encodes decode layers in one `MTLCommandBuffer` (`Q4_K`/`Q4_32`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`F32`), snapshots GDN + PLE + KV across turns, and cancels at layer boundaries in `<5 ms`.
-5. **Zero-Copy Local GGUF Loading**: Auto-discovers `~/.ollama/models` (`OLLAMA_MODELS`), `~/.lmstudio/models`, and Mako model blobs via `MAP_SHARED` with `MTLBinaryArchive` + `MTLResidencySet` (`~440 ms` warm reload).
+4. **Full-FP32 `B=512` Prefill, `32k` Context & 4-Slot LRU Hybrid Prefix Cache**: Combines 2D stride-padded MMA (`64×32` / `32×32`), 256-thread parallel Top-8 histogram routing + GPU indirect-dispatch cold/hot `mma16` MoE (`B=512` full residency; `B=128` dynamic Flash-MoE via `kMaxTrapMissingIds=256`), 4-row register-resident Gated DeltaNet recurrence, and single-pass causal GQA / `B=32` QSA sub-batching; auto-scales lossless FP16 KV up to `32,768` tokens (`>= 24 GiB` Macs), caches up to 4 concurrent session checkpoints (GDN + PLE + KV + QSA), supports OpenAI/Anthropic native Tool Calling, and cancels at layer boundaries in `<5 ms`.
+5. **Zero-Copy Local GGUF Loading & Standalone Model Hub**: Auto-discovers `~/.ollama/models` (`OLLAMA_MODELS`), `~/.lmstudio/models`, Finder-dropped `.gguf` files, and Mako's built-in resumable Model Hub downloads (supporting **ModelScope `modelscope.cn`**, **`hf-mirror.com`**, and **HuggingFace**) via `MAP_SHARED` with multi-stream sequential UBC pre-warm (`-24.2%` external-SSD cold load), `MTLBinaryArchive`, and `MTLResidencySet`.
 
 ### 2. Local Agent Gateway
 
@@ -89,7 +89,7 @@ Standalone C++20 / Objective-C++ / Metal 4 runtime in [`engine/`](engine/) (`md_
 - **Full-FP32 Cold Prefill & Lazy Attach Trade-offs**: `B=256` full-FP32 prefill reaches `344.9–361.2 tok/s` (`86.8%–93.0%` of Ollama at `192` / `6.8k` tokens; `76.2%` at `1.3k` tokens where Ollama uses `n_ubatch=512` FP16 activation GEMMs). At `6.8k` tokens (`>2,048` QSA threshold), `B=256` may show a single-point ULP tie-flip vs `B=8/128` (pin `MD_QWEN4_PREFILL_BATCH=128` for strict bit-reproducibility). Dynamic Flash-MoE caps prefill at `B=8` to protect L1 2Q working sets, and the first `temp=0 → temp>0` transition in a session pays a one-time `~195 ms` lazy `DFlash2` load + tap-KV resync.
 - **Speculative Routing & Fast-Math Boundary**: Wide `M=5..7 DFlash2` suffers 30–42 unique expert fan-out in 256-expert MoE (`44.0–51.9 tok/s`), so greedy defaults to fused `M=2 MTP` while `DFlash2` serves `temp>0`. Under `MTLMathModeFast`, `M=2` matches `M=1` bit-for-bit for the first `230–1,621` tokens before rare FP32 FMA tie-flips on near-equal logits.
 - **`12 GiB` L2 Working-Set Ceiling**: Although `.l2cache` recycles cold slots via crash-safe Clock eviction across domain shifts within its `MAKO_L2_MAX_GIB` cap, `512`-token generation under `12 GiB` exceeds the `8 GiB` L2 working set (`17.9 tok/s`); use `16 GiB` budget or REAP pruning for heavy long-horizon workloads.
-- **Lossy Pruning & Scope**: Static REAP pruning increases out-of-domain KL divergence (keep the full model alongside slim variants). The native Metal 4 engine targets Apple Silicon macOS and supports `qwen4exp`, `llama`, `qwen2`, and `qwen3`.
+- **Lossy Pruning & Scope**: Static REAP pruning increases out-of-domain KL divergence (keep the full model alongside slim variants). Dynamic Flash-MoE excels on high-sparsity MoE (`64–256` experts, `<10%` active) but thrashes on low-sparsity `4-expert / top-2` models when pool slots fall below `top_k`/layer (keep `auto`/`full` when RAM fits). Multi-segment HTTP `Range` downloads saturate link bandwidth on single-WAN-capped networks without exceeding link capacity. Full `v0.7.0` real-weight ablations: [`v0.7-llm-prefill-embeddings-hub-search.md`](docs/reports/2026-12-27_v0.7-llm-prefill-embeddings-hub-search.md).
 
 ---
 
@@ -100,9 +100,9 @@ Requires **macOS 13+ on Apple Silicon** (building from source also requires Xcod
 ### Install
 
 ```bash
-# Option A: Prebuilt release (v0.5.0 from https://github.com/vibeinging/mako/releases/tag/v0.5.0)
-shasum -a 256 -c Mako-0.5.0-macos-arm64.zip.sha256
-unzip -q Mako-0.5.0-macos-arm64.zip -d /Applications/
+# Option A: Prebuilt release (v0.7.0 from https://github.com/vibeinging/mako/releases/tag/v0.7.0)
+shasum -a 256 -c Mako-0.7.0-macos-arm64.zip.sha256
+unzip -q Mako-0.7.0-macos-arm64.zip -d /Applications/
 xattr -dr com.apple.quarantine /Applications/Mako.app   # Ad-hoc signed open-source build
 open /Applications/Mako.app
 

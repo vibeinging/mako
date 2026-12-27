@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -86,12 +87,51 @@ struct Q4eIdxParams {
   float eps;
 };
 
+struct AttnKvSlice {
+  uint32_t seq_len = 0u;
+  std::vector<uint16_t> k_cache;    // [2][seq_len][256] FP16 packed head0 then head1
+  std::vector<uint16_t> v_cache;    // [2][seq_len][256] FP16 packed head0 then head1
+  std::vector<uint16_t> idx_k_raw;  // [seq_len][128] FP16 (when has_indexer)
+  std::vector<uint16_t> idx_k_pool; // [(seq_len + 3) / 4][128] FP16 (when has_indexer)
+
+  uint64_t approx_bytes() const {
+    return (k_cache.size() + v_cache.size() + idx_k_raw.size() + idx_k_pool.size()) * sizeof(uint16_t);
+  }
+
+  void clear() {
+    seq_len = 0u;
+    k_cache.clear();
+    k_cache.shrink_to_fit();
+    v_cache.clear();
+    v_cache.shrink_to_fit();
+    idx_k_raw.clear();
+    idx_k_raw.shrink_to_fit();
+    idx_k_pool.clear();
+    idx_k_pool.shrink_to_fit();
+  }
+};
+
 struct HybridCheckpoint {
   std::vector<int32_t> tokens;
   std::vector<float> last_res_hc;                // 8192 floats
   std::vector<float> ple_conv_hist;              // 9 * 8192 floats
   std::vector<std::vector<float>> gdn_conv_hist; // 30 x (3 * 8192 floats)
   std::vector<std::vector<float>> gdn_state;     // 30 x (32 * 128 * 128 floats)
+  std::vector<AttnKvSlice> attn_kv;              // 10 trunk full-attention layers
+  AttnKvSlice mtp_kv;                            // optional blk.40 MTP full-attention layer
+  bool has_mtp_kv = false;
+  uint64_t last_used_seq = 0u;
+
+  uint64_t approx_bytes() const {
+    uint64_t bytes = tokens.size() * sizeof(int32_t)
+                   + last_res_hc.size() * sizeof(float)
+                   + ple_conv_hist.size() * sizeof(float);
+    for (const auto& v : gdn_conv_hist) bytes += v.size() * sizeof(float);
+    for (const auto& v : gdn_state) bytes += v.size() * sizeof(float);
+    for (const auto& kv : attn_kv) bytes += kv.approx_bytes();
+    if (has_mtp_kv) bytes += mtp_kv.approx_bytes();
+    return bytes;
+  }
 
   void clear() {
     tokens.clear();
@@ -104,6 +144,11 @@ struct HybridCheckpoint {
     gdn_conv_hist.shrink_to_fit();
     gdn_state.clear();
     gdn_state.shrink_to_fit();
+    attn_kv.clear();
+    attn_kv.shrink_to_fit();
+    mtp_kv.clear();
+    has_mtp_kv = false;
+    last_used_seq = 0u;
   }
 };
 
@@ -855,24 +900,63 @@ class PleAccelerator {
 }  // namespace
 
 static bool remap_experts(uint32_t batch, uint32_t width, const int32_t* slots, uint32_t capacity,
-                          uint32_t* ids, uint32_t* groups, std::string& err) {
+                          uint32_t* ids, uint32_t* groups, std::string& err,
+                          uint32_t* hot_tiles = nullptr, uint32_t* indirect_args = nullptr,
+                          uint32_t hot_thresh = 3u) {
   for (uint32_t i = 0; i < batch * 8u; ++i) {
-    if (ids[i] >= width || uint32_t(slots[ids[i]]) >= capacity) {
+    if (ids[i] >= width || slots[ids[i]] < 0 || uint32_t(slots[ids[i]]) >= capacity) {
       err = "Expert fill left an invalid slot";
       return false;
     }
     ids[i] = uint32_t(slots[ids[i]]);
   }
   if (batch > 1u) {
-    for (uint32_t i = 0; i < batch * 9u; ++i) {
+    const bool hot_enable = (hot_tiles != nullptr && indirect_args != nullptr && batch >= 16u);
+    const uint32_t cold_cap = hot_enable ? 256u : (batch * 9u);
+    uint32_t total_cold = 0u;
+    for (uint32_t i = 0; i < cold_cap; ++i) {
       uint32_t& header = groups[4u * i];
+      if ((header >> 16) != 0u) total_cold = i + 1u;
       const uint32_t key = header & 0xffffu;
       if (!key) continue;
-      if (key > width || uint32_t(slots[key - 1u]) >= capacity) {
+      if (key > width || slots[key - 1u] < 0 || uint32_t(slots[key - 1u]) >= capacity ||
+          uint32_t(slots[key - 1u]) >= 65535u) {
         err = "Invalid grouped expert slot";
         return false;
       }
       header = (header & 0xffff0000u) | (uint32_t(slots[key - 1u]) + 1u);
+    }
+    if (hot_enable) {
+      const uint32_t eff_ht = std::clamp<uint32_t>(hot_thresh, 1u, 5u);
+      const uint32_t n_sh_hot = (batch + 15u) >> 4;
+      const uint32_t n_pairs = batch * 8u;
+      const uint32_t hot_cap = std::min<uint32_t>(
+          1024u, n_sh_hot + std::min<uint32_t>(256u, n_pairs / eff_ht) + (n_pairs >> 4) + 4u);
+      uint32_t total_hot = 0u;
+      for (uint32_t i = 0; i < hot_cap; ++i) {
+        uint32_t& header = hot_tiles[4u * i];
+        if ((header >> 16) != 0u) total_hot = i + 1u;
+        const uint32_t key = header & 0xffffu;
+        if (!key) continue;
+        if (key > width || slots[key - 1u] < 0 || uint32_t(slots[key - 1u]) >= capacity ||
+            uint32_t(slots[key - 1u]) >= 65535u) {
+          err = "Invalid hot MMA16 expert slot";
+          return false;
+        }
+        header = (header & 0xffff0000u) | (uint32_t(slots[key - 1u]) + 1u);
+      }
+      const uint32_t cy = total_cold;
+      const uint32_t hy = total_hot;
+      const uint32_t sy = n_sh_hot;
+      const uint32_t ry = (total_hot > n_sh_hot) ? (total_hot - n_sh_hot) : 0u;
+      indirect_args[0]  = 128u; indirect_args[1]  = cy; indirect_args[2]  = 1u;
+      indirect_args[3]  = 512u; indirect_args[4]  = cy; indirect_args[5]  = 1u;
+      indirect_args[6]  = 16u;  indirect_args[7]  = hy; indirect_args[8]  = 1u;
+      indirect_args[9]  = 32u;  indirect_args[10] = hy; indirect_args[11] = 1u;
+      indirect_args[12] = 16u;  indirect_args[13] = sy; indirect_args[14] = 1u;
+      indirect_args[15] = 16u;  indirect_args[16] = ry; indirect_args[17] = 1u;
+      indirect_args[18] = 32u;  indirect_args[19] = sy; indirect_args[20] = 1u;
+      indirect_args[21] = 32u;  indirect_args[22] = ry; indirect_args[23] = 1u;
     }
   }
   return true;
@@ -1030,12 +1114,14 @@ struct Qwen4Engine::Impl {
   GgmlType lm_head_ggml_type = GgmlType::Q6_K;
   bool lazy_dflash_tried = false;
 
-  // Hybrid Prefix State Cache
+  // 4-Slot Longest-Prefix-Match LRU Hybrid State + KV Cache
+  static constexpr size_t kMaxPrefixSlots = 4u;
   std::vector<int32_t> active_seq;
   std::vector<float> active_last_res_hc; // 8192 floats when !active_seq.empty()
-  HybridCheckpoint prompt_ckpt;
+  std::vector<HybridCheckpoint> prefix_slots;
+  uint64_t prefix_lru_clock = 0u;
 
-  // Scratch buffers (sized to scratch_batch: 8 in dynamic Flash-MoE, 512 in full residency)
+  // Scratch buffers (sized to scratch_batch: 64..128 in dynamic Flash-MoE, 512 in full residency)
   uint32_t scratch_batch = kMaxPrefillBatch;
   uint32_t moe_hot_thresh = 3u;           // 1..5 (env MD_QWEN4_MOE_HOT_THRESH, default 3)
   bool use_moe_indirect = true;           // 0/1  (env MD_QWEN4_MOE_INDIRECT, default 1)
@@ -1909,7 +1995,7 @@ struct Qwen4Engine::Impl {
       enc_moe_single(enc, lw, 0, resume);
       return;
     }
-    const uint32_t hot_enable = (!dynamic_moe && B >= 16u) ? 1u : 0u;
+    const uint32_t hot_enable = (B >= 16u) ? 1u : 0u;
     const uint32_t hot_thresh = moe_hot_thresh;
     if (!resume) {
       if (B >= 16u) {
@@ -2344,9 +2430,13 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> table = (__bridge id<MTLBuffer>)expert_cache.slot_table_buf();
     const auto* slots = static_cast<const int32_t*>(table.contents) + trap.miss_layer * kMaxExpertsPerLayer;
     const uint32_t capacity = expert_cache.bucket_capacity_slots(lw.bucket_id);
+    const bool hot_enable = (trap.batch_size >= 16u);
     return remap_experts(trap.batch_size, lw.n_experts, slots, capacity,
                          static_cast<uint32_t*>(b_moe_ids.contents),
-                         static_cast<uint32_t*>(b_moe_sched.contents), err);
+                         static_cast<uint32_t*>(b_moe_sched.contents), err,
+                         hot_enable ? static_cast<uint32_t*>(b_moe_hot_tiles.contents) : nullptr,
+                         hot_enable ? static_cast<uint32_t*>(b_moe_indirect.contents) : nullptr,
+                         moe_hot_thresh);
   }
 
   // Prologue is already encoded. Leave a live encoder for the caller's epilogue.
@@ -2387,6 +2477,7 @@ struct Qwen4Engine::Impl {
       const uint32_t next = resume ? trap.miss_layer : end;
       if (resume && (next < first_router || next >= end || trap.batch_size != batch ||
                      !trap.required_count || trap.required_count > batch * 8u ||
+                     trap.required_count > kMaxTrapMissingIds ||
                      !trap.missing_count || trap.missing_count > trap.required_count)) {
         trap.tripped = 0;
         err = "Invalid expert trap";
@@ -3205,46 +3296,260 @@ struct Qwen4Engine::Impl {
     return true;
   }
 
-  void snapshot_checkpoint(const std::vector<int32_t>& seq, const float* last_h8192) {
-    prompt_ckpt.tokens = seq;
-    prompt_ckpt.last_res_hc.assign(last_h8192, last_h8192 + 8192u);
-    prompt_ckpt.ple_conv_hist.clear();
-    prompt_ckpt.gdn_conv_hist.clear();
-    prompt_ckpt.gdn_state.clear();
+  uint64_t prefix_cache_max_bytes() const {
+    uint64_t mib = 512u;
+    if (const char* env_mb = std::getenv("MAKO_PREFIX_CACHE_MIB"); env_mb && *env_mb) {
+      char* end = nullptr;
+      unsigned long long v = std::strtoull(env_mb, &end, 10);
+      if (end != env_mb && *end == '\0') {
+        mib = static_cast<uint64_t>(v);
+      }
+    }
+    return mib * (1024ULL * 1024ULL);
+  }
+
+  uint64_t estimate_checkpoint_bytes(uint32_t seq_len) const {
+    uint64_t bytes = uint64_t(seq_len) * sizeof(int32_t) + 8192ULL * sizeof(float);
+    for (const auto& lw : layers) {
+      if (lw.has_ple && lw.ple_conv_hist[0]) bytes += 9ULL * 8192ULL * sizeof(float);
+      if (lw.is_recr) {
+        bytes += (3ULL * 8192ULL + 32ULL * 128ULL * 128ULL) * sizeof(float);
+      } else {
+        bytes += 4ULL * uint64_t(seq_len) * 256ULL * sizeof(uint16_t); // k_cache + v_cache (2 heads each)
+        if (lw.has_indexer) {
+          const uint64_t pool_blks = std::min<uint64_t>((uint64_t(seq_len) + 3u) / 4u, (uint64_t(max_seq) + 3u) / 4u);
+          bytes += (uint64_t(seq_len) + pool_blks) * 128ULL * sizeof(uint16_t);
+        }
+      }
+    }
+    if (mtp.loaded) {
+      bytes += 4ULL * uint64_t(seq_len) * 256ULL * sizeof(uint16_t);
+      if (mtp.block.has_indexer) {
+        const uint64_t pool_blks = std::min<uint64_t>((uint64_t(seq_len) + 3u) / 4u, (uint64_t(max_seq) + 3u) / 4u);
+        bytes += (uint64_t(seq_len) + pool_blks) * 128ULL * sizeof(uint16_t);
+      }
+    }
+    return bytes;
+  }
+
+  // Exact head-major [2][max_seq][256] FP16 slice capture & restore matching md_qwen4_kernels.metal
+  void capture_attn_kv(const Q4eLayer& lw, uint32_t seq_len, AttnKvSlice& out) const {
+    out.seq_len = seq_len;
+    const size_t head_elems = size_t(seq_len) * 256u;
+    const size_t kv_stride_elems = size_t(max_seq) * 256u;
+    out.k_cache.resize(2u * head_elems);
+    out.v_cache.resize(2u * head_elems);
+    if (lw.k_cache && head_elems > 0u) {
+      const uint16_t* src = static_cast<const uint16_t*>(lw.k_cache.contents);
+      std::memcpy(out.k_cache.data(), src, head_elems * sizeof(uint16_t));
+      std::memcpy(out.k_cache.data() + head_elems, src + kv_stride_elems, head_elems * sizeof(uint16_t));
+    }
+    if (lw.v_cache && head_elems > 0u) {
+      const uint16_t* src = static_cast<const uint16_t*>(lw.v_cache.contents);
+      std::memcpy(out.v_cache.data(), src, head_elems * sizeof(uint16_t));
+      std::memcpy(out.v_cache.data() + head_elems, src + kv_stride_elems, head_elems * sizeof(uint16_t));
+    }
+    if (lw.has_indexer) {
+      const size_t raw_elems = size_t(seq_len) * 128u;
+      const size_t pool_blks = std::min<size_t>((size_t(seq_len) + 3u) / 4u, (size_t(max_seq) + 3u) / 4u);
+      const size_t pool_elems = pool_blks * 128u;
+      out.idx_k_raw.resize(raw_elems);
+      out.idx_k_pool.resize(pool_elems);
+      if (lw.idx_k_raw && raw_elems > 0u) {
+        std::memcpy(out.idx_k_raw.data(), lw.idx_k_raw.contents, raw_elems * sizeof(uint16_t));
+      }
+      if (lw.idx_k_pool && pool_elems > 0u) {
+        std::memcpy(out.idx_k_pool.data(), lw.idx_k_pool.contents, pool_elems * sizeof(uint16_t));
+      }
+    } else {
+      out.idx_k_raw.clear();
+      out.idx_k_pool.clear();
+    }
+  }
+
+  void restore_attn_kv(Q4eLayer& lw, const AttnKvSlice& in) const {
+    const size_t head_elems = size_t(in.seq_len) * 256u;
+    const size_t kv_stride_elems = size_t(max_seq) * 256u;
+    if (lw.k_cache && in.k_cache.size() == 2u * head_elems && head_elems > 0u) {
+      uint16_t* dst = static_cast<uint16_t*>(lw.k_cache.contents);
+      std::memcpy(dst, in.k_cache.data(), head_elems * sizeof(uint16_t));
+      std::memcpy(dst + kv_stride_elems, in.k_cache.data() + head_elems, head_elems * sizeof(uint16_t));
+    }
+    if (lw.v_cache && in.v_cache.size() == 2u * head_elems && head_elems > 0u) {
+      uint16_t* dst = static_cast<uint16_t*>(lw.v_cache.contents);
+      std::memcpy(dst, in.v_cache.data(), head_elems * sizeof(uint16_t));
+      std::memcpy(dst + kv_stride_elems, in.v_cache.data() + head_elems, head_elems * sizeof(uint16_t));
+    }
+    if (lw.has_indexer) {
+      if (lw.idx_k_raw && !in.idx_k_raw.empty()) {
+        std::memcpy(lw.idx_k_raw.contents, in.idx_k_raw.data(), in.idx_k_raw.size() * sizeof(uint16_t));
+      }
+      if (lw.idx_k_pool && !in.idx_k_pool.empty()) {
+        std::memcpy(lw.idx_k_pool.contents, in.idx_k_pool.data(), in.idx_k_pool.size() * sizeof(uint16_t));
+      }
+    }
+  }
+
+  void capture_checkpoint(const std::vector<int32_t>& seq, const float* last_h8192,
+                          HybridCheckpoint& out) const {
+    const uint32_t ckpt_len = static_cast<uint32_t>(seq.size());
+    out.tokens = seq;
+    out.last_res_hc.assign(last_h8192, last_h8192 + 8192u);
+    out.ple_conv_hist.clear();
+    out.gdn_conv_hist.clear();
+    out.gdn_state.clear();
+    out.attn_kv.clear();
+    out.mtp_kv.clear();
+    out.has_mtp_kv = false;
 
     const int db = cur_db;
     for (const auto& lw : layers) {
       if (lw.has_ple && lw.ple_conv_hist[db]) {
         const float* src = static_cast<const float*>(lw.ple_conv_hist[db].contents);
-        prompt_ckpt.ple_conv_hist.assign(src, src + 9u * 8192u);
+        out.ple_conv_hist.assign(src, src + 9u * 8192u);
       }
       if (lw.is_recr) {
         const float* csrc = static_cast<const float*>(lw.gdn_conv_hist[db].contents);
         const float* ssrc = static_cast<const float*>(lw.gdn_state[db].contents);
-        prompt_ckpt.gdn_conv_hist.emplace_back(csrc, csrc + 3u * 8192u);
-        prompt_ckpt.gdn_state.emplace_back(ssrc, ssrc + 32u * 128u * 128u);
+        out.gdn_conv_hist.emplace_back(csrc, csrc + 3u * 8192u);
+        out.gdn_state.emplace_back(ssrc, ssrc + 32u * 128u * 128u);
+      } else {
+        AttnKvSlice slice;
+        capture_attn_kv(lw, ckpt_len, slice);
+        out.attn_kv.push_back(std::move(slice));
       }
+    }
+    if (mtp.loaded) {
+      capture_attn_kv(mtp.block, ckpt_len, out.mtp_kv);
+      out.has_mtp_kv = true;
     }
   }
 
-  void restore_checkpoint() {
-    const int db = cur_db;
-    size_t ri = 0;
-    for (auto& lw : layers) {
-      if (lw.has_ple && lw.ple_conv_hist[db] && prompt_ckpt.ple_conv_hist.size() == 9u * 8192u) {
-        std::memcpy(lw.ple_conv_hist[db].contents, prompt_ckpt.ple_conv_hist.data(),
-                    9u * 8192u * sizeof(float));
-      }
-      if (lw.is_recr && ri < prompt_ckpt.gdn_conv_hist.size() && ri < prompt_ckpt.gdn_state.size()) {
-        std::memcpy(lw.gdn_conv_hist[db].contents, prompt_ckpt.gdn_conv_hist[ri].data(),
-                    3u * 8192u * sizeof(float));
-        std::memcpy(lw.gdn_state[db].contents, prompt_ckpt.gdn_state[ri].data(),
-                    32u * 128u * 128u * sizeof(float));
-        ++ri;
+  void save_prefix_slot(const std::vector<int32_t>& seq, const float* last_h8192,
+                        size_t* protected_idx = nullptr) {
+    if (seq.empty() || !last_h8192 || seq.size() > max_seq) return;
+    const uint64_t cap_bytes = prefix_cache_max_bytes();
+    const uint64_t est_bytes = estimate_checkpoint_bytes(static_cast<uint32_t>(seq.size()));
+    if (cap_bytes == 0u || est_bytes > cap_bytes) return;
+
+    for (size_t i = 0; i < prefix_slots.size(); ++i) {
+      if (prefix_slots[i].tokens == seq) {
+        prefix_slots[i].last_used_seq = ++prefix_lru_clock;
+        return;
       }
     }
-    active_seq = prompt_ckpt.tokens;
-    active_last_res_hc = prompt_ckpt.last_res_hc;
+
+    HybridCheckpoint ckpt;
+    capture_checkpoint(seq, last_h8192, ckpt);
+    ckpt.last_used_seq = ++prefix_lru_clock;
+    const uint64_t newest_seq = ckpt.last_used_seq;
+    if (ckpt.approx_bytes() > cap_bytes) return;
+
+    const size_t prot = protected_idx ? *protected_idx : std::numeric_limits<size_t>::max();
+    size_t replace_idx = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < prefix_slots.size(); ++i) {
+      if (i == prot) continue;
+      const auto& s = prefix_slots[i];
+      if (s.tokens.size() < seq.size() &&
+          std::equal(s.tokens.begin(), s.tokens.end(), seq.begin())) {
+        if (replace_idx == std::numeric_limits<size_t>::max() ||
+            s.tokens.size() > prefix_slots[replace_idx].tokens.size()) {
+          replace_idx = i;
+        }
+      }
+    }
+
+    if (replace_idx != std::numeric_limits<size_t>::max()) {
+      prefix_slots[replace_idx] = std::move(ckpt);
+    } else {
+      prefix_slots.push_back(std::move(ckpt));
+    }
+
+    auto total_bytes = [&]() -> uint64_t {
+      uint64_t sum = 0u;
+      for (const auto& s : prefix_slots) sum += s.approx_bytes();
+      return sum;
+    };
+    while (prefix_slots.size() > kMaxPrefixSlots || total_bytes() > cap_bytes) {
+      const size_t cur_prot = protected_idx ? *protected_idx : std::numeric_limits<size_t>::max();
+      size_t victim = std::numeric_limits<size_t>::max();
+      for (size_t i = 0; i < prefix_slots.size(); ++i) {
+        if (i == cur_prot || prefix_slots[i].last_used_seq == newest_seq) continue;
+        if (victim == std::numeric_limits<size_t>::max() ||
+            prefix_slots[i].last_used_seq < prefix_slots[victim].last_used_seq) {
+          victim = i;
+        }
+      }
+      if (victim == std::numeric_limits<size_t>::max()) {
+        for (size_t i = 0; i < prefix_slots.size(); ++i) {
+          if (prefix_slots[i].last_used_seq == newest_seq) {
+            if (protected_idx && i < *protected_idx) --(*protected_idx);
+            prefix_slots.erase(prefix_slots.begin() + static_cast<ptrdiff_t>(i));
+            break;
+          }
+        }
+        break;
+      }
+      if (protected_idx && victim < *protected_idx) --(*protected_idx);
+      prefix_slots.erase(prefix_slots.begin() + static_cast<ptrdiff_t>(victim));
+    }
+  }
+
+  void restore_prefix_slot(size_t idx) {
+    auto& slot = prefix_slots[idx];
+    slot.last_used_seq = ++prefix_lru_clock;
+    cur_db = 0;
+    const int db = cur_db;
+    size_t ri = 0u, ai = 0u;
+    for (auto& lw : layers) {
+      if (lw.has_ple && lw.ple_conv_hist[db] && slot.ple_conv_hist.size() == 9u * 8192u) {
+        std::memcpy(lw.ple_conv_hist[db].contents, slot.ple_conv_hist.data(),
+                    9u * 8192u * sizeof(float));
+      }
+      if (lw.is_recr && ri < slot.gdn_conv_hist.size() && ri < slot.gdn_state.size()) {
+        std::memcpy(lw.gdn_conv_hist[db].contents, slot.gdn_conv_hist[ri].data(),
+                    3u * 8192u * sizeof(float));
+        std::memcpy(lw.gdn_state[db].contents, slot.gdn_state[ri].data(),
+                    32u * 128u * 128u * sizeof(float));
+        ++ri;
+      } else if (!lw.is_recr && ai < slot.attn_kv.size()) {
+        restore_attn_kv(lw, slot.attn_kv[ai]);
+        ++ai;
+      }
+    }
+    if (mtp.loaded && slot.has_mtp_kv) {
+      restore_attn_kv(mtp.block, slot.mtp_kv);
+    }
+    active_seq = slot.tokens;
+    active_last_res_hc = slot.last_res_hc;
+  }
+
+  void reset_active_metal_state() {
+    cur_db = 0;
+    dflash_kv_synced = true;
+    active_seq.clear();
+    active_last_res_hc.clear();
+    for (auto& lw : layers) {
+      for (uint32_t b = 0; b < num_state_slots; ++b) {
+        if (lw.ple_conv_hist[b]) std::memset(lw.ple_conv_hist[b].contents, 0, lw.ple_conv_hist[b].length);
+        if (lw.gdn_conv_hist[b]) std::memset(lw.gdn_conv_hist[b].contents, 0, lw.gdn_conv_hist[b].length);
+        if (lw.gdn_state[b]) std::memset(lw.gdn_state[b].contents, 0, lw.gdn_state[b].length);
+      }
+      if (lw.k_cache) std::memset(lw.k_cache.contents, 0, lw.k_cache.length);
+      if (lw.v_cache) std::memset(lw.v_cache.contents, 0, lw.v_cache.length);
+      if (lw.idx_k_raw) std::memset(lw.idx_k_raw.contents, 0, lw.idx_k_raw.length);
+      if (lw.idx_k_pool) std::memset(lw.idx_k_pool.contents, 0, lw.idx_k_pool.length);
+    }
+    if (mtp.loaded) {
+      auto& lw = mtp.block;
+      if (lw.k_cache) std::memset(lw.k_cache.contents, 0, lw.k_cache.length);
+      if (lw.v_cache) std::memset(lw.v_cache.contents, 0, lw.v_cache.length);
+      if (lw.idx_k_raw) std::memset(lw.idx_k_raw.contents, 0, lw.idx_k_raw.length);
+      if (lw.idx_k_pool) std::memset(lw.idx_k_pool.contents, 0, lw.idx_k_pool.length);
+    }
+    if (dflash_active && dflash) {
+      dflash->reset_cache();
+    }
   }
 
   bool load_indexer_weights(const std::string& pfx, Q4eLayer& lw, std::string& err) {
@@ -3341,6 +3646,28 @@ struct Qwen4Engine::Impl {
     return true;
   }
 };
+
+uint32_t recommended_qwen4_max_seq_len(uint64_t memory_budget_bytes) {
+  if (const char* env_ctx = std::getenv("MAKO_MAX_SEQ_LEN"); env_ctx && *env_ctx) {
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(env_ctx, &end, 10);
+    if (end != env_ctx && *end == '\0' && parsed > 0ULL) {
+      return static_cast<uint32_t>(std::clamp<unsigned long long>(parsed, 1024ULL, 65536ULL));
+    }
+  }
+  uint64_t hw_mem = 0u;
+  size_t msz = sizeof(hw_mem);
+  if (::sysctlbyname("hw.memsize", &hw_mem, &msz, nullptr, 0) != 0) {
+    hw_mem = 0u;
+  }
+  uint64_t eff_mem = hw_mem;
+  if (memory_budget_bytes > 0u) {
+    eff_mem = (hw_mem > 0u) ? std::min<uint64_t>(hw_mem, memory_budget_bytes) : memory_budget_bytes;
+  }
+  if (eff_mem >= (24ULL << 30)) return 32768u;
+  if (eff_mem >= (16ULL << 30)) return 16384u;
+  return 8192u;
+}
 
 Qwen4Engine::Qwen4Engine() : impl_(new Impl()) {}
 Qwen4Engine::~Qwen4Engine() {
@@ -3587,7 +3914,13 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     uint32_t total_blocks = static_cast<uint32_t>(g.get_u64("qwen4exp.block_count", 41));
     uint32_t nextn = static_cast<uint32_t>(g.get_u64("qwen4exp.nextn_predict_layers", 1));
     impl_->n_layers = (total_blocks > nextn) ? (total_blocks - nextn) : total_blocks;
-    impl_->max_seq = opts.max_seq_len;
+    uint32_t model_ctx = static_cast<uint32_t>(
+        std::min<uint64_t>(g.get_u64("qwen4exp.context_length", 65536u), 65536u));
+    if (model_ctx < 1024u) model_ctx = 65536u;
+    const uint32_t requested_ctx = (opts.max_seq_len > 0u)
+                                       ? opts.max_seq_len
+                                       : recommended_qwen4_max_seq_len(opts.memory_budget_bytes);
+    impl_->max_seq = std::clamp<uint32_t>(requested_ctx, 16u, std::min<uint32_t>(model_ctx, 65536u));
     impl_->eps = static_cast<float>(g.get_f64("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
     impl_->freq_base = static_cast<float>(g.get_f64("qwen4exp.rope.freq_base", 1e7));
 
@@ -3906,9 +4239,13 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         if (!impl_->load_f32_vec(pfx + "attn_q_norm.weight", lw.attn_q_norm, err)) return false;
         if (!impl_->load_f32_vec(pfx + "attn_k_norm.weight", lw.attn_k_norm, err)) return false;
 
-        size_t kv_b = size_t(2u) * impl_->max_seq * 256u * sizeof(f16);
+        size_t kv_b = size_t(2u) * size_t(impl_->max_seq) * 256u * sizeof(f16);
         lw.k_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
         lw.v_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
+        if (!lw.k_cache || !lw.v_cache) {
+          err = "OOM allocating FP16 KV cache for " + pfx;
+          return false;
+        }
         impl_->residency_allocs.push_back(lw.k_cache);
         impl_->residency_allocs.push_back(lw.v_cache);
         impl_->stats.state_kv_bytes += kv_b * 2u;
@@ -3952,9 +4289,13 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       ok = ok && impl_->load_moe_weights(pfx, lw, err);
       if (!ok) return false;
 
-      size_t kv_b = size_t(2u) * impl_->max_seq * 256u * sizeof(f16);
+      size_t kv_b = size_t(2u) * size_t(impl_->max_seq) * 256u * sizeof(f16);
       lw.k_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
       lw.v_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
+      if (!lw.k_cache || !lw.v_cache) {
+        err = "OOM allocating MTP FP16 KV cache for " + pfx;
+        return false;
+      }
       impl_->stats.state_kv_bytes += kv_b * 2u;
       if (!impl_->load_indexer_weights(pfx, lw, err)) return false;
       m.loaded = true;
@@ -3985,11 +4326,13 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->stats.expert_cache = expert_cache_stats();
     impl_->stats.slim_readiness = slim_readiness();
 
-    // Size per-batch scratch buffers to 8 in dynamic Flash-MoE (where prefill is capped at B=8)
-    // and kMaxPrefillBatch (512) in full residency, saving pinned scratch RAM in tight budgets.
-    impl_->scratch_batch = impl_->dynamic_moe ? 8u : kMaxPrefillBatch;
-    const uint32_t sb = impl_->scratch_batch;
-    const uint32_t qsa_sb = std::min<uint32_t>(sb, kMaxQsaSubBatch);
+    // Size per-batch scratch buffers to 128 (or 64 under <14 GiB explicit budget) in dynamic
+    // Flash-MoE so batched prefill scales to B=64/128, and kMaxPrefillBatch (512) in full residency.
+    impl_->scratch_batch = impl_->dynamic_moe
+        ? ((opts.memory_budget_bytes > 0u && opts.memory_budget_bytes < (14ULL << 30)) ? 64u : 128u)
+        : kMaxPrefillBatch;
+    const size_t sb = impl_->scratch_batch;
+    const size_t qsa_sb = std::min<size_t>(sb, kMaxQsaSubBatch);
     impl_->b_res_hc      = ab(sb * 8192u * 4u);
     impl_->b_mtp_eh      = ab(sb * 4u * 4096u * 4u);
     impl_->b_mtp_res     = ab(sb * 8192u * 4u);
@@ -4021,8 +4364,8 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->b_sh_gate     = ab(sb * 4u);
     impl_->b_moe_ids     = ab(sb * 8u * 4u);
     impl_->b_moe_wts     = ab(sb * 8u * 4u);
-    impl_->b_moe_sched     = ab(9u * sb * 16u);
-    impl_->b_moe_hot_tiles = ab((impl_->dynamic_moe ? 16u : 1024u) * 16u);
+    impl_->b_moe_sched     = ab(std::max<size_t>(9u * sb, 256u) * 16u);
+    impl_->b_moe_hot_tiles = ab(1024u * 16u);
     impl_->b_moe_hot_ts    = ab(9u * sb * 4u);
     impl_->b_moe_indirect  = ab(8u * 3u * sizeof(uint32_t));
     impl_->b_moe_act       = ab(sb * 9u * 512u * 4u);
@@ -4032,14 +4375,14 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->b_moe_slot_wt      = ab(65u * 8u * 4u);
     impl_->b_moe_down_partial = ab(sb * 9u * 2048u * 4u);
     if (impl_->dflash_active && impl_->dflash_n_taps > 0u) {
-      impl_->b_dflash_taps    = ab(sb * impl_->dflash_n_taps * 2048u * 4u);
+      impl_->b_dflash_taps    = ab(sb * size_t(impl_->dflash_n_taps) * 2048u * 4u);
     }
     impl_->b_idx_q            = ab(sb * 512u * 4u);
     impl_->b_idx_k            = ab(sb * 128u * 4u);
     impl_->b_idx_q_rot        = ab(qsa_sb * 512u * 4u);
-    impl_->b_idx_scores       = ab(qsa_sb * ((impl_->max_seq + 3u) / 4u) * 4u);
+    impl_->b_idx_scores       = ab(qsa_sb * size_t((impl_->max_seq + 3u) / 4u) * 4u);
     impl_->b_qsa_sel_pos      = ab(qsa_sb * 2056u * 4u);
-    impl_->b_logits           = ab(8u * impl_->vocab_size * 4u);
+    impl_->b_logits           = ab(size_t(8u) * size_t(impl_->vocab_size) * 4u);
     impl_->b_argmax_v         = ab(64u * 4u);
     impl_->b_argmax_i         = ab(64u * 4u);
     impl_->b_argmax_out       = ab(8u * 4u);
@@ -4076,36 +4419,14 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
 }
 
 void Qwen4Engine::reset_state() {
-  impl_->cur_db = 0;
-  impl_->dflash_kv_synced = true;
-  impl_->active_seq.clear();
-  impl_->active_last_res_hc.clear();
-  impl_->prompt_ckpt.clear();
-  for (auto& lw : impl_->layers) {
-    for (uint32_t b = 0; b < impl_->num_state_slots; ++b) {
-      if (lw.ple_conv_hist[b]) std::memset(lw.ple_conv_hist[b].contents, 0, lw.ple_conv_hist[b].length);
-      if (lw.gdn_conv_hist[b]) std::memset(lw.gdn_conv_hist[b].contents, 0, lw.gdn_conv_hist[b].length);
-      if (lw.gdn_state[b]) std::memset(lw.gdn_state[b].contents, 0, lw.gdn_state[b].length);
-    }
-    if (lw.k_cache) std::memset(lw.k_cache.contents, 0, lw.k_cache.length);
-    if (lw.v_cache) std::memset(lw.v_cache.contents, 0, lw.v_cache.length);
-    if (lw.idx_k_raw) std::memset(lw.idx_k_raw.contents, 0, lw.idx_k_raw.length);
-    if (lw.idx_k_pool) std::memset(lw.idx_k_pool.contents, 0, lw.idx_k_pool.length);
-  }
-  if (impl_->mtp.loaded) {
-    auto& lw = impl_->mtp.block;
-    if (lw.k_cache) std::memset(lw.k_cache.contents, 0, lw.k_cache.length);
-    if (lw.v_cache) std::memset(lw.v_cache.contents, 0, lw.v_cache.length);
-    if (lw.idx_k_raw) std::memset(lw.idx_k_raw.contents, 0, lw.idx_k_raw.length);
-    if (lw.idx_k_pool) std::memset(lw.idx_k_pool.contents, 0, lw.idx_k_pool.length);
-  }
-  if (impl_->dflash_active && impl_->dflash) {
-    impl_->dflash->reset_cache();
-  }
+  impl_->reset_active_metal_state();
+  impl_->prefix_slots.clear();
+  impl_->prefix_slots.shrink_to_fit();
 }
 
 void Qwen4Engine::clear_prefix_cache() {
-  impl_->prompt_ckpt.clear();
+  impl_->prefix_slots.clear();
+  impl_->prefix_slots.shrink_to_fit();
   impl_->active_seq.clear();
   impl_->active_last_res_hc.clear();
 }
@@ -4362,42 +4683,88 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       recent_tokens.assign(prompt_ids.begin() + static_cast<ptrdiff_t>(start_rec), prompt_ids.end());
     }
 
-    // ---- 1. Hybrid Prefix State Cache Resolution ----
+    // ---- 1. 4-Slot Longest-Prefix-Match LRU Hybrid State + KV Cache Resolution ----
     uint32_t start_pos = 0;
     const bool allow_prefix_reuse = params.reuse_prefix_cache && n_prompt > 1u &&
                                     (!use_dflash_decode || impl_->dflash_kv_synced);
-    if (allow_prefix_reuse) {
-      if (!impl_->active_seq.empty() && impl_->active_seq.size() < n_prompt &&
-          impl_->active_last_res_hc.size() == 8192u &&
-          std::equal(impl_->active_seq.begin(), impl_->active_seq.end(), prompt_ids.begin())) {
-        // Case 1: Zero-copy hit on live active_seq!
+    if (allow_prefix_reuse && !impl_->active_seq.empty() && impl_->active_seq.size() < n_prompt &&
+        impl_->active_seq.size() <= impl_->max_seq && impl_->active_last_res_hc.size() == 8192u &&
+        std::equal(impl_->active_seq.begin(), impl_->active_seq.end(), prompt_ids.begin())) {
+      // Case 1: Zero-copy hit on live active_seq!
+      start_pos = static_cast<uint32_t>(impl_->active_seq.size());
+    } else {
+      // Search prefix_slots for the longest matching prefix before saving active_seq,
+      // so we never overwrite or evict the target slot we are about to restore.
+      constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
+      size_t best_idx = kNoSlot;
+      if (allow_prefix_reuse) {
+        const uint32_t df_win = (use_dflash_decode && impl_->dflash)
+                                    ? impl_->dflash->config().sliding_window
+                                    : 0u;
+        for (size_t i = 0; i < impl_->prefix_slots.size(); ++i) {
+          const auto& slot = impl_->prefix_slots[i];
+          if (slot.tokens.empty() || slot.tokens.size() >= n_prompt || slot.tokens.size() > impl_->max_seq ||
+              slot.last_res_hc.size() != 8192u) {
+            continue;
+          }
+          if (!std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
+            continue;
+          }
+          if (use_dflash_decode) {
+            // DFlash2 keeps an un-checkpointed sliding-window KV ring; only reuse a slot
+            // if DFlash2's live ring still contains exact target taps for [0..slot.tokens.size()).
+            const bool same_live_prefix =
+                slot.tokens.size() <= impl_->active_seq.size() &&
+                std::equal(slot.tokens.begin(), slot.tokens.end(), impl_->active_seq.begin()) &&
+                (df_win == 0u || impl_->active_seq.size() <= df_win);
+            if (!same_live_prefix) continue;
+          }
+          if (best_idx == kNoSlot || slot.tokens.size() > impl_->prefix_slots[best_idx].tokens.size()) {
+            best_idx = i;
+          }
+        }
+      }
+
+      if (best_idx != kNoSlot) {
+        const bool was_same_conv_prefix =
+            impl_->prefix_slots[best_idx].tokens.size() <= impl_->active_seq.size() &&
+            std::equal(impl_->prefix_slots[best_idx].tokens.begin(),
+                       impl_->prefix_slots[best_idx].tokens.end(), impl_->active_seq.begin());
+        impl_->restore_prefix_slot(best_idx);
+        if (!was_same_conv_prefix) {
+          impl_->dflash_kv_synced = false;
+        }
         start_pos = static_cast<uint32_t>(impl_->active_seq.size());
-      } else if (!impl_->prompt_ckpt.tokens.empty() && impl_->prompt_ckpt.tokens.size() < n_prompt &&
-                 impl_->prompt_ckpt.last_res_hc.size() == 8192u &&
-                 std::equal(impl_->prompt_ckpt.tokens.begin(), impl_->prompt_ckpt.tokens.end(), prompt_ids.begin())) {
-        // Case 2: Restore ~63 MiB hybrid checkpoint into cur_db!
-        impl_->restore_checkpoint();
-        start_pos = static_cast<uint32_t>(impl_->prompt_ckpt.tokens.size());
       } else {
-        reset_state();
+        impl_->reset_active_metal_state();
         start_pos = 0;
       }
-    } else {
-      reset_state();
-      start_pos = 0;
-    }
-    if (start_pos < impl_->prompt_ckpt.tokens.size()) {
-      impl_->prompt_ckpt.clear();
     }
     out_stats.cached_prefix_tokens = start_pos;
 
-    // Prefill batch size: up to 512 in full residency, capped at 8 in dynamic Flash-MoE
-    // to protect L1 2Q cache working sets and ExpertTrapState[64] ABI.
-    const uint32_t max_allowed_batch = impl_->scratch_batch;
-    uint32_t max_batch = max_allowed_batch;
+    // Prefill batch size: up to 512 in full residency; defaults to 64 in dynamic Flash-MoE
+    // (clamped to scratch_batch and bucket slot capacity so a single-layer trap never overflows L1).
+    uint32_t max_allowed_batch = impl_->scratch_batch;
+    if (impl_->dynamic_moe) {
+      uint32_t min_bucket_cap = kMaxExpertsPerLayer;
+      for (const auto& bspec : impl_->layout.buckets) {
+        min_bucket_cap = std::min<uint32_t>(
+            min_bucket_cap, impl_->expert_cache.bucket_capacity_slots(bspec.bucket_id));
+      }
+      if (min_bucket_cap < kMaxExpertsPerLayer) {
+        max_allowed_batch = std::min<uint32_t>(max_allowed_batch, std::max<uint32_t>(1u, min_bucket_cap / 8u));
+      }
+    }
+    uint32_t max_batch = impl_->dynamic_moe ? std::min<uint32_t>(128u, max_allowed_batch) : max_allowed_batch;
     if (const char* env_b = std::getenv("MD_QWEN4_PREFILL_BATCH"); env_b && *env_b) {
       int v = std::atoi(env_b);
-      if (v >= 1 && v <= static_cast<int>(max_allowed_batch)) max_batch = static_cast<uint32_t>(v);
+      if (v >= 1) max_batch = std::clamp<uint32_t>(static_cast<uint32_t>(v), 1u, max_allowed_batch);
+    }
+    if (impl_->dynamic_moe) {
+      if (const char* env_db = std::getenv("MD_QWEN4_DYN_PREFILL_BATCH"); env_db && *env_db) {
+        int v = std::atoi(env_db);
+        if (v >= 1) max_batch = std::clamp<uint32_t>(static_cast<uint32_t>(v), 1u, max_allowed_batch);
+      }
     }
     // Runtime MoE prefill ablation toggles (re-read per generate() for zero-recompile ablations):
     //   MD_QWEN4_MOE_HOT_THRESH: [1..5], default 3 (clamped to <=5 so cold_cap=256 never overflows)
@@ -4519,14 +4886,11 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       if (params.prefill_cb) {
         params.prefill_cb(pos, n_prompt, start_pos);
       }
-
-      if (params.checkpoint_pos > 0u && pos == params.checkpoint_pos && pos < n_prompt) {
-        impl_->snapshot_checkpoint(impl_->active_seq, impl_->active_last_res_hc.data());
-      }
     }
 
-    if (params.max_tokens && impl_->prompt_ckpt.tokens.empty() && n_prompt > 1u) {
-      impl_->snapshot_checkpoint(impl_->active_seq, impl_->active_last_res_hc.data());
+    if (params.reuse_prefix_cache && params.max_tokens && n_prompt >= 16u &&
+        impl_->active_seq.size() == n_prompt && impl_->active_last_res_hc.size() == 8192u) {
+      impl_->save_prefix_slot(impl_->active_seq, impl_->active_last_res_hc.data());
     }
     if (last_batch_B > 1u && impl_->active_last_res_hc.size() == 8192u) {
       // Ensure b_res_hc[0] holds h_trunk[n_prompt - 1] for initial MTP draft / M=1 MTP KV update
@@ -5339,36 +5703,59 @@ int main() {
     auto buffer = [&](NSUInteger bytes) {
       return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     };
-    auto logits = buffer(8 * 256 * 4), ids = buffer(64 * 4), weights = buffer(64 * 4);
-    auto schedule = buffer(72 * 8), table = buffer(256 * 4), obs = buffer(64 * 8);
-    auto trap = buffer(sizeof(mdock::ExpertTrapState)), partial = buffer(8 * 9 * 2048 * 4);
-    auto x = buffer(8 * 2048 * 4), router = buffer(256 * 2048 * 4), shared = buffer(2048 * 4);
-    auto gate = buffer(8 * 4);
+    constexpr uint32_t kMaxTestB = 128u;
+    auto logits = buffer(kMaxTestB * 256u * 4u), ids = buffer(kMaxTestB * 8u * 4u);
+    auto weights = buffer(kMaxTestB * 8u * 4u);
+    auto schedule = buffer(9u * kMaxTestB * 16u), hot_tiles = buffer(1024u * 16u);
+    auto hot_ts = buffer(9u * kMaxTestB * 4u), indirect = buffer(8u * 3u * 4u);
+    auto table = buffer(256u * 4u), obs = buffer(kMaxTestB * 8u * 8u);
+    auto trap = buffer(sizeof(mdock::ExpertTrapState)), partial = buffer(kMaxTestB * 9u * 2048u * 4u);
+    auto x = buffer(kMaxTestB * 2048u * 4u), router = buffer(256u * 2048u * 4u), shared = buffer(2048u * 4u);
+    auto gate = buffer(kMaxTestB * 4u);
     auto* slots = static_cast<int32_t*>(table.contents);
     auto* selected = static_cast<uint32_t*>(ids.contents);
     auto* observations = static_cast<mdock::ExpertStepSlotObs*>(obs.contents);
     auto& t = *static_cast<mdock::ExpertTrapState*>(trap.contents);
-    for (uint32_t b = 0; b < 8; ++b) {
-      static_cast<float*>(x.contents)[2048 * b + b] = 1;
-      for (uint32_t k = 0; k < 8; ++k)
-        static_cast<float*>(partial.contents)[(9 * b + k) * 2048] = 3;
+    for (uint32_t b = 0; b < kMaxTestB; ++b) {
+      static_cast<float*>(x.contents)[2048u * b + b] = 1.f;
+      for (uint32_t k = 0; k < 8u; ++k)
+        static_cast<float*>(partial.contents)[(9u * b + k) * 2048u] = 3.f;
     }
     auto saliency = pipeline(@"q4e_moe_saliency");
-    for (uint32_t batch : {1u, 2u, 8u}) {
-      auto top = pipeline(batch == 1 ? @"q4e_moe_router_topk" : @"q4e_moe_topk_mb");
-      auto logit = pipeline(batch == 1 ? @"q4e_moe_router_logits" : @"q4e_moe_logits_mb");
+    uint32_t cases = 0u;
+    for (uint32_t batch : {1u, 2u, 8u, 64u, 128u}) {
+      auto top = pipeline(batch == 1u ? @"q4e_moe_router_topk" : @"q4e_moe_topk_mb");
+      auto logit = pipeline(batch == 1u ? @"q4e_moe_router_logits" : @"q4e_moe_logits_mb");
+      const uint32_t hot_enable = (batch >= 16u) ? 1u : 0u;
+      const uint32_t hot_thresh = 3u;
       for (uint32_t width : {8u, 13u, 128u, 256u}) {
-        // Narrow layers have collisions across tokens. Wide layers exercise 64 distinct IDs.
-        const uint32_t unique = width >= 64 ? 8 * batch : 8;
+        // Wide layers with batch>=32 exercise up to 256 unique experts & 128 missing experts per trap!
+        const uint32_t unique = width >= 64u ? std::min<uint32_t>(width, 8u * batch) : 8u;
+        const uint32_t group_cnt = unique / 8u;
+        std::memset(router.contents, 0, 256u * 2048u * 4u);
         for (uint32_t e = 0; e < width; ++e)
           for (uint32_t b = 0; b < batch; ++b)
-            static_cast<float*>(router.contents)[2048 * e + b] =
-                e / 8 == (width >= 64 ? b : 0) ? 1.f : 0.f;
-        std::fill_n(static_cast<float*>(logits.contents), 8 * 256, 100.f);
-        std::array<uint32_t, 144> expected{};
+            static_cast<float*>(router.contents)[2048u * e + b] =
+                (e / 8u == (b % group_cnt)) ? 1.f : 0.f;
+        std::fill_n(static_cast<float*>(logits.contents), kMaxTestB * 256u, 100.f);
+        std::vector<uint32_t> expected_sched(9u * kMaxTestB * 4u, 0u);
+        std::vector<uint32_t> expected_hot(1024u * 4u, 0u);
+        std::array<uint32_t, 24> expected_ind{};
         for (bool miss : {false, true}) {
-          for (uint32_t i = 0; i < 256; ++i) slots[i] = 500 - i;
-          if (miss) slots[3] = -1;
+          for (uint32_t i = 0; i < 256u; ++i) slots[i] = 500 - int32_t(i);
+          std::vector<uint32_t> expected_missing;
+          if (miss) {
+            if (unique > 64u) {
+              // Mark every even expert missing (64 missing for width=128, 128 missing for width=256!)
+              for (uint32_t e = 0; e < unique; e += 2u) {
+                slots[e] = -1;
+                expected_missing.push_back(e);
+              }
+            } else {
+              slots[3] = -1;
+              expected_missing.push_back(3u);
+            }
+          }
           t = {};
           auto cb = [queue commandBuffer];
           auto enc = [cb computeCommandEncoder];
@@ -5380,7 +5767,7 @@ int main() {
           [enc setBuffer:logits offset:0 atIndex:3];
           [enc setBuffer:gate offset:0 atIndex:4];
           [enc setBytes:&width length:4 atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake((width + 7) / 8 + 1, batch, 1)
+          [enc dispatchThreadgroups:MTLSizeMake((width + 7u) / 8u + 1u, batch, 1)
                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           [enc setComputePipelineState:top];
           [enc setBuffer:logits offset:0 atIndex:0];
@@ -5388,42 +5775,101 @@ int main() {
           [enc setBuffer:weights offset:0 atIndex:2];
           [enc setBuffer:schedule offset:0 atIndex:3];
           [enc setBytes:&batch length:4 atIndex:4];
+          [enc setBytes:&width length:4 atIndex:5];
           [enc setBuffer:table offset:0 atIndex:6];
           [enc setBuffer:obs offset:0 atIndex:8];
-          for (uint32_t layer = 4; layer <= (miss ? 5u : 4u); ++layer) {
+          if (batch > 1u) {
+            [enc setBuffer:hot_tiles offset:0 atIndex:9];
+            [enc setBuffer:hot_ts offset:0 atIndex:10];
+            [enc setBytes:&hot_enable length:4 atIndex:11];
+            [enc setBuffer:indirect offset:0 atIndex:12];
+            [enc setBytes:&hot_thresh length:4 atIndex:13];
+          }
+          const NSUInteger top_tg = (batch == 1u) ? 32u : 256u;
+          for (uint32_t layer = 4u; layer <= (miss ? 5u : 4u); ++layer) {
             [enc setBytes:&layer length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(top_tg, 1, 1)];
           }
           [enc setComputePipelineState:saliency];
           [enc setBuffer:partial offset:0 atIndex:0];
           [enc setBuffer:obs offset:0 atIndex:1];
-          [enc dispatchThreadgroups:MTLSizeMake(batch * 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          [enc dispatchThreadgroups:MTLSizeMake(batch * 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
           [enc endEncoding];
           [cb commit];
           [cb waitUntilCompleted];
           assert(cb.status == MTLCommandBufferStatusCompleted && t.tripped == uint32_t(miss));
-          assert(static_cast<float*>(gate.contents)[batch - 1] == 0.5f);
+          assert(static_cast<float*>(gate.contents)[batch - 1u] == 0.5f);
+          const size_t sched_bytes = (hot_enable ? 256u : (9u * batch)) * 16u;
           if (miss) {
-            assert(t.miss_layer == 4 && t.batch_size == batch && t.required_count == unique);
-            assert(t.missing_count == 1 && t.missing_ids[0] == 3);
+            assert(t.miss_layer == 4u && t.batch_size == batch && t.required_count == unique);
+            assert(t.missing_count == expected_missing.size());
             for (uint32_t i = 0; i < unique; ++i) assert(t.required_ids[i] == i);
+            for (size_t i = 0; i < expected_missing.size(); ++i) assert(t.missing_ids[i] == expected_missing[i]);
             std::string err;
-            slots[3] = 497;
-            assert(mdock::remap_experts(batch, width, slots, 501, selected,
-                                        static_cast<uint32_t*>(schedule.contents), err));
-            assert(!std::memcmp(expected.data(), schedule.contents, 9 * batch * 8));
-          } else {
-            std::memcpy(expected.data(), schedule.contents, 9 * batch * 8);
+            for (uint32_t e : expected_missing) slots[e] = 500 - int32_t(e);
+            assert(mdock::remap_experts(batch, width, slots, 501u, selected,
+                                        static_cast<uint32_t*>(schedule.contents), err,
+                                        hot_enable ? static_cast<uint32_t*>(hot_tiles.contents) : nullptr,
+                                        hot_enable ? static_cast<uint32_t*>(indirect.contents) : nullptr,
+                                        hot_thresh));
+            if (batch > 1u) {
+              const uint32_t n_cold_slots = hot_enable ? 256u : (9u * batch);
+              const auto* act_s = static_cast<const uint32_t*>(schedule.contents);
+              std::vector<std::pair<uint32_t, uint32_t>> exp_pairs, act_pairs;
+              for (uint32_t i = 0; i < n_cold_slots; ++i) {
+                assert(act_s[4u * i] == expected_sched[4u * i]);
+                const uint32_t cnt = act_s[4u * i] >> 16;
+                const uint32_t key = act_s[4u * i] & 0xFFFFu;
+                if (cnt == 0u) continue;
+                auto push_grp = [&](const uint32_t* g, std::vector<std::pair<uint32_t, uint32_t>>& dst) {
+                  if (cnt > 0u) dst.emplace_back(key, g[1] & 0xFFFFu);
+                  if (cnt > 1u) dst.emplace_back(key, g[1] >> 16);
+                  if (cnt > 2u) dst.emplace_back(key, g[2] & 0xFFFFu);
+                  if (cnt > 3u) dst.emplace_back(key, g[2] >> 16);
+                };
+                push_grp(expected_sched.data() + 4u * i, exp_pairs);
+                push_grp(act_s + 4u * i, act_pairs);
+              }
+              std::sort(exp_pairs.begin(), exp_pairs.end());
+              std::sort(act_pairs.begin(), act_pairs.end());
+              assert(act_pairs == exp_pairs);
+              if (hot_enable) {
+                const auto* act_h = static_cast<const uint32_t*>(hot_tiles.contents);
+                for (uint32_t i = 0; i < 1024u; ++i) {
+                  assert(act_h[4u * i] == expected_hot[4u * i]);
+                  assert(act_h[4u * i + 1u] == expected_hot[4u * i + 1u]);
+                }
+                assert(!std::memcmp(expected_ind.data(), indirect.contents, 24u * 4u));
+              }
+            }
+          } else if (batch > 1u) {
+            std::memcpy(expected_sched.data(), schedule.contents, sched_bytes);
+            if (hot_enable) {
+              std::memcpy(expected_hot.data(), hot_tiles.contents, 1024u * 16u);
+              std::memcpy(expected_ind.data(), indirect.contents, 24u * 4u);
+            }
           }
-          for (uint32_t i = 0; i < batch * 8; ++i) {
+          for (uint32_t i = 0; i < batch * 8u; ++i) {
             assert(observations[i].logical_eid == i % unique);
-            assert(selected[i] == 500 - i % unique);
+            assert(selected[i] == 500u - i % unique);
             assert(observations[i].saliency == (miss ? 0.125f : 0.375f));
           }
+          ++cases;
         }
       }
     }
-    std::puts("Qwen4 Metal routing: 24 cases passed");
+    // Also verify hardware-aware recommended_qwen4_max_seq_len() clamping & env override!
+    unsetenv("MAKO_MAX_SEQ_LEN");
+    assert(mdock::recommended_qwen4_max_seq_len(8ULL << 30) == 8192u);
+    assert(mdock::recommended_qwen4_max_seq_len(16ULL << 30) == 16384u);
+    setenv("MAKO_MAX_SEQ_LEN", "49152", 1);
+    assert(mdock::recommended_qwen4_max_seq_len(8ULL << 30) == 49152u);
+    setenv("MAKO_MAX_SEQ_LEN", "999999", 1);
+    assert(mdock::recommended_qwen4_max_seq_len() == 65536u);
+    setenv("MAKO_MAX_SEQ_LEN", "256", 1);
+    assert(mdock::recommended_qwen4_max_seq_len() == 1024u);
+    unsetenv("MAKO_MAX_SEQ_LEN");
+    std::printf("Qwen4 Metal routing + wide-trap + max_seq_len: %u cases passed\n", cases);
   }
 }
 #endif

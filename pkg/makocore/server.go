@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const Version = "0.5.0"
+var Version = "0.7.0"
 
 type Server struct {
 	Store          *Store
@@ -28,6 +28,7 @@ type Server struct {
 	Chats          *ChatStore
 	Native         *NativeManager
 	Hub            *HubManager
+	Updater        *UpdaterManager
 	Token          string
 	BaseURL        string
 	Started        time.Time
@@ -51,8 +52,10 @@ func NewServer(s *Store, a *Activity, base string) *Server {
 		warning = "单价文件无法读取，费用暂不可估算；请检查 pricing.json"
 	}
 	nm := NewNativeManager()
+	nm.SetDataDir(s.dir)
 	hub := NewHubManager(s.dir)
-	srv := &Server{Store: s, Activity: a, Native: nm, Hub: hub, Token: ID() + ID(), BaseURL: base, Started: time.Now(), Transport: &nativeWakeTransport{base: t, native: nm}, Pricing: p, PricingWarning: warning}
+	updater := NewUpdaterManager(s.dir, "")
+	srv := &Server{Store: s, Activity: a, Native: nm, Hub: hub, Updater: updater, Token: ID() + ID(), BaseURL: base, Started: time.Now(), Transport: &nativeWakeTransport{base: t, native: nm}, Pricing: p, PricingWarning: warning}
 	hub.onComplete = func(modelID, displayName string) error {
 		acct, err := srv.ensureNativeAccount()
 		if err != nil {
@@ -66,6 +69,11 @@ func NewServer(s *Store, a *Activity, base string) *Server {
 
 func (s *Server) Close() error {
 	var firstErr error
+	if s.Updater != nil {
+		if err := s.Updater.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if s.Hub != nil {
 		if err := s.Hub.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -238,6 +246,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(path, "hub/") {
 		s.handleHubAPI(w, r, strings.TrimPrefix(path, "hub/"))
+		return
+	}
+	if strings.HasPrefix(path, "update/") {
+		s.handleUpdateAPI(w, r, strings.TrimPrefix(path, "update/"))
 		return
 	}
 	if path == "discover" && r.Method == "POST" {

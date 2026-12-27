@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "md_embed.h"
 #include "md_gguf.h"
 #include "md_llm.h"
 #include "md_tokenizer.h"
@@ -49,6 +50,9 @@ struct GgufWriter {
   void kv_f32(const std::string& k, float v) {
     put_str(k); put<uint32_t>(6); put<float>(v);
   }
+  void kv_bool(const std::string& k, bool v) {
+    put_str(k); put<uint32_t>(7); put<uint8_t>(v ? 1u : 0u);
+  }
   void kv_str_array(const std::string& k, const std::vector<std::string>& arr) {
     put_str(k); put<uint32_t>(9); put<uint32_t>(8); put<uint64_t>(arr.size());
     for (const auto& s : arr) put_str(s);
@@ -56,6 +60,10 @@ struct GgufWriter {
   void kv_i32_array(const std::string& k, const std::vector<int32_t>& arr) {
     put_str(k); put<uint32_t>(9); put<uint32_t>(5); put<uint64_t>(arr.size());
     for (int32_t v : arr) put<int32_t>(v);
+  }
+  void kv_f32_array(const std::string& k, const std::vector<float>& arr) {
+    put_str(k); put<uint32_t>(9); put<uint32_t>(6); put<uint64_t>(arr.size());
+    for (float v : arr) put<float>(v);
   }
   void align(uint64_t a) {
     while ((buf.size() % a) != 0) buf.push_back(0);
@@ -72,9 +80,10 @@ struct TensorEntry {
 
 // Generate valid random GGML Q4_K blocks + dequantize to CPU FP32 matrix [N, K]
 void make_q4k_matrix(uint32_t N, uint32_t K, uint32_t seed,
-                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out) {
+                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out,
+                     float scale = 1.0f) {
   std::mt19937 rng(seed);
-  std::uniform_real_distribution<float> d_dist(0.0005f, 0.002f);
+  std::uniform_real_distribution<float> d_dist(0.0005f * scale, 0.002f * scale);
   std::uniform_int_distribution<int> sc_dist(1, 20);
   std::uniform_int_distribution<int> q_dist(0, 15);
 
@@ -122,9 +131,10 @@ void make_q4k_matrix(uint32_t N, uint32_t K, uint32_t seed,
 }
 
 void make_q80_matrix(uint32_t N, uint32_t K, uint32_t seed,
-                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out) {
+                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out,
+                     float scale = 1.0f) {
   std::mt19937 rng(seed);
-  std::uniform_real_distribution<float> d_dist(0.0004f, 0.0015f);
+  std::uniform_real_distribution<float> d_dist(0.0004f * scale, 0.0015f * scale);
   std::uniform_int_distribution<int> q_dist(-100, 100);
   const uint32_t nb = K / 32u;
   raw_out.resize(uint64_t(N) * nb * 34u);
@@ -154,14 +164,210 @@ void make_f32_vec(uint32_t N, uint32_t seed, float lo, float hi,
   std::memcpy(raw_out.data(), f32_out.data(), raw_out.size());
 }
 
+void make_f16_matrix(uint32_t N, uint32_t K, uint32_t seed, float lo, float hi,
+                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(lo, hi);
+  const uint64_t total = uint64_t(N) * K;
+  raw_out.resize(total * sizeof(f16));
+  f32_out.resize(total);
+  f16* dst = reinterpret_cast<f16*>(raw_out.data());
+  for (uint64_t i = 0; i < total; ++i) {
+    f16 h = static_cast<f16>(dist(rng));
+    dst[i] = h;
+    f32_out[i] = static_cast<float>(h);
+  }
+}
+
+void make_q4k_experts(uint32_t E, uint32_t N, uint32_t K, uint32_t seed,
+                      std::vector<uint8_t>& raw_out, std::vector<std::vector<float>>& f32_out,
+                      float scale = 1.0f) {
+  raw_out.clear();
+  f32_out.resize(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    std::vector<uint8_t> eraw;
+    make_q4k_matrix(N, K, seed + e * 13u, eraw, f32_out[e], scale);
+    raw_out.insert(raw_out.end(), eraw.begin(), eraw.end());
+  }
+}
+
+void make_q80_experts(uint32_t E, uint32_t N, uint32_t K, uint32_t seed,
+                      std::vector<uint8_t>& raw_out, std::vector<std::vector<float>>& f32_out,
+                      float scale = 1.0f) {
+  raw_out.clear();
+  f32_out.resize(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    std::vector<uint8_t> eraw;
+    make_q80_matrix(N, K, seed + e * 17u, eraw, f32_out[e], scale);
+    raw_out.insert(raw_out.end(), eraw.begin(), eraw.end());
+  }
+}
+
+void make_q40_matrix(uint32_t N, uint32_t K, uint32_t seed,
+                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out,
+                     float scale = 1.0f) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> d_dist(0.005f * scale, 0.02f * scale);
+  std::uniform_int_distribution<int> q_dist(0, 15);
+  const uint32_t nb = K / 32u;
+  raw_out.resize(uint64_t(N) * nb * 18u);
+  f32_out.resize(uint64_t(N) * K);
+  for (uint32_t r = 0; r < N; ++r) {
+    for (uint32_t bi = 0; bi < nb; ++bi) {
+      uint8_t* blk = raw_out.data() + (uint64_t(r) * nb + bi) * 18u;
+      f16 d_h = static_cast<f16>(d_dist(rng));
+      std::memcpy(blk, &d_h, 2);
+      float d = static_cast<float>(d_h);
+      uint8_t* qs = blk + 2;
+      for (uint32_t j = 0; j < 16u; ++j) {
+        uint8_t q0 = static_cast<uint8_t>(q_dist(rng));
+        uint8_t q1 = static_cast<uint8_t>(q_dist(rng));
+        qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        f32_out[uint64_t(r) * K + bi * 32u + j] = d * float(int(q0) - 8);
+        f32_out[uint64_t(r) * K + bi * 32u + j + 16u] = d * float(int(q1) - 8);
+      }
+    }
+  }
+}
+
+void make_q50_matrix(uint32_t N, uint32_t K, uint32_t seed,
+                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out,
+                     float scale = 1.0f) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> d_dist(0.002f * scale, 0.01f * scale);
+  std::uniform_int_distribution<int> q_dist(0, 31);
+  const uint32_t nb = K / 32u;
+  raw_out.resize(uint64_t(N) * nb * 22u);
+  f32_out.resize(uint64_t(N) * K);
+  for (uint32_t r = 0; r < N; ++r) {
+    for (uint32_t bi = 0; bi < nb; ++bi) {
+      uint8_t* blk = raw_out.data() + (uint64_t(r) * nb + bi) * 22u;
+      f16 d_h = static_cast<f16>(d_dist(rng));
+      std::memcpy(blk, &d_h, 2);
+      float d = static_cast<float>(d_h);
+      uint32_t qh = 0u;
+      uint8_t* qs = blk + 6;
+      for (uint32_t j = 0; j < 16u; ++j) {
+        uint32_t q0 = static_cast<uint32_t>(q_dist(rng));
+        uint32_t q1 = static_cast<uint32_t>(q_dist(rng));
+        qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+        if (q0 & 0x10u) qh |= (1u << j);
+        if (q1 & 0x10u) qh |= (1u << (j + 16u));
+        f32_out[uint64_t(r) * K + bi * 32u + j] = d * float(int(q0) - 16);
+        f32_out[uint64_t(r) * K + bi * 32u + j + 16u] = d * float(int(q1) - 16);
+      }
+      std::memcpy(blk + 2, &qh, 4);
+    }
+  }
+}
+
+void make_q6k_matrix(uint32_t N, uint32_t K, uint32_t seed,
+                     std::vector<uint8_t>& raw_out, std::vector<float>& f32_out,
+                     float scale = 1.0f) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> d_dist(0.0002f * scale, 0.0008f * scale);
+  std::uniform_int_distribution<int> sc_dist(-12, 12);
+  std::uniform_int_distribution<int> q_dist(0, 63);
+  const uint32_t nb = K / 256u;
+  raw_out.resize(uint64_t(N) * nb * 210u);
+  f32_out.resize(uint64_t(N) * K);
+  for (uint32_t r = 0; r < N; ++r) {
+    for (uint32_t bi = 0; bi < nb; ++bi) {
+      uint8_t* blk = raw_out.data() + (uint64_t(r) * nb + bi) * 210u;
+      std::memset(blk, 0, 210u);
+      uint8_t* ql_base = blk;
+      uint8_t* qh_base = blk + 128;
+      int8_t* sc_base = reinterpret_cast<int8_t*>(blk + 192);
+      f16 d_h = static_cast<f16>(d_dist(rng));
+      std::memcpy(blk + 208, &d_h, 2);
+      float d = static_cast<float>(d_h);
+      for (int i = 0; i < 16; ++i) {
+        int sv = sc_dist(rng);
+        if (sv == 0) sv = 1;
+        sc_base[i] = static_cast<int8_t>(sv);
+      }
+      for (uint32_t h = 0; h < 2u; ++h) {
+        uint8_t* ql = ql_base + h * 64u;
+        uint8_t* qh = qh_base + h * 32u;
+        const int8_t* sc = sc_base + h * 8u;
+        for (uint32_t l = 0; l < 32u; ++l) {
+          uint32_t is = l >> 4;
+          uint32_t q1 = static_cast<uint32_t>(q_dist(rng));
+          uint32_t q2 = static_cast<uint32_t>(q_dist(rng));
+          uint32_t q3 = static_cast<uint32_t>(q_dist(rng));
+          uint32_t q4 = static_cast<uint32_t>(q_dist(rng));
+          ql[l] = static_cast<uint8_t>((q1 & 0xFu) | ((q3 & 0xFu) << 4));
+          ql[l + 32u] = static_cast<uint8_t>((q2 & 0xFu) | ((q4 & 0xFu) << 4));
+          qh[l] = static_cast<uint8_t>(((q1 >> 4) & 3u) | (((q2 >> 4) & 3u) << 2) |
+                                       (((q3 >> 4) & 3u) << 4) | (((q4 >> 4) & 3u) << 6));
+          uint64_t row_off = uint64_t(r) * K + bi * 256u + h * 128u;
+          f32_out[row_off + l + 0u]  = d * float(sc[is + 0u]) * float(int(q1) - 32);
+          f32_out[row_off + l + 32u] = d * float(sc[is + 2u]) * float(int(q2) - 32);
+          f32_out[row_off + l + 64u] = d * float(sc[is + 4u]) * float(int(q3) - 32);
+          f32_out[row_off + l + 96u] = d * float(sc[is + 6u]) * float(int(q4) - 32);
+        }
+      }
+    }
+  }
+}
+
+void make_q40_experts(uint32_t E, uint32_t N, uint32_t K, uint32_t seed,
+                      std::vector<uint8_t>& raw_out, std::vector<std::vector<float>>& f32_out,
+                      float scale = 1.0f) {
+  raw_out.clear();
+  f32_out.resize(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    std::vector<uint8_t> eraw;
+    make_q40_matrix(N, K, seed + e * 19u, eraw, f32_out[e], scale);
+    raw_out.insert(raw_out.end(), eraw.begin(), eraw.end());
+  }
+}
+
+void make_q50_experts(uint32_t E, uint32_t N, uint32_t K, uint32_t seed,
+                      std::vector<uint8_t>& raw_out, std::vector<std::vector<float>>& f32_out,
+                      float scale = 1.0f) {
+  raw_out.clear();
+  f32_out.resize(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    std::vector<uint8_t> eraw;
+    make_q50_matrix(N, K, seed + e * 23u, eraw, f32_out[e], scale);
+    raw_out.insert(raw_out.end(), eraw.begin(), eraw.end());
+  }
+}
+
+void make_q6k_experts(uint32_t E, uint32_t N, uint32_t K, uint32_t seed,
+                      std::vector<uint8_t>& raw_out, std::vector<std::vector<float>>& f32_out,
+                      float scale = 1.0f) {
+  raw_out.clear();
+  f32_out.resize(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    std::vector<uint8_t> eraw;
+    make_q6k_matrix(N, K, seed + e * 29u, eraw, f32_out[e], scale);
+    raw_out.insert(raw_out.end(), eraw.begin(), eraw.end());
+  }
+}
+
 // ---- Independent Pure-CPU FP32 Transformer Reference Implementation ----
 struct CpuLayer {
   std::vector<float> attn_norm, wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, ffn_norm, w_gate, w_up, w_down;
+  // Optional MoE weights
+  bool is_moe = false;
+  std::vector<float> moe_router;                       // [E * H]
+  std::vector<std::vector<float>> w_gate_exps;         // [E][expert_I * H]
+  std::vector<std::vector<float>> w_up_exps;           // [E][expert_I * H]
+  std::vector<std::vector<float>> w_down_exps;         // [E][H * expert_I]
+  // Optional shared expert
+  bool has_shared_expert = false;
+  uint32_t shared_I = 0;
+  std::vector<float> w_gate_shexp, w_up_shexp, w_down_shexp;
+  std::vector<float> sh_gate_w;                        // optional [H] sigmoid scalar gate
   std::vector<float> k_cache, v_cache; // [n_kv_heads, max_seq, head_dim]
 };
 
 struct CpuTransformer {
   uint32_t vocab, n_layers, H, I, n_heads, n_kv_heads, D, max_seq;
+  uint32_t n_experts = 0, top_k = 0, expert_I = 0;
+  bool norm_top_k_prob = false;
   float freq_base, eps;
   std::vector<float> tok_embd, out_norm, lm_head;
   std::vector<CpuLayer> layers;
@@ -188,10 +394,12 @@ struct CpuTransformer {
   }
 
   void apply_qknorm_rope(float* vec, const std::vector<float>& nw, uint32_t pos) const {
-    float ss = 0.0f;
-    for (uint32_t d = 0; d < D; ++d) ss += vec[d] * vec[d];
-    float inv = 1.0f / std::sqrt(ss / float(D) + eps);
-    for (uint32_t d = 0; d < D; ++d) vec[d] = vec[d] * inv * nw[d];
+    if (!nw.empty()) {
+      float ss = 0.0f;
+      for (uint32_t d = 0; d < D; ++d) ss += vec[d] * vec[d];
+      float inv = 1.0f / std::sqrt(ss / float(D) + eps);
+      for (uint32_t d = 0; d < D; ++d) vec[d] = vec[d] * inv * nw[d];
+    }
     uint32_t half = D / 2u;
     for (uint32_t i = 0; i < half; ++i) {
       float theta = float(pos) * std::pow(freq_base, -2.0f * float(i) / float(D));
@@ -206,7 +414,7 @@ struct CpuTransformer {
     std::vector<float> h(tok_embd.begin() + uint64_t(token_id) * H,
                          tok_embd.begin() + uint64_t(token_id + 1) * H);
     std::vector<float> xn(H), q(n_heads * D), k(n_kv_heads * D), v(n_kv_heads * D), ao(n_heads * D);
-    std::vector<float> fg(I), fu(I);
+    std::vector<float> fg, fu;
 
     const uint32_t gqa = n_heads / n_kv_heads;
     const float scale = 1.0f / std::sqrt(float(D));
@@ -253,10 +461,68 @@ struct CpuTransformer {
 
       matvec(lw.wo, H, n_heads * D, ao, nullptr, true, h);
       rmsnorm(h, lw.ffn_norm, eps, xn);
-      matvec(lw.w_gate, I, H, xn, nullptr, false, fg);
-      matvec(lw.w_up, I, H, xn, nullptr, false, fu);
-      for (uint32_t i = 0; i < I; ++i) fg[i] = (fg[i] / (1.0f + std::exp(-fg[i]))) * fu[i];
-      matvec(lw.w_down, H, I, fg, nullptr, true, h);
+
+      if (!lw.is_moe) {
+        matvec(lw.w_gate, I, H, xn, nullptr, false, fg);
+        matvec(lw.w_up, I, H, xn, nullptr, false, fu);
+        for (uint32_t i = 0; i < I; ++i) fg[i] = (fg[i] / (1.0f + std::exp(-fg[i]))) * fu[i];
+        matvec(lw.w_down, H, I, fg, nullptr, true, h);
+      } else {
+        // Router logits + softmax + Top-K (+ optional norm)
+        std::vector<float> rlogits(n_experts, 0.0f);
+        matvec(lw.moe_router, n_experts, H, xn, nullptr, false, rlogits);
+        float max_r = *std::max_element(rlogits.begin(), rlogits.end());
+        std::vector<float> probs(n_experts);
+        float sum_p = 0.0f;
+        for (uint32_t e = 0; e < n_experts; ++e) {
+          probs[e] = std::exp(rlogits[e] - max_r);
+          sum_p += probs[e];
+        }
+        for (uint32_t e = 0; e < n_experts; ++e) probs[e] /= sum_p;
+
+        std::vector<uint32_t> order(n_experts);
+        for (uint32_t e = 0; e < n_experts; ++e) order[e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+          return probs[a] > probs[b];
+        });
+        std::vector<uint32_t> top_ids(order.begin(), order.begin() + top_k);
+        std::vector<float> top_w(top_k);
+        float wsum = 0.0f;
+        for (uint32_t k_idx = 0; k_idx < top_k; ++k_idx) {
+          top_w[k_idx] = probs[top_ids[k_idx]];
+          wsum += top_w[k_idx];
+        }
+        if (norm_top_k_prob && wsum > 0.0f) {
+          for (uint32_t k_idx = 0; k_idx < top_k; ++k_idx) top_w[k_idx] /= wsum;
+        }
+
+        std::vector<float> moe_sum(H, 0.0f);
+        std::vector<float> edown(H);
+        for (uint32_t k_idx = 0; k_idx < top_k; ++k_idx) {
+          uint32_t eid = top_ids[k_idx];
+          matvec(lw.w_gate_exps[eid], expert_I, H, xn, nullptr, false, fg);
+          matvec(lw.w_up_exps[eid], expert_I, H, xn, nullptr, false, fu);
+          for (uint32_t i = 0; i < expert_I; ++i) fg[i] = (fg[i] / (1.0f + std::exp(-fg[i]))) * fu[i];
+          matvec(lw.w_down_exps[eid], H, expert_I, fg, nullptr, false, edown);
+          for (uint32_t d = 0; d < H; ++d) moe_sum[d] += top_w[k_idx] * edown[d];
+        }
+        for (uint32_t d = 0; d < H; ++d) h[d] += moe_sum[d];
+
+        if (lw.has_shared_expert) {
+          matvec(lw.w_gate_shexp, lw.shared_I, H, xn, nullptr, false, fg);
+          matvec(lw.w_up_shexp, lw.shared_I, H, xn, nullptr, false, fu);
+          for (uint32_t i = 0; i < lw.shared_I; ++i) fg[i] = (fg[i] / (1.0f + std::exp(-fg[i]))) * fu[i];
+          std::vector<float> sh_out(H);
+          matvec(lw.w_down_shexp, H, lw.shared_I, fg, nullptr, false, sh_out);
+          float sh_scale = 1.0f;
+          if (!lw.sh_gate_w.empty()) {
+            float gdot = 0.0f;
+            for (uint32_t d = 0; d < H; ++d) gdot += xn[d] * lw.sh_gate_w[d];
+            sh_scale = 1.0f / (1.0f + std::exp(-gdot));
+          }
+          for (uint32_t d = 0; d < H; ++d) h[d] += sh_scale * sh_out[d];
+        }
+      }
     }
 
     rmsnorm(h, out_norm, eps, xn);
@@ -878,6 +1144,1394 @@ int main(int argc, char** argv) {
                   static_cast<unsigned long long>(st_warm.read_bytes));
     }
     std::remove(prewarm_path.c_str());
+  }
+
+  // =========================================================================
+  // TEST 5: Synthetic qwen3moe GGUF CPU-vs-GPU Parity (Q4_K & Q8_0 3D Experts)
+  // =========================================================================
+  std::printf("\n=== Test 5: Synthetic qwen3moe GGUF CPU-vs-GPU Parity (Q4_K + Q8_0 Experts) ===\n");
+  {
+    const std::string moe3_gguf = "/tmp/mako_qwen3moe_parity_test.gguf";
+    CpuTransformer mcpu{};
+    mcpu.vocab = 256;
+    mcpu.n_layers = 2;
+    mcpu.H = 256;
+    mcpu.I = 0;  // All-MoE model with feed_forward_length=0!
+    mcpu.n_heads = 4;
+    mcpu.n_kv_heads = 2;
+    mcpu.D = 64;
+    mcpu.max_seq = 64;
+    mcpu.n_experts = 8;
+    mcpu.top_k = 2;
+    mcpu.expert_I = 256;
+    mcpu.norm_top_k_prob = true;
+    mcpu.freq_base = 1000000.0f;
+    mcpu.eps = 1e-6f;
+    mcpu.layers.resize(mcpu.n_layers);
+
+    constexpr float kWScale = 0.45f;  // Realistic Transformer weight std (~0.025, logits ~[-1.5, 1.5])
+    std::vector<TensorEntry> ments;
+    auto madd_q4k = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q4_K;
+      make_q4k_matrix(N, K, seed, e.data, cpu_w, kWScale);
+      ments.push_back(std::move(e));
+    };
+    auto madd_q80 = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q8_0;
+      make_q80_matrix(N, K, seed, e.data, cpu_w, kWScale);
+      ments.push_back(std::move(e));
+    };
+    auto madd_vec = [&](const std::string& name, uint32_t N, uint32_t seed, float lo, float hi, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {N}; e.type = mdock::GgmlType::F32;
+      make_f32_vec(N, seed, lo, hi, e.data, cpu_w);
+      ments.push_back(std::move(e));
+    };
+    auto madd_router_f32 = [&](const std::string& name, uint32_t E, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, E}; e.type = mdock::GgmlType::F32;
+      make_f32_vec(E * K, seed, -0.4f, 0.4f, e.data, cpu_w);
+      ments.push_back(std::move(e));
+    };
+
+    madd_q80("token_embd.weight", mcpu.vocab, mcpu.H, 300, mcpu.tok_embd);
+    madd_vec("output_norm.weight", mcpu.H, 301, 0.85f, 1.15f, mcpu.out_norm);
+    madd_q80("output.weight", mcpu.vocab, mcpu.H, 302, mcpu.lm_head);
+
+    for (uint32_t l = 0; l < mcpu.n_layers; ++l) {
+      auto& lw = mcpu.layers[l];
+      lw.is_moe = true;
+      lw.k_cache.assign(uint64_t(mcpu.n_kv_heads) * mcpu.max_seq * mcpu.D, 0.0f);
+      lw.v_cache.assign(uint64_t(mcpu.n_kv_heads) * mcpu.max_seq * mcpu.D, 0.0f);
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      uint32_t s = 3000u + l * 100u;
+
+      madd_vec(pfx + "attn_norm.weight", mcpu.H, s + 1, 0.85f, 1.15f, lw.attn_norm);
+      madd_q4k(pfx + "attn_q.weight", mcpu.n_heads * mcpu.D, mcpu.H, s + 2, lw.wq);
+      madd_q4k(pfx + "attn_k.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 3, lw.wk);
+      madd_q4k(pfx + "attn_v.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 4, lw.wv);
+      madd_q4k(pfx + "attn_output.weight", mcpu.H, mcpu.n_heads * mcpu.D, s + 5, lw.wo);
+      madd_vec(pfx + "attn_q_norm.weight", mcpu.D, s + 6, 0.85f, 1.15f, lw.q_norm);
+      madd_vec(pfx + "attn_k_norm.weight", mcpu.D, s + 7, 0.85f, 1.15f, lw.k_norm);
+      madd_vec(pfx + "ffn_norm.weight", mcpu.H, s + 8, 0.85f, 1.15f, lw.ffn_norm);
+      madd_router_f32(pfx + "ffn_gate_inp.weight", mcpu.n_experts, mcpu.H, s + 9, lw.moe_router);
+
+      // Layer 0: Q4_K 3D expert tensors; Layer 1: Q8_0 3D expert tensors
+      if (l == 0) {
+        TensorEntry eg{pfx + "ffn_gate_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 10, eg.data, lw.w_gate_exps, kWScale);
+        ments.push_back(std::move(eg));
+
+        TensorEntry eu{pfx + "ffn_up_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 30, eu.data, lw.w_up_exps, kWScale);
+        ments.push_back(std::move(eu));
+
+        TensorEntry ed{pfx + "ffn_down_exps.weight", {mcpu.expert_I, mcpu.H, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.H, mcpu.expert_I, s + 50, ed.data, lw.w_down_exps, kWScale);
+        ments.push_back(std::move(ed));
+      } else {
+        TensorEntry eg{pfx + "ffn_gate_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q8_0, {}, 0};
+        make_q80_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 10, eg.data, lw.w_gate_exps, kWScale);
+        ments.push_back(std::move(eg));
+
+        TensorEntry eu{pfx + "ffn_up_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q8_0, {}, 0};
+        make_q80_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 30, eu.data, lw.w_up_exps, kWScale);
+        ments.push_back(std::move(eu));
+
+        TensorEntry ed{pfx + "ffn_down_exps.weight", {mcpu.expert_I, mcpu.H, mcpu.n_experts}, mdock::GgmlType::Q8_0, {}, 0};
+        make_q80_experts(mcpu.n_experts, mcpu.H, mcpu.expert_I, s + 50, ed.data, lw.w_down_exps, kWScale);
+        ments.push_back(std::move(ed));
+      }
+    }
+
+    {
+      GgufWriter w;
+      w.put<uint32_t>(0x46554747u);
+      w.put<uint32_t>(3u);
+      w.put<uint64_t>(ments.size());
+      w.put<uint64_t>(19u);  // kv count
+
+      std::vector<std::string> vocab_strs(mcpu.vocab);
+      std::vector<int32_t> tok_types(mcpu.vocab, 1);
+      for (uint32_t i = 0; i < mcpu.vocab; ++i) vocab_strs[i] = "m" + std::to_string(i);
+      vocab_strs[0] = "<|endoftext|>"; tok_types[0] = 3;
+
+      w.kv_str("general.architecture", "qwen3moe");
+      w.kv_str("general.name", "Synthetic-Qwen3MoE-2L");
+      w.kv_u32("general.alignment", 32u);
+      w.kv_u32("qwen3moe.block_count", mcpu.n_layers);
+      w.kv_u32("qwen3moe.embedding_length", mcpu.H);
+      w.kv_u32("qwen3moe.attention.head_count", mcpu.n_heads);
+      w.kv_u32("qwen3moe.attention.head_count_kv", mcpu.n_kv_heads);
+      w.kv_u32("qwen3moe.attention.key_length", mcpu.D);
+      w.kv_u32("qwen3moe.context_length", mcpu.max_seq);
+      w.kv_f32("qwen3moe.rope.freq_base", mcpu.freq_base);
+      w.kv_f32("qwen3moe.attention.layer_norm_rms_epsilon", mcpu.eps);
+      w.kv_u32("qwen3moe.expert_count", mcpu.n_experts);
+      w.kv_u32("qwen3moe.expert_used_count", mcpu.top_k);
+      w.kv_u32("qwen3moe.expert_feed_forward_length", mcpu.expert_I);
+      w.kv_bool("qwen3moe.norm_top_k_prob", true);
+      w.kv_str("tokenizer.ggml.model", "gpt2");
+      w.kv_str_array("tokenizer.ggml.tokens", vocab_strs);
+      w.kv_i32_array("tokenizer.ggml.token_type", tok_types);
+      w.kv_u32("tokenizer.ggml.eos_token_id", 0u);
+
+      uint64_t cur_off = 0;
+      for (auto& e : ments) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        e.rel_off = cur_off;
+        cur_off += e.data.size();
+        w.put_str(e.name);
+        w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+        for (uint64_t d : e.dims) w.put<uint64_t>(d);
+        w.put<uint32_t>(static_cast<uint32_t>(e.type));
+        w.put<uint64_t>(e.rel_off);
+      }
+      w.align(32u);
+      const size_t data_base = w.buf.size();
+      for (const auto& e : ments) {
+        while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+        w.put_bytes(e.data.data(), e.data.size());
+      }
+      std::ofstream ofs(moe3_gguf, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+    }
+
+    mdock::NativeLlmEngine eng;
+    mdock::LlmLoadOptions opts;  // max_seq_len = 0 (auto hardware-aware, clamped to context_length=64!)
+    std::string err;
+    if (!eng.load(moe3_gguf, opts, err)) {
+      std::fprintf(stderr, "  [FAIL] qwen3moe load failed: %s\n", err.c_str());
+      all_ok = false;
+    } else {
+      const auto& cfg = eng.config();
+      bool meta_ok = (cfg.arch == "qwen3moe" && cfg.expert_count == 8u &&
+                      cfg.expert_used_count == 2u && cfg.expert_inter_size == 256u &&
+                      cfg.norm_top_k_prob && cfg.has_qk_norm && cfg.neox_rope &&
+                      cfg.max_seq_len == mcpu.max_seq);
+
+      std::vector<uint32_t> mseq = {5, 19, 42, 77, 128, 250};
+      double worst_abs = 0.0, max_ref = 0.0;
+      int top1_ok = 0;
+      for (uint32_t pos = 0; pos < mseq.size(); ++pos) {
+        auto ref = mcpu.forward(mseq[pos], pos);
+        std::vector<float> gpu_lg;
+        if (!eng.forward_logits(mseq[pos], pos, gpu_lg, err)) {
+          std::fprintf(stderr, "  [FAIL] qwen3moe forward_logits pos=%u: %s\n", pos, err.c_str());
+          all_ok = false;
+          break;
+        }
+        uint32_t cpu_best = 0, gpu_best = 0;
+        for (uint32_t i = 0; i < mcpu.vocab; ++i) {
+          if (ref[i] > ref[cpu_best]) cpu_best = i;
+          if (gpu_lg[i] > gpu_lg[gpu_best]) gpu_best = i;
+          double ae = std::fabs(double(gpu_lg[i]) - double(ref[i]));
+          if (ae > worst_abs) worst_abs = ae;
+          if (std::fabs(double(ref[i])) > max_ref) max_ref = std::fabs(double(ref[i]));
+        }
+        if (cpu_best == gpu_best) ++top1_ok;
+      }
+      bool pass = meta_ok && (top1_ok == int(mseq.size())) && (worst_abs < 5e-3);
+      std::printf("  qwen3moe (L0=Q4_K, L1=Q8_0, E=8, K=2, norm=1, QK-norm): meta=%s | top1=%d/%zu | max_ref=%.2f | max_abs=%.2e (<5e-3) | %s\n",
+                  meta_ok ? "OK" : "BAD", top1_ok, mseq.size(), max_ref, worst_abs, pass ? "PASS" : "FAIL");
+      if (!pass) all_ok = false;
+    }
+    std::remove(moe3_gguf.c_str());
+  }
+
+  // =========================================================================
+  // TEST 6: Synthetic qwen2moe (Sigmoid-Gated Shared Expert) + 4-Slot LRU Prefix Cache A->B->A->B
+  // =========================================================================
+  std::printf("\n=== Test 6: Synthetic qwen2moe (Shared Expert) + 4-Slot LRU Prefix Cache A->B->A->B ===\n");
+  {
+    const std::string moe2_gguf = "/tmp/mako_qwen2moe_lru_test.gguf";
+    CpuTransformer mcpu{};
+    mcpu.vocab = 256;
+    mcpu.n_layers = 2;
+    mcpu.H = 256;
+    mcpu.I = 256;
+    mcpu.n_heads = 4;
+    mcpu.n_kv_heads = 2;
+    mcpu.D = 64;
+    mcpu.max_seq = 64;
+    mcpu.n_experts = 8;
+    mcpu.top_k = 2;
+    mcpu.expert_I = 256;
+    mcpu.norm_top_k_prob = false;
+    mcpu.freq_base = 1000000.0f;
+    mcpu.eps = 1e-6f;
+    mcpu.layers.resize(mcpu.n_layers);
+
+    constexpr float kWScale2 = 0.45f;
+    std::vector<TensorEntry> ments;
+    auto madd_q4k = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q4_K;
+      make_q4k_matrix(N, K, seed, e.data, cpu_w, kWScale2);
+      ments.push_back(std::move(e));
+    };
+    auto madd_q80 = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q8_0;
+      make_q80_matrix(N, K, seed, e.data, cpu_w, kWScale2);
+      ments.push_back(std::move(e));
+    };
+    auto madd_vec = [&](const std::string& name, uint32_t N, uint32_t seed, float lo, float hi, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {N}; e.type = mdock::GgmlType::F32;
+      make_f32_vec(N, seed, lo, hi, e.data, cpu_w);
+      ments.push_back(std::move(e));
+    };
+
+    madd_q80("token_embd.weight", mcpu.vocab, mcpu.H, 500, mcpu.tok_embd);
+    madd_vec("output_norm.weight", mcpu.H, 501, 0.85f, 1.15f, mcpu.out_norm);
+    madd_q80("output.weight", mcpu.vocab, mcpu.H, 502, mcpu.lm_head);
+
+    for (uint32_t l = 0; l < mcpu.n_layers; ++l) {
+      auto& lw = mcpu.layers[l];
+      lw.is_moe = true;
+      lw.has_shared_expert = true;
+      lw.shared_I = 256;
+      lw.k_cache.assign(uint64_t(mcpu.n_kv_heads) * mcpu.max_seq * mcpu.D, 0.0f);
+      lw.v_cache.assign(uint64_t(mcpu.n_kv_heads) * mcpu.max_seq * mcpu.D, 0.0f);
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      uint32_t s = 5000u + l * 100u;
+
+      madd_vec(pfx + "attn_norm.weight", mcpu.H, s + 1, 0.85f, 1.15f, lw.attn_norm);
+      madd_q4k(pfx + "attn_q.weight", mcpu.n_heads * mcpu.D, mcpu.H, s + 2, lw.wq);
+      madd_q4k(pfx + "attn_k.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 3, lw.wk);
+      madd_q4k(pfx + "attn_v.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 4, lw.wv);
+      madd_q4k(pfx + "attn_output.weight", mcpu.H, mcpu.n_heads * mcpu.D, s + 5, lw.wo);
+      madd_vec(pfx + "attn_q.bias", mcpu.n_heads * mcpu.D, s + 6, -0.04f, 0.04f, lw.bq);
+      madd_vec(pfx + "attn_k.bias", mcpu.n_kv_heads * mcpu.D, s + 7, -0.04f, 0.04f, lw.bk);
+      madd_vec(pfx + "attn_v.bias", mcpu.n_kv_heads * mcpu.D, s + 8, -0.04f, 0.04f, lw.bv);
+      madd_vec(pfx + "ffn_norm.weight", mcpu.H, s + 9, 0.85f, 1.15f, lw.ffn_norm);
+
+      // Router: F32 on Layer 0, F16 on Layer 1 (verifies non-F32 router conversion path too!)
+      if (l == 0) {
+        TensorEntry er{pfx + "ffn_gate_inp.weight", {mcpu.H, mcpu.n_experts}, mdock::GgmlType::F32, {}, 0};
+        make_f32_vec(mcpu.n_experts * mcpu.H, s + 10, -0.4f, 0.4f, er.data, lw.moe_router);
+        ments.push_back(std::move(er));
+
+        TensorEntry eg{pfx + "ffn_gate_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 11, eg.data, lw.w_gate_exps, kWScale2);
+        ments.push_back(std::move(eg));
+        TensorEntry eu{pfx + "ffn_up_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 31, eu.data, lw.w_up_exps, kWScale2);
+        ments.push_back(std::move(eu));
+        TensorEntry ed{pfx + "ffn_down_exps.weight", {mcpu.expert_I, mcpu.H, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.H, mcpu.expert_I, s + 51, ed.data, lw.w_down_exps, kWScale2);
+        ments.push_back(std::move(ed));
+
+        madd_q4k(pfx + "ffn_gate_shexp.weight", lw.shared_I, mcpu.H, s + 71, lw.w_gate_shexp);
+        madd_q4k(pfx + "ffn_up_shexp.weight", lw.shared_I, mcpu.H, s + 72, lw.w_up_shexp);
+        madd_q4k(pfx + "ffn_down_shexp.weight", mcpu.H, lw.shared_I, s + 73, lw.w_down_shexp);
+      } else {
+        TensorEntry er{pfx + "ffn_gate_inp.weight", {mcpu.H, mcpu.n_experts}, mdock::GgmlType::F16, {}, 0};
+        make_f16_matrix(mcpu.n_experts, mcpu.H, s + 10, -0.4f, 0.4f, er.data, lw.moe_router);
+        ments.push_back(std::move(er));
+
+        TensorEntry eg{pfx + "ffn_gate_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q8_0, {}, 0};
+        make_q80_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 11, eg.data, lw.w_gate_exps, kWScale2);
+        ments.push_back(std::move(eg));
+        TensorEntry eu{pfx + "ffn_up_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q8_0, {}, 0};
+        make_q80_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 31, eu.data, lw.w_up_exps, kWScale2);
+        ments.push_back(std::move(eu));
+        TensorEntry ed{pfx + "ffn_down_exps.weight", {mcpu.expert_I, mcpu.H, mcpu.n_experts}, mdock::GgmlType::Q8_0, {}, 0};
+        make_q80_experts(mcpu.n_experts, mcpu.H, mcpu.expert_I, s + 51, ed.data, lw.w_down_exps, kWScale2);
+        ments.push_back(std::move(ed));
+
+        madd_q80(pfx + "ffn_gate_shexp.weight", lw.shared_I, mcpu.H, s + 71, lw.w_gate_shexp);
+        madd_q80(pfx + "ffn_up_shexp.weight", lw.shared_I, mcpu.H, s + 72, lw.w_up_shexp);
+        madd_q80(pfx + "ffn_down_shexp.weight", mcpu.H, lw.shared_I, s + 73, lw.w_down_shexp);
+      }
+      // Sigmoid gate for shared expert (qwen2moe)
+      madd_vec(pfx + "ffn_gate_inp_shexp.weight", mcpu.H, s + 74, -0.25f, 0.25f, lw.sh_gate_w);
+    }
+
+    {
+      GgufWriter w;
+      w.put<uint32_t>(0x46554747u);
+      w.put<uint32_t>(3u);
+      w.put<uint64_t>(ments.size());
+      w.put<uint64_t>(18u);
+
+      std::vector<std::string> vocab_strs(mcpu.vocab);
+      std::vector<int32_t> tok_types(mcpu.vocab, 1);
+      for (uint32_t i = 0; i < mcpu.vocab; ++i) vocab_strs[i] = "q" + std::to_string(i);
+      vocab_strs[0] = "<|endoftext|>"; tok_types[0] = 3;
+
+      w.kv_str("general.architecture", "qwen2moe");
+      w.kv_str("general.name", "Synthetic-Qwen2MoE-2L-ShExp");
+      w.kv_u32("general.alignment", 32u);
+      w.kv_u32("qwen2moe.block_count", mcpu.n_layers);
+      w.kv_u32("qwen2moe.embedding_length", mcpu.H);
+      w.kv_u32("qwen2moe.attention.head_count", mcpu.n_heads);
+      w.kv_u32("qwen2moe.attention.head_count_kv", mcpu.n_kv_heads);
+      w.kv_u32("qwen2moe.attention.key_length", mcpu.D);
+      w.kv_u32("qwen2moe.context_length", mcpu.max_seq);
+      w.kv_f32("qwen2moe.rope.freq_base", mcpu.freq_base);
+      w.kv_f32("qwen2moe.attention.layer_norm_rms_epsilon", mcpu.eps);
+      w.kv_u32("qwen2moe.expert_count", mcpu.n_experts);
+      w.kv_u32("qwen2moe.expert_used_count", mcpu.top_k);
+      w.kv_u32("qwen2moe.expert_feed_forward_length", mcpu.expert_I);
+      w.kv_str("tokenizer.ggml.model", "gpt2");
+      w.kv_str_array("tokenizer.ggml.tokens", vocab_strs);
+      w.kv_i32_array("tokenizer.ggml.token_type", tok_types);
+      w.kv_u32("tokenizer.ggml.eos_token_id", 0u);
+
+      uint64_t cur_off = 0;
+      for (auto& e : ments) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        e.rel_off = cur_off;
+        cur_off += e.data.size();
+        w.put_str(e.name);
+        w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+        for (uint64_t d : e.dims) w.put<uint64_t>(d);
+        w.put<uint32_t>(static_cast<uint32_t>(e.type));
+        w.put<uint64_t>(e.rel_off);
+      }
+      w.align(32u);
+      const size_t data_base = w.buf.size();
+      for (const auto& e : ments) {
+        while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+        w.put_bytes(e.data.data(), e.data.size());
+      }
+      std::ofstream ofs(moe2_gguf, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+    }
+
+    mdock::NativeLlmEngine eng;
+    mdock::LlmLoadOptions opts;
+    opts.max_seq_len = mcpu.max_seq;
+    std::string err;
+    if (!eng.load(moe2_gguf, opts, err)) {
+      std::fprintf(stderr, "  [FAIL] qwen2moe load failed: %s\n", err.c_str());
+      all_ok = false;
+    } else {
+      const auto& cfg = eng.config();
+      bool meta_ok = (cfg.arch == "qwen2moe" && cfg.expert_count == 8u &&
+                      cfg.expert_used_count == 2u && cfg.expert_inter_size == 256u &&
+                      cfg.shared_inter_size == 256u && !cfg.norm_top_k_prob && cfg.neox_rope);
+
+      // Part 1: CPU vs GPU parity across 6 sequential tokens
+      std::vector<uint32_t> mseq = {9, 31, 64, 111, 175, 222};
+      double worst_abs = 0.0, max_ref = 0.0;
+      int top1_ok = 0;
+      for (uint32_t pos = 0; pos < mseq.size(); ++pos) {
+        auto ref = mcpu.forward(mseq[pos], pos);
+        std::vector<float> gpu_lg;
+        if (!eng.forward_logits(mseq[pos], pos, gpu_lg, err)) {
+          std::fprintf(stderr, "  [FAIL] qwen2moe forward_logits pos=%u: %s\n", pos, err.c_str());
+          all_ok = false;
+          break;
+        }
+        uint32_t cpu_best = 0, gpu_best = 0;
+        for (uint32_t i = 0; i < mcpu.vocab; ++i) {
+          if (ref[i] > ref[cpu_best]) cpu_best = i;
+          if (gpu_lg[i] > gpu_lg[gpu_best]) gpu_best = i;
+          double ae = std::fabs(double(gpu_lg[i]) - double(ref[i]));
+          if (ae > worst_abs) worst_abs = ae;
+          if (std::fabs(double(ref[i])) > max_ref) max_ref = std::fabs(double(ref[i]));
+        }
+        if (cpu_best == gpu_best) ++top1_ok;
+      }
+      bool parity_ok = meta_ok && (top1_ok == int(mseq.size())) && (worst_abs < 5e-3);
+      std::printf("  qwen2moe CPU-vs-GPU (sigmoid shexp, inferred shared_I=%u): top1=%d/%zu | max_ref=%.2f | max_abs=%.2e (<5e-3) | %s\n",
+                  cfg.shared_inter_size, top1_ok, mseq.size(), max_ref, worst_abs, parity_ok ? "PASS" : "FAIL");
+      if (!parity_ok) all_ok = false;
+
+      // Part 2: 4-Slot LRU Prefix Cache A1 -> B1 -> A2 -> B2 Bit-Identical Parity Test!
+      const std::vector<int32_t> sess_A1 = {5, 11, 23, 47, 89};
+      const std::vector<int32_t> sess_B1 = {3, 19, 37, 73, 101, 131};
+      const std::vector<int32_t> sess_A2 = {5, 11, 23, 47, 89, 12, 34, 56};
+      const std::vector<int32_t> sess_B2 = {3, 19, 37, 73, 101, 131, 44, 66};
+      const uint32_t probe_A = 77u;
+      const uint32_t probe_B = 88u;
+
+      mdock::LlmGenerateParams gp1;
+      gp1.max_tokens = 1;
+      gp1.temperature = 0.0f;
+
+      // Cold reference logits for A2 and B2
+      mdock::LlmStats st_cold_a, st_cold_b;
+      std::vector<float> cold_A2_lg, cold_B2_lg;
+      eng.reset_kv_cache();
+      bool ok_ca = eng.generate(sess_A2, gp1, nullptr, st_cold_a, err) &&
+                   eng.forward_logits(probe_A, static_cast<uint32_t>(sess_A2.size()), cold_A2_lg, err);
+      eng.reset_kv_cache();
+      bool ok_cb = eng.generate(sess_B2, gp1, nullptr, st_cold_b, err) &&
+                   eng.forward_logits(probe_B, static_cast<uint32_t>(sess_B2.size()), cold_B2_lg, err);
+
+      // Alternating A1 -> B1 -> A2 -> B2 without reset (A1/B1 decode 4 tokens to verify canonical prompt-boundary slot upgrades)
+      mdock::LlmGenerateParams gp_turn1 = gp1;
+      gp_turn1.max_tokens = 4;
+      eng.reset_kv_cache();
+      mdock::LlmStats st_A1, st_B1, st_A2, st_B2, st_after_reset;
+      std::vector<float> warm_A2_lg, warm_B2_lg;
+      bool ok_seq = eng.generate(sess_A1, gp_turn1, nullptr, st_A1, err) &&
+                    eng.generate(sess_B1, gp_turn1, nullptr, st_B1, err) &&
+                    eng.generate(sess_A2, gp1, nullptr, st_A2, err) &&
+                    eng.forward_logits(probe_A, static_cast<uint32_t>(sess_A2.size()), warm_A2_lg, err) &&
+                    eng.generate(sess_B2, gp1, nullptr, st_B2, err) &&
+                    eng.forward_logits(probe_B, static_cast<uint32_t>(sess_B2.size()), warm_B2_lg, err);
+
+      eng.reset_kv_cache();
+      bool ok_reset = eng.generate(sess_A2, gp1, nullptr, st_after_reset, err);
+
+      float diff_A2 = -1.0f, diff_B2 = -1.0f;
+      if (ok_ca && ok_cb && ok_seq && warm_A2_lg.size() == cold_A2_lg.size() &&
+          warm_B2_lg.size() == cold_B2_lg.size()) {
+        diff_A2 = 0.0f;
+        diff_B2 = 0.0f;
+        for (size_t i = 0; i < cold_A2_lg.size(); ++i) {
+          diff_A2 = std::max(diff_A2, std::fabs(warm_A2_lg[i] - cold_A2_lg[i]));
+          diff_B2 = std::max(diff_B2, std::fabs(warm_B2_lg[i] - cold_B2_lg[i]));
+        }
+      }
+      bool lru_ok = ok_ca && ok_cb && ok_seq && ok_reset &&
+                    st_A1.cached_prefix_tokens == 0u &&
+                    st_B1.cached_prefix_tokens == 0u &&
+                    st_A2.cached_prefix_tokens == sess_A1.size() &&
+                    st_B2.cached_prefix_tokens == sess_B1.size() &&
+                    st_after_reset.cached_prefix_tokens == 0u &&
+                    diff_A2 == 0.0f && diff_B2 == 0.0f;
+      std::printf("  4-Slot LRU A1->B1->A2->B2: cached(A2)=%u/%zu cached(B2)=%u/%zu reset=%u | diff_A2=%.1e diff_B2=%.1e | %s\n",
+                  st_A2.cached_prefix_tokens, sess_A1.size(),
+                  st_B2.cached_prefix_tokens, sess_B1.size(),
+                  st_after_reset.cached_prefix_tokens,
+                  diff_A2, diff_B2, lru_ok ? "PASS" : "FAIL");
+      if (!lru_ok) all_ok = false;
+    }
+    std::remove(moe2_gguf.c_str());
+  }
+
+  // =========================================================================
+  // TEST 7: Real-GGUF MoE Edge Cases (Omitted expert_feed_forward_length + Q5_0/Q4_0 non-256 K + Q6_K)
+  // =========================================================================
+  std::printf("\n=== Test 7: Real-GGUF MoE Edge Cases (Inferred expert_I=160 Q5_0/Q4_0 + Q6_K 3D Experts) ===\n");
+  {
+    // Part A: qwen2moe without qwen2moe.expert_feed_forward_length (feed_forward_length=512 is shared expert,
+    // while blk.*.ffn_gate_exps has expert_I=160 = 5*32 non-256-aligned, with Q5_0/Q4_0 down_exps like Qwen1.5-MoE-A2.7B Q4_K_M!)
+    const std::string edge2_gguf = "/tmp/mako_qwen2moe_q50_edge_test.gguf";
+    CpuTransformer mcpu{};
+    mcpu.vocab = 256;
+    mcpu.n_layers = 2;
+    mcpu.H = 256;
+    mcpu.I = 512;  // feed_forward_length = shared expert dim
+    mcpu.n_heads = 4;
+    mcpu.n_kv_heads = 2;
+    mcpu.D = 64;
+    mcpu.max_seq = 64;
+    mcpu.n_experts = 6;
+    mcpu.top_k = 2;
+    mcpu.expert_I = 160;  // 5 * 32 (not multiple of 256!)
+    mcpu.norm_top_k_prob = false;
+    mcpu.freq_base = 1000000.0f;
+    mcpu.eps = 1e-6f;
+    mcpu.layers.resize(mcpu.n_layers);
+
+    constexpr float kWScaleEdge = 0.4f;
+    std::vector<TensorEntry> ments;
+    auto add_q4k = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q4_K;
+      make_q4k_matrix(N, K, seed, e.data, cpu_w, kWScaleEdge);
+      ments.push_back(std::move(e));
+    };
+    auto add_q6k = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q6_K;
+      make_q6k_matrix(N, K, seed, e.data, cpu_w, kWScaleEdge);
+      ments.push_back(std::move(e));
+    };
+    auto add_q50 = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q5_0;
+      make_q50_matrix(N, K, seed, e.data, cpu_w, kWScaleEdge);
+      ments.push_back(std::move(e));
+    };
+    auto add_q40 = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q4_0;
+      make_q40_matrix(N, K, seed, e.data, cpu_w, kWScaleEdge);
+      ments.push_back(std::move(e));
+    };
+    auto add_vec = [&](const std::string& name, uint32_t N, uint32_t seed, float lo, float hi, std::vector<float>& cpu_w) {
+      TensorEntry e; e.name = name; e.dims = {N}; e.type = mdock::GgmlType::F32;
+      make_f32_vec(N, seed, lo, hi, e.data, cpu_w);
+      ments.push_back(std::move(e));
+    };
+
+    add_q50("token_embd.weight", mcpu.vocab, mcpu.H, 700, mcpu.tok_embd);
+    add_vec("output_norm.weight", mcpu.H, 701, 0.85f, 1.15f, mcpu.out_norm);
+    add_q6k("output.weight", mcpu.vocab, mcpu.H, 702, mcpu.lm_head);
+
+    for (uint32_t l = 0; l < mcpu.n_layers; ++l) {
+      auto& lw = mcpu.layers[l];
+      lw.is_moe = true;
+      lw.has_shared_expert = true;
+      lw.shared_I = 512;
+      lw.k_cache.assign(uint64_t(mcpu.n_kv_heads) * mcpu.max_seq * mcpu.D, 0.0f);
+      lw.v_cache.assign(uint64_t(mcpu.n_kv_heads) * mcpu.max_seq * mcpu.D, 0.0f);
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      uint32_t s = 7000u + l * 100u;
+
+      add_vec(pfx + "attn_norm.weight", mcpu.H, s + 1, 0.85f, 1.15f, lw.attn_norm);
+      if (l == 0) {
+        add_q4k(pfx + "attn_q.weight", mcpu.n_heads * mcpu.D, mcpu.H, s + 2, lw.wq);
+        add_q50(pfx + "attn_k.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 3, lw.wk);
+        add_q6k(pfx + "attn_v.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 4, lw.wv);
+        add_q40(pfx + "attn_output.weight", mcpu.H, mcpu.n_heads * mcpu.D, s + 5, lw.wo);
+      } else {
+        add_q40(pfx + "attn_q.weight", mcpu.n_heads * mcpu.D, mcpu.H, s + 2, lw.wq);
+        add_q4k(pfx + "attn_k.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 3, lw.wk);
+        add_q50(pfx + "attn_v.weight", mcpu.n_kv_heads * mcpu.D, mcpu.H, s + 4, lw.wv);
+        add_q6k(pfx + "attn_output.weight", mcpu.H, mcpu.n_heads * mcpu.D, s + 5, lw.wo);
+      }
+      add_vec(pfx + "ffn_norm.weight", mcpu.H, s + 9, 0.85f, 1.15f, lw.ffn_norm);
+
+      TensorEntry er{pfx + "ffn_gate_inp.weight", {mcpu.H, mcpu.n_experts}, mdock::GgmlType::F32, {}, 0};
+      make_f32_vec(mcpu.n_experts * mcpu.H, s + 10, -0.4f, 0.4f, er.data, lw.moe_router);
+      ments.push_back(std::move(er));
+
+      if (l == 0) {
+        TensorEntry eg{pfx + "ffn_gate_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q4_K, {}, 0};
+        make_q4k_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 11, eg.data, lw.w_gate_exps, kWScaleEdge);
+        ments.push_back(std::move(eg));
+        TensorEntry eu{pfx + "ffn_up_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q6_K, {}, 0};
+        make_q6k_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 31, eu.data, lw.w_up_exps, kWScaleEdge);
+        ments.push_back(std::move(eu));
+        TensorEntry ed{pfx + "ffn_down_exps.weight", {mcpu.expert_I, mcpu.H, mcpu.n_experts}, mdock::GgmlType::Q5_0, {}, 0};
+        make_q50_experts(mcpu.n_experts, mcpu.H, mcpu.expert_I, s + 51, ed.data, lw.w_down_exps, kWScaleEdge);
+        ments.push_back(std::move(ed));
+      } else {
+        TensorEntry eg{pfx + "ffn_gate_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q5_0, {}, 0};
+        make_q50_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 11, eg.data, lw.w_gate_exps, kWScaleEdge);
+        ments.push_back(std::move(eg));
+        TensorEntry eu{pfx + "ffn_up_exps.weight", {mcpu.H, mcpu.expert_I, mcpu.n_experts}, mdock::GgmlType::Q4_0, {}, 0};
+        make_q40_experts(mcpu.n_experts, mcpu.expert_I, mcpu.H, s + 31, eu.data, lw.w_up_exps, kWScaleEdge);
+        ments.push_back(std::move(eu));
+        TensorEntry ed{pfx + "ffn_down_exps.weight", {mcpu.expert_I, mcpu.H, mcpu.n_experts}, mdock::GgmlType::Q4_0, {}, 0};
+        make_q40_experts(mcpu.n_experts, mcpu.H, mcpu.expert_I, s + 51, ed.data, lw.w_down_exps, kWScaleEdge);
+        ments.push_back(std::move(ed));
+      }
+
+      add_q4k(pfx + "ffn_gate_shexp.weight", lw.shared_I, mcpu.H, s + 71, lw.w_gate_shexp);
+      add_q4k(pfx + "ffn_up_shexp.weight", lw.shared_I, mcpu.H, s + 72, lw.w_up_shexp);
+      add_q6k(pfx + "ffn_down_shexp.weight", mcpu.H, lw.shared_I, s + 73, lw.w_down_shexp);
+      add_vec(pfx + "ffn_gate_inp_shexp.weight", mcpu.H, s + 74, -0.25f, 0.25f, lw.sh_gate_w);
+    }
+
+    {
+      GgufWriter w;
+      w.put<uint32_t>(0x46554747u);
+      w.put<uint32_t>(3u);
+      w.put<uint64_t>(ments.size());
+      w.put<uint64_t>(18u);  // Deliberately omits qwen2moe.expert_feed_forward_length!
+
+      std::vector<std::string> vocab_strs(mcpu.vocab);
+      std::vector<int32_t> tok_types(mcpu.vocab, 1);
+      for (uint32_t i = 0; i < mcpu.vocab; ++i) vocab_strs[i] = "e" + std::to_string(i);
+      vocab_strs[0] = "<|endoftext|>"; tok_types[0] = 3;
+
+      w.kv_str("general.architecture", "qwen2moe");
+      w.kv_str("general.name", "Synthetic-Qwen2MoE-Q50-Q40-Q6K-Inferred");
+      w.kv_u32("general.alignment", 32u);
+      w.kv_u32("qwen2moe.block_count", mcpu.n_layers);
+      w.kv_u32("qwen2moe.embedding_length", mcpu.H);
+      w.kv_u32("qwen2moe.feed_forward_length", mcpu.I);  // 512 (shared expert, != expert_I=160)
+      w.kv_u32("qwen2moe.attention.head_count", mcpu.n_heads);
+      w.kv_u32("qwen2moe.attention.head_count_kv", mcpu.n_kv_heads);
+      w.kv_u32("qwen2moe.attention.key_length", mcpu.D);
+      w.kv_u32("qwen2moe.context_length", mcpu.max_seq);
+      w.kv_f32("qwen2moe.rope.freq_base", mcpu.freq_base);
+      w.kv_f32("qwen2moe.attention.layer_norm_rms_epsilon", mcpu.eps);
+      w.kv_u32("qwen2moe.expert_count", mcpu.n_experts);
+      w.kv_u32("qwen2moe.expert_used_count", mcpu.top_k);
+      w.kv_str("tokenizer.ggml.model", "gpt2");
+      w.kv_str_array("tokenizer.ggml.tokens", vocab_strs);
+      w.kv_i32_array("tokenizer.ggml.token_type", tok_types);
+      w.kv_u32("tokenizer.ggml.eos_token_id", 0u);
+
+      uint64_t cur_off = 0;
+      for (auto& e : ments) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        e.rel_off = cur_off;
+        cur_off += e.data.size();
+        w.put_str(e.name);
+        w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+        for (uint64_t d : e.dims) w.put<uint64_t>(d);
+        w.put<uint32_t>(static_cast<uint32_t>(e.type));
+        w.put<uint64_t>(e.rel_off);
+      }
+      w.align(32u);
+      const size_t data_base = w.buf.size();
+      for (const auto& e : ments) {
+        while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+        w.put_bytes(e.data.data(), e.data.size());
+      }
+      std::ofstream ofs(edge2_gguf, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+    }
+
+    mdock::NativeLlmEngine eng;
+    mdock::LlmLoadOptions opts;
+    opts.max_seq_len = mcpu.max_seq;
+    std::string err;
+    if (!eng.load(edge2_gguf, opts, err)) {
+      std::fprintf(stderr, "  [FAIL] edge qwen2moe load failed: %s\n", err.c_str());
+      all_ok = false;
+    } else {
+      const auto& cfg = eng.config();
+      bool meta_ok = (cfg.expert_inter_size == 160u && cfg.shared_inter_size == 512u);
+      std::vector<uint32_t> eseq = {4, 17, 55, 102, 199, 240};
+      double worst_abs = 0.0, max_ref = 0.0;
+      int top1_ok = 0;
+      for (uint32_t pos = 0; pos < eseq.size(); ++pos) {
+        auto ref = mcpu.forward(eseq[pos], pos);
+        std::vector<float> gpu_lg;
+        if (!eng.forward_logits(eseq[pos], pos, gpu_lg, err)) {
+          std::fprintf(stderr, "  [FAIL] edge qwen2moe forward_logits pos=%u: %s\n", pos, err.c_str());
+          all_ok = false;
+          break;
+        }
+        uint32_t cpu_best = 0, gpu_best = 0;
+        for (uint32_t i = 0; i < mcpu.vocab; ++i) {
+          if (ref[i] > ref[cpu_best]) cpu_best = i;
+          if (gpu_lg[i] > gpu_lg[gpu_best]) gpu_best = i;
+          double ae = std::fabs(double(gpu_lg[i]) - double(ref[i]));
+          if (ae > worst_abs) worst_abs = ae;
+          if (std::fabs(double(ref[i])) > max_ref) max_ref = std::fabs(double(ref[i]));
+        }
+        if (cpu_best == gpu_best) ++top1_ok;
+      }
+      bool pass = meta_ok && (top1_ok == int(eseq.size())) && (worst_abs < 5e-3);
+      std::printf("  Edge qwen2moe (inferred expert_I=%u, shared_I=%u, Q5_0/Q4_0/Q6_K): top1=%d/%zu | max_ref=%.2f | max_abs=%.2e (<5e-3) | %s\n",
+                  cfg.expert_inter_size, cfg.shared_inter_size, top1_ok, eseq.size(), max_ref, worst_abs, pass ? "PASS" : "FAIL");
+      if (!pass) all_ok = false;
+    }
+    std::remove(edge2_gguf.c_str());
+  }
+
+  // =========================================================================
+  // TEST 8: Batched MMA32 Prefill (B=32 vs B=1) + Dynamic Flash-MoE Budget vs Full Parity
+  // =========================================================================
+  std::printf("\n=== Test 8: Batched MMA32 Prefill (B=32 vs B=1) & Dynamic Flash-MoE Parity ===\n");
+  {
+    // 8A. Dense Qwen3 4-layer Batched Prefill B=32 vs B=1 parity on 36-token prompt
+    {
+      mdock::NativeLlmEngine eng;
+      mdock::LlmLoadOptions opts;
+      opts.max_seq_len = cpu.max_seq;
+      opts.repack_q4k = true;
+      std::string err;
+      if (!eng.load(tmp_gguf, opts, err)) {
+        std::fprintf(stderr, "  [FAIL] Test 8A load failed: %s\n", err.c_str());
+        all_ok = false;
+      } else {
+        std::vector<int32_t> long_prompt(36);
+        for (uint32_t i = 0; i < 36; ++i) long_prompt[i] = static_cast<int32_t>((i * 17u + 5u) % (cpu.vocab - 1u) + 1u);
+        mdock::LlmGenerateParams gp;
+        gp.max_tokens = 6;
+        gp.temperature = 0.0f;
+
+        setenv("MD_LLM_PREFILL_BATCH", "1", 1);
+        eng.reset_kv_cache();
+        mdock::LlmStats st1;
+        std::vector<int32_t> gen_b1;
+        std::vector<float> lg_b1;
+        bool ok1 = eng.generate(long_prompt, gp, [&](int32_t id, const std::string&) {
+          gen_b1.push_back(id);
+          return true;
+        }, st1, err);
+        eng.reset_kv_cache();
+        mdock::LlmGenerateParams gp0 = gp; gp0.max_tokens = 1;
+        ok1 = ok1 && eng.generate(long_prompt, gp0, nullptr, st1, err) &&
+              eng.forward_logits(19u, static_cast<uint32_t>(long_prompt.size()), lg_b1, err);
+
+        setenv("MD_LLM_PREFILL_BATCH", "32", 1);
+        eng.reset_kv_cache();
+        mdock::LlmStats st32;
+        std::vector<int32_t> gen_b32;
+        std::vector<float> lg_b32;
+        bool ok32 = eng.generate(long_prompt, gp, [&](int32_t id, const std::string&) {
+          gen_b32.push_back(id);
+          return true;
+        }, st32, err);
+        eng.reset_kv_cache();
+        ok32 = ok32 && eng.generate(long_prompt, gp0, nullptr, st32, err) &&
+               eng.forward_logits(19u, static_cast<uint32_t>(long_prompt.size()), lg_b32, err);
+        unsetenv("MD_LLM_PREFILL_BATCH");
+
+        double max_abs = 0.0;
+        if (ok1 && ok32 && lg_b1.size() == lg_b32.size()) {
+          for (size_t i = 0; i < lg_b1.size(); ++i) {
+            max_abs = std::max(max_abs, std::fabs(double(lg_b32[i]) - double(lg_b1[i])));
+          }
+        }
+        bool pass8a = ok1 && ok32 && !gen_b1.empty() && (gen_b1 == gen_b32) && (max_abs < 1e-2);
+        std::printf("  8A Dense Qwen3 B=32 vs B=1 (36 tok): seq_match=%s | max_abs=%.2e (<1e-2) | %s\n",
+                    (gen_b1 == gen_b32) ? "EXACT" : "DIFF", max_abs, pass8a ? "PASS" : "FAIL");
+        if (!pass8a) all_ok = false;
+      }
+    }
+
+    // 8B. 4-Layer 16-Expert qwen3moe: Batched B=32 vs B=1 AND Dynamic Flash-MoE ("budget") vs "full" Parity
+    {
+      const std::string dyn_gguf = "/tmp/mako_flash_moe_parity_test.gguf";
+      const uint32_t V = 256, L = 4, H = 256, E = 16, K_used = 2, EI = 256, NH = 4, NKV = 2, D = 64, MS = 128;
+      constexpr float kS = 0.35f;
+      std::vector<TensorEntry> ments;
+      std::vector<float> dummy_cpu;
+      std::vector<std::vector<float>> dummy_ecpu;
+      auto add_q4k = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed) {
+        TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q4_K;
+        make_q4k_matrix(N, K, seed, e.data, dummy_cpu, kS);
+        ments.push_back(std::move(e));
+      };
+      auto add_q80 = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed) {
+        TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q8_0;
+        make_q80_matrix(N, K, seed, e.data, dummy_cpu, kS);
+        ments.push_back(std::move(e));
+      };
+      auto add_vec = [&](const std::string& name, uint32_t N, uint32_t seed, float lo, float hi) {
+        TensorEntry e; e.name = name; e.dims = {N}; e.type = mdock::GgmlType::F32;
+        make_f32_vec(N, seed, lo, hi, e.data, dummy_cpu);
+        ments.push_back(std::move(e));
+      };
+
+      add_q80("token_embd.weight", V, H, 800);
+      add_vec("output_norm.weight", H, 801, 0.85f, 1.15f);
+      add_q80("output.weight", V, H, 802);
+
+      for (uint32_t l = 0; l < L; ++l) {
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        uint32_t s = 8000u + l * 100u;
+        add_vec(pfx + "attn_norm.weight", H, s + 1, 0.85f, 1.15f);
+        add_q4k(pfx + "attn_q.weight", NH * D, H, s + 2);
+        add_q4k(pfx + "attn_k.weight", NKV * D, H, s + 3);
+        add_q4k(pfx + "attn_v.weight", NKV * D, H, s + 4);
+        add_q4k(pfx + "attn_output.weight", H, NH * D, s + 5);
+        add_vec(pfx + "attn_q_norm.weight", D, s + 6, 0.85f, 1.15f);
+        add_vec(pfx + "attn_k_norm.weight", D, s + 7, 0.85f, 1.15f);
+        add_vec(pfx + "ffn_norm.weight", H, s + 8, 0.85f, 1.15f);
+        {
+          TensorEntry er{pfx + "ffn_gate_inp.weight", {H, E}, mdock::GgmlType::F32, {}, 0};
+          make_f32_vec(E * H, s + 9, -0.4f, 0.4f, er.data, dummy_cpu);
+          ments.push_back(std::move(er));
+        }
+        {
+          TensorEntry eg{pfx + "ffn_gate_exps.weight", {H, EI, E}, mdock::GgmlType::Q4_K, {}, 0};
+          make_q4k_experts(E, EI, H, s + 10, eg.data, dummy_ecpu, kS);
+          ments.push_back(std::move(eg));
+          TensorEntry eu{pfx + "ffn_up_exps.weight", {H, EI, E}, mdock::GgmlType::Q4_K, {}, 0};
+          make_q4k_experts(E, EI, H, s + 30, eu.data, dummy_ecpu, kS);
+          ments.push_back(std::move(eu));
+          TensorEntry ed{pfx + "ffn_down_exps.weight", {EI, H, E}, mdock::GgmlType::Q4_K, {}, 0};
+          make_q4k_experts(E, H, EI, s + 50, ed.data, dummy_ecpu, kS);
+          ments.push_back(std::move(ed));
+        }
+      }
+
+      {
+        GgufWriter w;
+        w.put<uint32_t>(0x46554747u);
+        w.put<uint32_t>(3u);
+        w.put<uint64_t>(ments.size());
+        w.put<uint64_t>(19u);
+        std::vector<std::string> vs(V);
+        std::vector<int32_t> tt(V, 1);
+        for (uint32_t i = 0; i < V; ++i) vs[i] = "x" + std::to_string(i);
+        vs[0] = "<|endoftext|>"; tt[0] = 3;
+        w.kv_str("general.architecture", "qwen3moe");
+        w.kv_str("general.name", "Synthetic-Qwen3MoE-FlashMoE-4L");
+        w.kv_u32("general.alignment", 32u);
+        w.kv_u32("qwen3moe.block_count", L);
+        w.kv_u32("qwen3moe.embedding_length", H);
+        w.kv_u32("qwen3moe.attention.head_count", NH);
+        w.kv_u32("qwen3moe.attention.head_count_kv", NKV);
+        w.kv_u32("qwen3moe.attention.key_length", D);
+        w.kv_u32("qwen3moe.context_length", MS);
+        w.kv_f32("qwen3moe.rope.freq_base", 1000000.0f);
+        w.kv_f32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        w.kv_u32("qwen3moe.expert_count", E);
+        w.kv_u32("qwen3moe.expert_used_count", K_used);
+        w.kv_u32("qwen3moe.expert_feed_forward_length", EI);
+        w.kv_bool("qwen3moe.norm_top_k_prob", true);
+        w.kv_str("tokenizer.ggml.model", "gpt2");
+        w.kv_str_array("tokenizer.ggml.tokens", vs);
+        w.kv_i32_array("tokenizer.ggml.token_type", tt);
+        w.kv_u32("tokenizer.ggml.eos_token_id", 0u);
+        uint64_t cur_off = 0;
+        for (auto& e : ments) {
+          cur_off = (cur_off + 31ULL) & ~31ULL;
+          e.rel_off = cur_off;
+          cur_off += e.data.size();
+          w.put_str(e.name);
+          w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+          for (uint64_t d : e.dims) w.put<uint64_t>(d);
+          w.put<uint32_t>(static_cast<uint32_t>(e.type));
+          w.put<uint64_t>(e.rel_off);
+        }
+        w.align(32u);
+        const size_t data_base = w.buf.size();
+        for (const auto& e : ments) {
+          while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+          w.put_bytes(e.data.data(), e.data.size());
+        }
+        std::ofstream ofs(dyn_gguf, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+      }
+
+      // Inspect exact layout to compute tight 24-slot budget (out of 4*16=64 logical experts -> guarantees evictions + misses!)
+      mdock::GgufFile dg;
+      mdock::ExpertLayout dlay;
+      std::string err;
+      bool insp_ok = dg.open(dyn_gguf, err) && mdock::inspect_general_moe_expert_layout(dg, &dlay, &err);
+      const uint64_t kv_bytes = uint64_t(L) * 2u * uint64_t(NKV) * MS * D * 2u;
+      const uint64_t tight_budget = dlay.dense_gpu_bytes + kv_bytes + 24ull * dlay.buckets[0].total_exp_bytes;
+
+      mdock::NativeLlmEngine eng_full, eng_dyn;
+      mdock::LlmLoadOptions opt_full, opt_dyn;
+      opt_full.max_seq_len = MS;
+      opt_full.memory_mode = "full";
+      opt_dyn.max_seq_len = MS;
+      opt_dyn.memory_mode = "budget";
+      opt_dyn.memory_budget_bytes = tight_budget;
+
+      setenv("MAKO_L2_CACHE", "0", 1);
+      bool load_ok = insp_ok && eng_full.load(dyn_gguf, opt_full, err) && eng_dyn.load(dyn_gguf, opt_dyn, err);
+      if (!load_ok) {
+        std::fprintf(stderr, "  [FAIL] Test 8B load failed: %s\n", err.c_str());
+        all_ok = false;
+      } else {
+        std::vector<int32_t> mprompt(36);
+        for (uint32_t i = 0; i < 36; ++i) mprompt[i] = static_cast<int32_t>((i * 11u + 3u) % (V - 1u) + 1u);
+        mdock::LlmGenerateParams gp;
+        gp.max_tokens = 6;
+        gp.temperature = 0.0f;
+        mdock::LlmGenerateParams gp1 = gp; gp1.max_tokens = 1;
+
+        auto run_case = [&](mdock::NativeLlmEngine& eng, const char* batch_str,
+                            std::vector<int32_t>& gen_out, std::vector<float>& lg_out) -> bool {
+          setenv("MD_LLM_PREFILL_BATCH", batch_str, 1);
+          eng.reset_kv_cache();
+          mdock::LlmStats st;
+          gen_out.clear();
+          bool ok = eng.generate(mprompt, gp, [&](int32_t id, const std::string&) {
+            gen_out.push_back(id);
+            return true;
+          }, st, err);
+          eng.reset_kv_cache();
+          ok = ok && eng.generate(mprompt, gp1, nullptr, st, err) &&
+               eng.forward_logits(31u, static_cast<uint32_t>(mprompt.size()), lg_out, err);
+          return ok;
+        };
+
+        std::vector<int32_t> g_full_b1, g_full_b32, g_dyn_b1, g_dyn_b32;
+        std::vector<float> l_full_b1, l_full_b32, l_dyn_b1, l_dyn_b32;
+        bool rok = run_case(eng_full, "1", g_full_b1, l_full_b1) &&
+                   run_case(eng_full, "32", g_full_b32, l_full_b32) &&
+                   run_case(eng_dyn, "1", g_dyn_b1, l_dyn_b1) &&
+                   run_case(eng_dyn, "32", g_dyn_b32, l_dyn_b32);
+        unsetenv("MD_LLM_PREFILL_BATCH");
+
+        auto diff_vec = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+          double m = 0.0;
+          for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+            m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+          return m;
+        };
+        const double diff_b32_vs_b1 = diff_vec(l_full_b32, l_full_b1);
+        const double diff_dyn_b1    = diff_vec(l_dyn_b1, l_full_b1);
+        const double diff_dyn_b32   = diff_vec(l_dyn_b32, l_full_b32);
+        auto cst = eng_dyn.expert_cache_stats();
+        uint32_t trimmed = eng_dyn.trim_expert_cache(0.75);
+        std::vector<int32_t> g_dyn_after_trim;
+        std::vector<float> l_dyn_after_trim;
+        rok = rok && run_case(eng_dyn, "32", g_dyn_after_trim, l_dyn_after_trim);
+        unsetenv("MD_LLM_PREFILL_BATCH");
+
+        bool pass8b = rok && !eng_full.is_flash_moe_active() && eng_dyn.is_flash_moe_active() &&
+                      cst.active && cst.expert_hits > 0 && cst.expert_misses > 0 && cst.layer_traps > 0 &&
+                      (g_full_b32 == g_full_b1) && (g_dyn_b1 == g_full_b1) &&
+                      (g_dyn_b32 == g_full_b32) && (g_dyn_after_trim == g_full_b32) &&
+                      (diff_b32_vs_b1 < 1e-2) && (diff_dyn_b1 < 1e-3) && (diff_dyn_b32 < 1e-3);
+        std::printf("  8B MoE B=32 vs B=1: max_abs=%.2e (<1e-2) | Flash-MoE budget vs full: b1=%.2e b32=%.2e (<1e-3) | hits=%llu misses=%llu traps=%llu trim_slots=%u | %s\n",
+                    diff_b32_vs_b1, diff_dyn_b1, diff_dyn_b32,
+                    static_cast<unsigned long long>(cst.expert_hits),
+                    static_cast<unsigned long long>(cst.expert_misses),
+                    static_cast<unsigned long long>(cst.layer_traps),
+                    trimmed, pass8b ? "PASS" : "FAIL");
+        if (!pass8b) all_ok = false;
+      }
+      unsetenv("MAKO_L2_CACHE");
+      std::remove(dyn_gguf.c_str());
+    }
+  }
+
+  // =========================================================================
+  // TEST 9: NativeEmbedEngine (Synthetic BERT CLS & MEAN + Real bge-m3) & NativeLlmEngine::embed()
+  // =========================================================================
+  std::printf("\n=== Test 9: NativeEmbedEngine (BERT CLS/MEAN + SPM Unigram + Real bge-m3) & LLM embed() ===\n");
+  {
+    // 9A. Synthetic 2-Layer BERT CPU-vs-GPU Parity (CLS and MEAN pooling + SPM Unigram tokenizer)
+    auto run_synthetic_bert = [&](uint32_t pool_type, const char* label) -> bool {
+      const std::string bert_gguf = std::string("/tmp/mako_syn_bert_") + label + ".gguf";
+      const uint32_t V = 16, L = 2, H = 128, I = 256, NH = 4, D = 32, MAX_CTX = 640;
+      const float eps = 1e-5f;
+
+      std::vector<TensorEntry> bents;
+      std::vector<float> tok_emb, pos_emb, tok_typ, en_w, en_b;
+      struct BertCpuL {
+        std::vector<float> wq, bq, wk, bk, wv, bv, wo, bo, an_w, an_b, wup, bup, wdn, bdn, fn_w, fn_b;
+      };
+      std::vector<BertCpuL> blayers(L);
+
+      auto add_f16 = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+        TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::F16;
+        make_f16_matrix(N, K, seed, -0.12f, 0.12f, e.data, cpu_w);
+        bents.push_back(std::move(e));
+      };
+      auto add_f32_mat = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed, std::vector<float>& cpu_w) {
+        TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::F32;
+        make_f32_vec(N * K, seed, -0.1f, 0.1f, e.data, cpu_w);
+        bents.push_back(std::move(e));
+      };
+      auto add_vec = [&](const std::string& name, uint32_t N, uint32_t seed, float lo, float hi, std::vector<float>& cpu_w) {
+        TensorEntry e; e.name = name; e.dims = {N}; e.type = mdock::GgmlType::F32;
+        make_f32_vec(N, seed, lo, hi, e.data, cpu_w);
+        bents.push_back(std::move(e));
+      };
+
+      add_f16("token_embd.weight", V, H, 900, tok_emb);
+      add_f32_mat("position_embd.weight", MAX_CTX, H, 901, pos_emb);
+      add_vec("token_types.weight", H, 902, -0.05f, 0.05f, tok_typ);
+      add_vec("token_embd_norm.weight", H, 903, 0.85f, 1.15f, en_w);
+      add_vec("token_embd_norm.bias", H, 904, -0.05f, 0.05f, en_b);
+
+      for (uint32_t l = 0; l < L; ++l) {
+        auto& bl = blayers[l];
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        uint32_t s = 9100u + l * 100u;
+        add_f16(pfx + "attn_q.weight", H, H, s + 1, bl.wq);
+        add_vec(pfx + "attn_q.bias", H, s + 2, -0.05f, 0.05f, bl.bq);
+        add_f16(pfx + "attn_k.weight", H, H, s + 3, bl.wk);
+        add_vec(pfx + "attn_k.bias", H, s + 4, -0.05f, 0.05f, bl.bk);
+        add_f16(pfx + "attn_v.weight", H, H, s + 5, bl.wv);
+        add_vec(pfx + "attn_v.bias", H, s + 6, -0.05f, 0.05f, bl.bv);
+        add_f16(pfx + "attn_output.weight", H, H, s + 7, bl.wo);
+        add_vec(pfx + "attn_output.bias", H, s + 8, -0.05f, 0.05f, bl.bo);
+        add_vec(pfx + "attn_output_norm.weight", H, s + 9, 0.85f, 1.15f, bl.an_w);
+        add_vec(pfx + "attn_output_norm.bias", H, s + 10, -0.05f, 0.05f, bl.an_b);
+        add_f16(pfx + "ffn_up.weight", I, H, s + 11, bl.wup);
+        add_vec(pfx + "ffn_up.bias", I, s + 12, -0.05f, 0.05f, bl.bup);
+        add_f16(pfx + "ffn_down.weight", H, I, s + 13, bl.wdn);
+        add_vec(pfx + "ffn_down.bias", H, s + 14, -0.05f, 0.05f, bl.bdn);
+        add_vec(pfx + "layer_output_norm.weight", H, s + 15, 0.85f, 1.15f, bl.fn_w);
+        add_vec(pfx + "layer_output_norm.bias", H, s + 16, -0.05f, 0.05f, bl.fn_b);
+      }
+
+      std::vector<std::string> vocab = {
+          "<s>", "<pad>", "</s>", "<unk>",
+          "\xE2\x96\x81hello", "\xE2\x96\x81world", "\xE2\x96\x81", "h",
+          "e", "l", "o", "w", "r", "d", "!", ","
+      };
+      std::vector<float> scores = {
+          0.0f, 0.0f, 0.0f, 0.0f,
+          -1.0f, -1.2f, -3.5f, -5.0f,
+          -5.0f, -5.0f, -5.0f, -5.0f, -5.0f, -5.0f, -2.0f, -2.0f
+      };
+      std::vector<int32_t> ttypes(V, 1);
+      ttypes[0] = 3; ttypes[1] = 3; ttypes[2] = 3; ttypes[3] = 2;
+
+      {
+        GgufWriter w;
+        w.put<uint32_t>(0x46554747u);
+        w.put<uint32_t>(3u);
+        w.put<uint64_t>(bents.size());
+        w.put<uint64_t>(22u);
+        w.kv_str("general.architecture", "bert");
+        w.kv_str("general.name", "Synthetic-BERT-2L");
+        w.kv_u32("general.alignment", 32u);
+        w.kv_u32("bert.block_count", L);
+        w.kv_u32("bert.embedding_length", H);
+        w.kv_u32("bert.feed_forward_length", I);
+        w.kv_u32("bert.attention.head_count", NH);
+        w.kv_u32("bert.context_length", MAX_CTX);
+        w.kv_f32("bert.attention.layer_norm_epsilon", eps);
+        w.kv_bool("bert.attention.causal", false);
+        w.kv_u32("bert.pooling_type", pool_type);
+        w.kv_str("tokenizer.ggml.model", "t5");
+        w.kv_str_array("tokenizer.ggml.tokens", vocab);
+        w.kv_f32_array("tokenizer.ggml.scores", scores);
+        w.kv_i32_array("tokenizer.ggml.token_type", ttypes);
+        w.kv_bool("tokenizer.ggml.add_space_prefix", true);
+        w.kv_bool("tokenizer.ggml.remove_extra_whitespaces", true);
+        w.kv_bool("tokenizer.ggml.add_bos_token", true);
+        w.kv_bool("tokenizer.ggml.add_eos_token", true);
+        w.kv_u32("tokenizer.ggml.bos_token_id", 0u);
+        w.kv_u32("tokenizer.ggml.eos_token_id", 2u);
+        w.kv_u32("tokenizer.ggml.unknown_token_id", 3u);
+        uint64_t cur_off = 0;
+        for (auto& e : bents) {
+          cur_off = (cur_off + 31ULL) & ~31ULL;
+          e.rel_off = cur_off;
+          cur_off += e.data.size();
+          w.put_str(e.name);
+          w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+          for (uint64_t d : e.dims) w.put<uint64_t>(d);
+          w.put<uint32_t>(static_cast<uint32_t>(e.type));
+          w.put<uint64_t>(e.rel_off);
+        }
+        w.align(32u);
+        const size_t data_base = w.buf.size();
+        for (const auto& e : bents) {
+          while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+          w.put_bytes(e.data.data(), e.data.size());
+        }
+        std::ofstream ofs(bert_gguf, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+      }
+
+      // Independent pure-CPU FP32 BERT forward on tokens [0, 4, 15, 5, 14, 2] ("  hello,   world! ")
+      const std::vector<int32_t> expected_toks = {0, 4, 15, 5, 14, 2};
+      const uint32_t S = static_cast<uint32_t>(expected_toks.size());
+      auto ln = [&](std::vector<float>& row, const std::vector<float>& g, const std::vector<float>& b) {
+        double mean = 0.0;
+        for (uint32_t d = 0; d < H; ++d) mean += row[d];
+        mean /= H;
+        double var = 0.0;
+        for (uint32_t d = 0; d < H; ++d) { double diff = row[d] - mean; var += diff * diff; }
+        double inv = 1.0 / std::sqrt(var / H + eps);
+        for (uint32_t d = 0; d < H; ++d) row[d] = float((row[d] - mean) * inv * g[d] + b[d]);
+      };
+      std::vector<std::vector<float>> X(S, std::vector<float>(H));
+      for (uint32_t t = 0; t < S; ++t) {
+        for (uint32_t d = 0; d < H; ++d) {
+          X[t][d] = tok_emb[uint64_t(expected_toks[t]) * H + d] + pos_emb[uint64_t(t) * H + d] + tok_typ[d];
+        }
+        ln(X[t], en_w, en_b);
+      }
+      for (uint32_t l = 0; l < L; ++l) {
+        const auto& bl = blayers[l];
+        std::vector<std::vector<float>> Q(S), K(S), Vm(S), AO(S, std::vector<float>(H, 0.0f));
+        for (uint32_t t = 0; t < S; ++t) {
+          CpuTransformer::matvec(bl.wq, H, H, X[t], &bl.bq, false, Q[t]);
+          CpuTransformer::matvec(bl.wk, H, H, X[t], &bl.bk, false, K[t]);
+          CpuTransformer::matvec(bl.wv, H, H, X[t], &bl.bv, false, Vm[t]);
+        }
+        const float sc = 1.0f / std::sqrt(float(D));
+        for (uint32_t h = 0; h < NH; ++h) {
+          for (uint32_t qt = 0; qt < S; ++qt) {
+            std::vector<float> scr(S);
+            float mx = -1e30f;
+            for (uint32_t kt = 0; kt < S; ++kt) {
+              float dot = 0.0f;
+              for (uint32_t d = 0; d < D; ++d) dot += Q[qt][h * D + d] * K[kt][h * D + d];
+              scr[kt] = dot * sc;
+              mx = std::max(mx, scr[kt]);
+            }
+            float se = 0.0f;
+            for (uint32_t kt = 0; kt < S; ++kt) {
+              float w = std::exp(scr[kt] - mx);
+              se += w;
+              for (uint32_t d = 0; d < D; ++d) AO[qt][h * D + d] += w * Vm[kt][h * D + d];
+            }
+            for (uint32_t d = 0; d < D; ++d) AO[qt][h * D + d] /= se;
+          }
+        }
+        for (uint32_t t = 0; t < S; ++t) {
+          std::vector<float> proj;
+          CpuTransformer::matvec(bl.wo, H, H, AO[t], &bl.bo, false, proj);
+          for (uint32_t d = 0; d < H; ++d) X[t][d] += proj[d];
+          ln(X[t], bl.an_w, bl.an_b);
+
+          std::vector<float> up, dn;
+          CpuTransformer::matvec(bl.wup, I, H, X[t], &bl.bup, false, up);
+          for (uint32_t i = 0; i < I; ++i) up[i] = 0.5f * up[i] * (1.0f + std::erff(up[i] * 0.7071067811865475f));
+          CpuTransformer::matvec(bl.wdn, H, I, up, &bl.bdn, false, dn);
+          for (uint32_t d = 0; d < H; ++d) X[t][d] += dn[d];
+          ln(X[t], bl.fn_w, bl.fn_b);
+        }
+      }
+      std::vector<float> ref(H, 0.0f);
+      if (pool_type == 1u) {
+        for (uint32_t t = 0; t < S; ++t)
+          for (uint32_t d = 0; d < H; ++d) ref[d] += X[t][d] / float(S);
+      } else {
+        ref = X[0];
+      }
+      double r_ss = 0.0;
+      for (float v : ref) r_ss += double(v) * double(v);
+      float r_inv = 1.0f / float(std::max(std::sqrt(r_ss), 1e-12));
+      for (float& v : ref) v *= r_inv;
+
+      mdock::GgufFile bg;
+      mdock::NativeEmbedEngine eeng;
+      std::string err;
+      bool ok = bg.open(bert_gguf, err) && eeng.load(bg, &err);
+      auto res = ok ? eeng.embed("  hello,   world!  ", true) : mdock::EmbedResult{};
+      double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+      if (res.ok() && res.embedding.size() == H) {
+        for (uint32_t d = 0; d < H; ++d) {
+          dot += double(res.embedding[d]) * double(ref[d]);
+          na += double(res.embedding[d]) * double(res.embedding[d]);
+          nb += double(ref[d]) * double(ref[d]);
+          max_abs = std::max(max_abs, std::fabs(double(res.embedding[d]) - double(ref[d])));
+        }
+      }
+      double cos_sim = (na > 0 && nb > 0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+      double l2 = std::sqrt(na);
+      bool pass = ok && res.ok() && res.prompt_tokens == int32_t(S) &&
+                  cos_sim >= 0.9999 && max_abs < 1e-3 && std::fabs(l2 - 1.0) < 1e-4;
+      std::printf("  9A Synthetic BERT (%s): tok=%d/%u | cos=%.6f | max_abs=%.2e | L2=%.5f | %s\n",
+                  label, res.prompt_tokens, S, cos_sim, max_abs, l2, pass ? "PASS" : "FAIL");
+      if (pass && pool_type == 2u) {
+        // Long-sequence S=640 determinism + CPU parity regression guard (catches multi-TG WAR races)
+        std::vector<int32_t> long_toks(MAX_CTX);
+        long_toks[0] = 0;
+        for (uint32_t t = 1; t + 1 < MAX_CTX; ++t) long_toks[t] = static_cast<int32_t>(4 + (t % 12));
+        long_toks[MAX_CTX - 1] = 2;
+        auto run_cpu_bert = [&](const std::vector<int32_t>& seq) {
+          const uint32_t SL = static_cast<uint32_t>(seq.size());
+          std::vector<std::vector<float>> XL(SL, std::vector<float>(H));
+          for (uint32_t t = 0; t < SL; ++t) {
+            for (uint32_t d = 0; d < H; ++d) {
+              XL[t][d] = tok_emb[uint64_t(seq[t]) * H + d] + pos_emb[uint64_t(t) * H + d] + tok_typ[d];
+            }
+            ln(XL[t], en_w, en_b);
+          }
+          for (uint32_t l = 0; l < L; ++l) {
+            const auto& bl = blayers[l];
+            std::vector<std::vector<float>> QL(SL), KL(SL), VL(SL), AOL(SL, std::vector<float>(H, 0.0f));
+            for (uint32_t t = 0; t < SL; ++t) {
+              CpuTransformer::matvec(bl.wq, H, H, XL[t], &bl.bq, false, QL[t]);
+              CpuTransformer::matvec(bl.wk, H, H, XL[t], &bl.bk, false, KL[t]);
+              CpuTransformer::matvec(bl.wv, H, H, XL[t], &bl.bv, false, VL[t]);
+            }
+            const float sc = 1.0f / std::sqrt(float(D));
+            for (uint32_t h = 0; h < NH; ++h) {
+              for (uint32_t qt = 0; qt < SL; ++qt) {
+                std::vector<float> scr(SL);
+                float mx = -1e30f;
+                for (uint32_t kt = 0; kt < SL; ++kt) {
+                  float dp = 0.0f;
+                  for (uint32_t d = 0; d < D; ++d) dp += QL[qt][h * D + d] * KL[kt][h * D + d];
+                  scr[kt] = dp * sc;
+                  mx = std::max(mx, scr[kt]);
+                }
+                float se = 0.0f;
+                for (uint32_t kt = 0; kt < SL; ++kt) {
+                  float w = std::exp(scr[kt] - mx);
+                  se += w;
+                  for (uint32_t d = 0; d < D; ++d) AOL[qt][h * D + d] += w * VL[kt][h * D + d];
+                }
+                for (uint32_t d = 0; d < D; ++d) AOL[qt][h * D + d] /= se;
+              }
+            }
+            for (uint32_t t = 0; t < SL; ++t) {
+              std::vector<float> proj, up, dn;
+              CpuTransformer::matvec(bl.wo, H, H, AOL[t], &bl.bo, false, proj);
+              for (uint32_t d = 0; d < H; ++d) XL[t][d] += proj[d];
+              ln(XL[t], bl.an_w, bl.an_b);
+              CpuTransformer::matvec(bl.wup, I, H, XL[t], &bl.bup, false, up);
+              for (uint32_t i = 0; i < I; ++i) up[i] = 0.5f * up[i] * (1.0f + std::erff(up[i] * 0.7071067811865475f));
+              CpuTransformer::matvec(bl.wdn, H, I, up, &bl.bdn, false, dn);
+              for (uint32_t d = 0; d < H; ++d) XL[t][d] += dn[d];
+              ln(XL[t], bl.fn_w, bl.fn_b);
+            }
+          }
+          std::vector<float> out = XL[0];
+          double ss = 0.0;
+          for (float v : out) ss += double(v) * double(v);
+          float inv = 1.0f / float(std::max(std::sqrt(ss), 1e-12));
+          for (float& v : out) v *= inv;
+          return out;
+        };
+        auto ref_long = run_cpu_bert(long_toks);
+        auto r0 = eeng.embed_tokens(long_toks, true);
+        auto r1 = eeng.embed_tokens(long_toks, true);
+        auto r2 = eeng.embed_tokens(long_toks, true);
+        double det_diff = 0.0, d_dot = 0.0, d_na = 0.0, d_nb = 0.0;
+        bool long_ok = r0.ok() && r1.ok() && r2.ok() && r0.embedding.size() == H;
+        if (long_ok) {
+          for (uint32_t d = 0; d < H; ++d) {
+            det_diff = std::max(det_diff, std::fabs(double(r0.embedding[d]) - double(r1.embedding[d])));
+            det_diff = std::max(det_diff, std::fabs(double(r0.embedding[d]) - double(r2.embedding[d])));
+            d_dot += double(r0.embedding[d]) * double(ref_long[d]);
+            d_na += double(r0.embedding[d]) * double(r0.embedding[d]);
+            d_nb += double(ref_long[d]) * double(ref_long[d]);
+          }
+        }
+        double long_cos = (d_na > 0 && d_nb > 0) ? (d_dot / (std::sqrt(d_na) * std::sqrt(d_nb))) : 0.0;
+        bool long_pass = long_ok && det_diff == 0.0 && long_cos >= 0.99999;
+        std::printf("  9A Synthetic BERT (CLS S=640 x3): det_diff=%.1e | cos=%.6f | %s\n",
+                    det_diff, long_cos, long_pass ? "PASS" : "FAIL");
+        if (!long_pass) pass = false;
+      }
+      std::remove(bert_gguf.c_str());
+      return pass;
+    };
+    if (!run_synthetic_bert(2u, "CLS")) all_ok = false;
+    if (!run_synthetic_bert(1u, "MEAN")) all_ok = false;
+
+    // 9B. NativeLlmEngine::embed() test on synthetic Qwen3 model with real GPT-2 byte vocab + CPU reference parity
+    {
+      const std::string emb_llm_gguf = "/tmp/mako_syn_llm_embed.gguf";
+      const uint32_t V = 257, L = 2, H = 256, I = 512, NH = 4, NKV = 2, D = 64, MS = 64;
+      std::vector<TensorEntry> lents;
+      std::vector<float> dummy;
+      auto ladd_q4k = [&](const std::string& name, uint32_t N, uint32_t K, uint32_t seed) {
+        TensorEntry e; e.name = name; e.dims = {K, N}; e.type = mdock::GgmlType::Q4_K;
+        make_q4k_matrix(N, K, seed, e.data, dummy, 0.35f);
+        lents.push_back(std::move(e));
+      };
+      auto ladd_vec = [&](const std::string& name, uint32_t N, uint32_t seed, float lo, float hi) {
+        TensorEntry e; e.name = name; e.dims = {N}; e.type = mdock::GgmlType::F32;
+        make_f32_vec(N, seed, lo, hi, e.data, dummy);
+        lents.push_back(std::move(e));
+      };
+      ladd_q4k("token_embd.weight", V, H, 950);
+      ladd_vec("output_norm.weight", H, 951, 0.85f, 1.15f);
+      ladd_q4k("output.weight", V, H, 952);
+      for (uint32_t l = 0; l < L; ++l) {
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        uint32_t s = 9600u + l * 40u;
+        ladd_vec(pfx + "attn_norm.weight", H, s + 1, 0.85f, 1.15f);
+        ladd_q4k(pfx + "attn_q.weight", NH * D, H, s + 2);
+        ladd_q4k(pfx + "attn_k.weight", NKV * D, H, s + 3);
+        ladd_q4k(pfx + "attn_v.weight", NKV * D, H, s + 4);
+        ladd_q4k(pfx + "attn_output.weight", H, NH * D, s + 5);
+        ladd_vec(pfx + "ffn_norm.weight", H, s + 6, 0.85f, 1.15f);
+        ladd_q4k(pfx + "ffn_gate.weight", I, H, s + 7);
+        ladd_q4k(pfx + "ffn_up.weight", I, H, s + 8);
+        ladd_q4k(pfx + "ffn_down.weight", H, I, s + 9);
+      }
+      // Build full 256-byte GPT-2 vocab + <|endoftext|> so any UTF-8 text encodes cleanly
+      std::vector<std::string> bvocab;
+      std::vector<int32_t> btypes;
+      bool printable[256] = {};
+      for (int b = 33; b <= 126; ++b) printable[b] = true;
+      for (int b = 161; b <= 172; ++b) printable[b] = true;
+      for (int b = 174; b <= 255; ++b) printable[b] = true;
+      uint32_t extra = 256;
+      for (int b = 0; b < 256; ++b) {
+        uint32_t cp = printable[b] ? uint32_t(b) : extra++;
+        std::string s;
+        if (cp < 0x80) s.push_back(static_cast<char>(cp));
+        else {
+          s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+          s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        bvocab.push_back(s);
+        btypes.push_back(1);
+      }
+      bvocab.push_back("<|endoftext|>");
+      btypes.push_back(3);
+
+      {
+        GgufWriter w;
+        w.put<uint32_t>(0x46554747u);
+        w.put<uint32_t>(3u);
+        w.put<uint64_t>(lents.size());
+        w.put<uint64_t>(16u);
+        w.kv_str("general.architecture", "qwen3");
+        w.kv_str("general.name", "Synthetic-Qwen3-Embed");
+        w.kv_u32("general.alignment", 32u);
+        w.kv_u32("qwen3.block_count", L);
+        w.kv_u32("qwen3.embedding_length", H);
+        w.kv_u32("qwen3.feed_forward_length", I);
+        w.kv_u32("qwen3.attention.head_count", NH);
+        w.kv_u32("qwen3.attention.head_count_kv", NKV);
+        w.kv_u32("qwen3.attention.key_length", D);
+        w.kv_u32("qwen3.context_length", MS);
+        w.kv_f32("qwen3.rope.freq_base", 1000000.0f);
+        w.kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+        w.kv_str("tokenizer.ggml.model", "gpt2");
+        w.kv_str_array("tokenizer.ggml.tokens", bvocab);
+        w.kv_i32_array("tokenizer.ggml.token_type", btypes);
+        w.kv_u32("tokenizer.ggml.eos_token_id", 256u);
+        uint64_t cur_off = 0;
+        for (auto& e : lents) {
+          cur_off = (cur_off + 31ULL) & ~31ULL;
+          e.rel_off = cur_off;
+          cur_off += e.data.size();
+          w.put_str(e.name);
+          w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+          for (uint64_t d : e.dims) w.put<uint64_t>(d);
+          w.put<uint32_t>(static_cast<uint32_t>(e.type));
+          w.put<uint64_t>(e.rel_off);
+        }
+        w.align(32u);
+        const size_t data_base = w.buf.size();
+        for (const auto& e : lents) {
+          while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+          w.put_bytes(e.data.data(), e.data.size());
+        }
+        std::ofstream ofs(emb_llm_gguf, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+      }
+
+      mdock::NativeLlmEngine eng;
+      mdock::LlmLoadOptions opts;
+      opts.max_seq_len = MS;
+      std::string err;
+      std::vector<float> vec_norm, vec_raw;
+      int32_t ptoks = 0;
+      bool ok = eng.load(emb_llm_gguf, opts, err) &&
+                eng.embed("Hello Apple Silicon!", &vec_norm, &ptoks, &err, true) &&
+                eng.embed("Hello Apple Silicon!", &vec_raw, nullptr, &err, false);
+      double ss_n = 0.0, ss_r = 0.0, dot_nr = 0.0;
+      for (size_t i = 0; i < vec_norm.size(); ++i) {
+        ss_n += double(vec_norm[i]) * double(vec_norm[i]);
+        ss_r += double(vec_raw[i]) * double(vec_raw[i]);
+        dot_nr += double(vec_norm[i]) * double(vec_raw[i]);
+      }
+      double l2_n = std::sqrt(ss_n);
+      double l2_r = std::sqrt(ss_r);
+      double cos_nr = (l2_n > 0 && l2_r > 0) ? (dot_nr / (l2_n * l2_r)) : 0.0;
+      bool pass9b = ok && vec_norm.size() == H && ptoks == 20 &&
+                    std::fabs(l2_n - 1.0) < 1e-4 && l2_r > 1e-3 && cos_nr > 0.99999;
+      std::printf("  9B NativeLlmEngine::embed(): dim=%zu/%u | tokens=%d | L2=%.5f (raw=%.3f) | cos=%.6f | %s\n",
+                  vec_norm.size(), H, ptoks, l2_n, l2_r, cos_nr, pass9b ? "PASS" : "FAIL");
+      if (!pass9b) all_ok = false;
+      std::remove(emb_llm_gguf.c_str());
+    }
+
+    // 9C. Optional Real Local bge-m3:latest Check
+    {
+      std::string bge_blob;
+      if (argc > 2 && argv[2] && argv[2][0] != '\0') {
+        bge_blob = argv[2];
+      } else {
+        std::vector<std::string> blobs;
+        std::string berr;
+        if (mdock::resolve_ollama_model_blobs("bge-m3:latest", blobs, berr) && !blobs.empty()) {
+          bge_blob = blobs[0];
+        }
+      }
+      if (bge_blob.empty()) {
+        std::printf("  9C Real bge-m3:latest: [SKIP] local blob not found\n");
+      } else {
+        mdock::GgufFile bg;
+        mdock::NativeEmbedEngine eeng;
+        std::string err;
+        bool ok = bg.open(bge_blob, err) && eeng.load(bg, &err);
+        auto res = ok ? eeng.embed("Hello, Apple Silicon!", true) : mdock::EmbedResult{};
+        const float ref8[8] = {-0.05737f, 0.006238f, -0.057771f, -0.003805f,
+                               -0.004182f, -0.011984f, -0.066799f, -0.011894f};
+        double dot = 0.0, na = 0.0, nb = 0.0, l2_all = 0.0;
+        if (res.ok() && res.embedding.size() == 1024u) {
+          for (float v : res.embedding) l2_all += double(v) * double(v);
+          l2_all = std::sqrt(l2_all);
+          for (int i = 0; i < 8; ++i) {
+            dot += double(res.embedding[i]) * double(ref8[i]);
+            na += double(res.embedding[i]) * double(res.embedding[i]);
+            nb += double(ref8[i]) * double(ref8[i]);
+          }
+        }
+        double cos8 = (na > 0 && nb > 0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        bool pass9c = ok && res.ok() && res.embedding.size() == 1024u &&
+                      std::fabs(l2_all - 1.0) < 1e-4 && cos8 >= 0.9999;
+        std::printf("  9C Real bge-m3:latest: dim=%zu | tok=%d | %.1f ms | L2=%.6f | cos8=%.6f (>=0.9999) | %s\n",
+                    res.embedding.size(), res.prompt_tokens, res.elapsed_ms, l2_all, cos8,
+                    pass9c ? "PASS" : "FAIL");
+        if (!pass9c) all_ok = false;
+      }
+    }
   }
 
   std::remove(tmp_gguf.c_str());

@@ -29,11 +29,12 @@ enum MakoPalette {
 }
 
 enum MakoTagTone {
-    case neutral, success, warning, danger
+    case neutral, info, success, warning, danger
 
     var fg: Color {
         switch self {
         case .neutral: return .secondary
+        case .info: return Color(nsColor: .systemTeal)
         case .success: return Color(nsColor: .systemGreen)
         case .warning: return Color(nsColor: .systemOrange)
         case .danger: return Color(nsColor: .systemRed)
@@ -43,6 +44,7 @@ enum MakoTagTone {
     var bg: Color {
         switch self {
         case .neutral: return Color.primary.opacity(0.05)
+        case .info: return Color(nsColor: .systemTeal).opacity(0.12)
         case .success: return Color(nsColor: .systemGreen).opacity(0.12)
         case .warning: return Color(nsColor: .systemOrange).opacity(0.13)
         case .danger: return Color(nsColor: .systemRed).opacity(0.12)
@@ -305,6 +307,8 @@ struct MakoRootView: View {
                 PricingSheet(store: store, initialAlias: alias)
             case .slimMoE(let modelID):
                 MoESlimSheet(store: store, modelID: modelID)
+            case .updater:
+                UpdateSheet(store: store)
             }
         }
     }
@@ -382,12 +386,15 @@ struct MakoRootView: View {
             Spacer(minLength: 12)
 
             VStack(spacing: 8) {
+                if let upd = store.updateState, upd.hasVisibleUpdateBadge {
+                    sidebarUpdateBadge(upd)
+                }
                 if let card = sidebarNativeCard {
                     card
                 }
                 serviceStatusCard
                 HStack {
-                    Text("Mako v\(store.appState?.version ?? "0.5.0")")
+                    Text("Mako v\(store.appState?.version ?? "0.6.0")")
                     Spacer()
                     Text("LOCAL ONLY")
                         .font(.system(size: 9.5, design: .monospaced))
@@ -438,6 +445,45 @@ struct MakoRootView: View {
             .padding(.vertical, 7.5)
             .background(selected ? Color.primary.opacity(0.08) : Color.clear)
             .cornerRadius(7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sidebarUpdateBadge(_ upd: UpdateStateResponse) -> some View {
+        let label: String = {
+            switch upd.state {
+            case "downloading":
+                return "下载更新 \(Int(upd.progressRatio * 100))%"
+            case "verifying":
+                return "正在校验更新…"
+            case "ready":
+                return "v\(upd.release?.version ?? "") 已就绪，点击重启"
+            default:
+                return "发现新版本 v\(upd.release?.version ?? "")"
+            }
+        }()
+        return Button {
+            store.activeSheet = .updater
+        } label: {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(upd.state == "ready" ? MakoPalette.successText : Color.primary.opacity(0.65))
+                    .frame(width: 6, height: 6)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "arrow.up.circle")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(MakoPalette.canvas)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.borderStrong, lineWidth: 1))
+            .cornerRadius(8)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -749,7 +795,7 @@ struct MenuBarPopoverView: View {
                         .frame(width: 7, height: 7)
                     Text("Mako")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("v\(store.appState?.version ?? "0.5.0")")
+                    Text("v\(store.appState?.version ?? "0.6.0")")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -765,6 +811,38 @@ struct MenuBarPopoverView: View {
             }
 
             Divider()
+
+            if let upd = store.updateState, upd.hasVisibleUpdateBadge {
+                Button {
+                    onOpenMainWindow()
+                    store.activeSheet = .updater
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(upd.state == "ready" ? MakoPalette.successText : .secondary)
+                        Text(upd.state == "ready"
+                             ? "v\(upd.release?.version ?? "") 已就绪，点击安装并重启"
+                             : (upd.state == "downloading"
+                                ? "正在下载更新 \(Int(upd.progressRatio * 100))%"
+                                : (upd.state == "verifying" ? "正在校验更新包…" : "发现新版本 v\(upd.release?.version ?? "")")))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7.5)
+                    .background(MakoPalette.panel)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.borderStrong, lineWidth: 1))
+                    .cornerRadius(8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
 
             // Section 1: Metal Engine Residency
             VStack(alignment: .leading, spacing: 8) {
@@ -947,41 +1025,72 @@ struct MenuBarPopoverView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.border, lineWidth: 1))
             .cornerRadius(8)
 
+            // Section 3: Background Residency & Launch at Login
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("开机自启", isOn: Binding(
+                    get: { store.launchAtLogin },
+                    set: { store.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+
+                if !store.launchAtLoginStatusText.isEmpty && !store.launchAtLogin {
+                    Text(store.launchAtLoginStatusText)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Toggle("关闭时驻留菜单栏", isOn: Binding(
+                    get: { store.keepInMenuBar },
+                    set: { store.setKeepInMenuBar($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+
+                if store.keepInMenuBar {
+                    Toggle("后台隐藏程序坞图标", isOn: Binding(
+                        get: { store.hideDockInBackground },
+                        set: { store.setHideDockInBackground($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 11.5))
+                }
+            }
+            .padding(10)
+            .background(MakoPalette.panel)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.border, lineWidth: 1))
+            .cornerRadius(8)
+
             Divider()
 
             HStack(spacing: 8) {
                 Button {
                     onOpenMainWindow()
                 } label: {
-                    Label("打开工作台", systemImage: "macwindow")
+                    Label("打开主窗口", systemImage: "macwindow")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
 
                 Button {
-                    onOpenMainWindow()
-                    store.openChat(withAlias: nil)
-                } label: {
-                    Label("对话", systemImage: "bubble.left")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-
-                Button {
                     onQuit()
                 } label: {
-                    Image(systemName: "power")
+                    Label("退出 Mako", systemImage: "power")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("退出 Mako")
             }
         }
         .padding(14)
         .frame(width: 344)
         .background(MakoPalette.canvas)
         .onAppear {
+            store.refreshLaunchAtLoginStatus()
             Task { await store.refreshAll(includeHub: true) }
         }
     }

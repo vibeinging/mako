@@ -145,6 +145,7 @@ type NativeManager struct {
 	mu         sync.Mutex
 	baseURL    string
 	binaryPath string
+	dataDir    string
 	external   bool
 	client     *http.Client
 	cmd        *exec.Cmd
@@ -202,6 +203,12 @@ func (m *NativeManager) SetBaseURL(u string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.baseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+}
+
+func (m *NativeManager) SetDataDir(dir string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dataDir = strings.TrimSpace(dir)
 }
 
 func (m *NativeManager) BinaryPath() string {
@@ -325,6 +332,12 @@ func (m *NativeManager) EnsureRunning(ctx context.Context) error {
 
 	if m.cmd == nil {
 		cmd := exec.Command(m.binaryPath, "--host", host, "--port", port, "--parent", strconv.Itoa(os.Getpid()))
+		if m.dataDir != "" {
+			cmd.Env = append(os.Environ(),
+				"MAKO_DATA_DIR="+m.dataDir,
+				"MAKO_MODELS_DIR="+filepath.Join(m.dataDir, "models"),
+			)
+		}
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
 		if err := cmd.Start(); err != nil {

@@ -61,6 +61,9 @@
     ) {
       return '';
     }
+    if (mirror === 'modelscope') {
+      return `https://modelscope.cn/models/${cleanRepo}/resolve/master/${encodeURIComponent(cleanFile)}`;
+    }
     const host = mirror === 'hf-mirror' ? 'https://hf-mirror.com' : 'https://huggingface.co';
     return `${host}/${cleanRepo}/resolve/main/${encodeURIComponent(cleanFile)}`;
   }
@@ -75,6 +78,129 @@
     return label;
   }
 
+  function normalizeSearchMirror(mirror) {
+    const m = String(mirror ?? '').trim().toLowerCase();
+    if (m === 'modelscope' || m === 'hf-mirror' || m === 'huggingface') return m;
+    if (m === 'hf') return 'huggingface';
+    return 'modelscope';
+  }
+
+  function ramFitMeta(fit, label) {
+    const fallbackText = String(label || '').trim();
+    switch (String(fit || '').trim().toLowerCase()) {
+      case 'comfortable':
+        return { label: fallbackText || '内存充裕', tone: 'success' };
+      case 'tight':
+        return { label: fallbackText || '内存偏紧', tone: 'warning' };
+      case 'offload':
+        return { label: fallbackText || '需按需换页 / 外置盘', tone: 'error' };
+      default:
+        return { label: fallbackText || '未知大小', tone: 'paused' };
+    }
+  }
+
+  function formatCompactCount(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return '0';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return `${Math.round(n)}`;
+  }
+
+  function buildFileDownloadPayload(repo, file, mirror = 'modelscope', targetDir = '') {
+    const cleanRepo = String(repo ?? '').trim();
+    const cleanFile = String(file?.filename ?? '').trim();
+    const cleanUrl = String(file?.url ?? '').trim();
+    const cleanSha = String(file?.sha256 ?? '').trim().toLowerCase();
+    const quant = String(file?.quant ?? '').trim();
+    const repoLeaf = cleanRepo.includes('/') ? cleanRepo.split('/').slice(-1)[0] : cleanRepo;
+    const stem = cleanFile.replace(/\.gguf$/i, '');
+    const displayName = repoLeaf && quant ? `${repoLeaf} (${quant})` : (stem || repoLeaf);
+    return {
+      url: cleanUrl,
+      hf_repo: cleanRepo,
+      filename: cleanFile,
+      mirror: mirror || 'modelscope',
+      target_dir: String(targetDir ?? '').trim(),
+      sha256: cleanSha,
+      display_name: displayName,
+    };
+  }
+
+  function renderSearchResultsMarkup(results, activeRepo = '') {
+    const list = Array.isArray(results) ? results : [];
+    if (!list.length) {
+      return '<div class="hub-loading">未找到匹配的 GGUF 仓库，请尝试更换关键词或切换下载源。</div>';
+    }
+    return list.map(item => {
+      const repo = String(item.repo || '').trim();
+      const isSelected = Boolean(activeRepo && repo === activeRepo);
+      const mirrorLabel = item.mirror === 'modelscope'
+        ? '魔搭'
+        : (item.mirror === 'hf-mirror' ? 'HF 镜像' : 'HuggingFace');
+      const dlText = item.downloads > 0 ? `下载 ${formatCompactCount(item.downloads)}` : '';
+      const likesText = item.likes > 0 ? `收藏 ${formatCompactCount(item.likes)}` : '';
+      return `<article class="hub-item">
+        <div class="hub-item-info">
+          <div class="hub-item-head">
+            <strong>${escapeHtml(repo)}</strong>
+            <span class="tag">${escapeHtml(mirrorLabel)}</span>
+            ${dlText ? `<span class="tag">${escapeHtml(dlText)}</span>` : ''}
+            ${likesText ? `<span class="tag">${escapeHtml(likesText)}</span>` : ''}
+          </div>
+          ${item.summary ? `<p class="hub-item-summary">${escapeHtml(item.summary)}</p>` : ''}
+        </div>
+        <div class="hub-item-action">
+          <button type="button" class="button small${isSelected ? ' primary' : ''}" data-hub-inspect-repo="${escapeHtml(repo)}" data-hub-inspect-mirror="${escapeHtml(item.mirror || '')}">${isSelected ? '已展开' : '查看文件'}</button>
+        </div>
+      </article>`;
+    }).join('');
+  }
+
+  function renderRepoFilesMarkup(filesResp, jobs = []) {
+    if (!filesResp || typeof filesResp !== 'object') return '';
+    const repo = String(filesResp.repo || '').trim();
+    const files = Array.isArray(filesResp.files) ? filesResp.files : [];
+    const activeJobs = Array.isArray(jobs) ? jobs : [];
+    const ramBytes = Number(filesResp.ram_bytes) || 0;
+    const ramNote = ramBytes > 0 ? `本机内存 ${formatHubBytes(ramBytes)}` : '';
+
+    const headHtml = `<div class="hub-section-head">
+      <h3>仓库文件 · ${escapeHtml(repo)}</h3>
+      <span>${escapeHtml(ramNote)}${ramNote ? ' · ' : ''}共 ${files.length} 个 GGUF <button type="button" class="button small ghost" data-hub-close-files>收起</button></span>
+    </div>`;
+
+    if (!files.length) {
+      return `${headHtml}<div class="hub-catalog"><div class="hub-loading">该仓库下未找到 .gguf 模型文件。</div></div>`;
+    }
+
+    const rowsHtml = files.map((file, idx) => {
+      const fit = ramFitMeta(file.ram_fit, file.ram_fit_label);
+      const running = activeJobs.some(j => j.filename === file.filename && j.state === 'running');
+      const done = activeJobs.some(j => j.filename === file.filename && j.state === 'done');
+      const btnLabel = running ? '下载中…' : (done ? '重新下载' : '下载');
+      const hasSha = Boolean(file.sha256 && /^[0-9a-f]{64}$/i.test(file.sha256));
+      return `<article class="hub-item">
+        <div class="hub-item-info">
+          <div class="hub-item-head">
+            <strong>${escapeHtml(file.filename)}</strong>
+            ${file.quant ? `<span class="tag">${escapeHtml(file.quant)}</span>` : ''}
+            ${file.is_split ? `<span class="tag paused">分片 ${escapeHtml(file.shard_index)}/${escapeHtml(file.shard_total)}</span>` : ''}
+            <span class="tag">${escapeHtml(formatHubBytes(file.size_bytes))}</span>
+            <span class="tag ${fit.tone}">${escapeHtml(fit.label)}</span>
+            ${hasSha ? `<span class="tag success" title="${escapeHtml(file.sha256)}">SHA-256</span>` : ''}
+          </div>
+          ${file.path && file.path !== file.filename ? `<div class="hub-item-file">${escapeHtml(file.path)}</div>` : ''}
+        </div>
+        <div class="hub-item-action">
+          <button type="button" class="button small primary" data-hub-file-index="${idx}" ${running ? 'disabled' : ''}>${escapeHtml(btnLabel)}</button>
+        </div>
+      </article>`;
+    }).join('');
+
+    return `${headHtml}<div class="hub-catalog">${rowsHtml}</div>`;
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       buildMirrorURL,
@@ -82,6 +208,12 @@
       formatHubBytes,
       formatHubSpeed,
       escapeHtml,
+      normalizeSearchMirror,
+      ramFitMeta,
+      formatCompactCount,
+      buildFileDownloadPayload,
+      renderSearchResultsMarkup,
+      renderRepoFilesMarkup,
     };
     return;
   }
@@ -93,6 +225,8 @@
   let hubState = null;
   let selectedDir = '';
   let selectedMirror = 'hf';
+  let searchResults = null;
+  let activeFilesResp = null;
   let pollTimer = 0;
   let dialogEl = null;
   const prevJobStates = new Map();
@@ -211,6 +345,7 @@
             <div class="hub-job-title-row">
               <strong>${escapeHtml(j.name || j.filename)}</strong>
               <span class="tag ${meta.tone}">${escapeHtml(meta.label)}</span>
+              ${j.resume_mode === 'parallel' && j.connections > 1 ? `<span class="tag">${escapeHtml(j.connections)} 线程</span>` : ''}
               ${j.external ? '<span class="tag">外置盘</span>' : ''}
             </div>
             <div class="hub-job-path">${escapeHtml(j.output_path || j.filename)}</div>
@@ -238,6 +373,7 @@
       const activeJob = jobs.find(j => j.filename === item.filename && j.state === 'running');
       const doneJob = jobs.find(j => j.filename === item.filename && j.state === 'done');
       const btnText = activeJob ? '下载中…' : (doneJob ? '重新下载' : '下载');
+      const activeRepo = (selectedMirror === 'modelscope' && item.ms_repo) ? item.ms_repo : item.hf_repo;
       return `<article class="hub-item">
         <div class="hub-item-info">
           <div class="hub-item-head">
@@ -249,7 +385,7 @@
             ${item.recommended_external ? '<span class="tag warning">外置盘推荐</span>' : ''}
           </div>
           <p class="hub-item-summary">${escapeHtml(item.summary)}</p>
-          <div class="hub-item-file">${escapeHtml(item.hf_repo)} / ${escapeHtml(item.filename)}</div>
+          <div class="hub-item-file">${escapeHtml(activeRepo)} / ${escapeHtml(item.filename)}</div>
         </div>
         <div class="hub-item-action">
           <button type="button" class="button small primary" data-hub-download-id="${escapeHtml(item.id)}" ${activeJob ? 'disabled' : ''}>${escapeHtml(btnText)}</button>
@@ -273,6 +409,32 @@
     }
   }
 
+  function renderSearchResults() {
+    if (!dialogEl) return;
+    const container = dialogEl.querySelector('[data-hub-search-results]');
+    if (!container) return;
+    if (searchResults === null) {
+      container.hidden = true;
+      container.innerHTML = '';
+      return;
+    }
+    container.hidden = false;
+    container.innerHTML = renderSearchResultsMarkup(searchResults, activeFilesResp?.repo || '');
+  }
+
+  function renderRepoFiles() {
+    if (!dialogEl) return;
+    const panel = dialogEl.querySelector('[data-hub-files-panel]');
+    if (!panel) return;
+    if (!activeFilesResp) {
+      panel.hidden = true;
+      panel.innerHTML = '';
+      return;
+    }
+    panel.hidden = false;
+    panel.innerHTML = renderRepoFilesMarkup(activeFilesResp, hubState?.jobs || []);
+  }
+
   async function refreshState() {
     const next = await api('hub/state');
     const firstLoad = !hubState;
@@ -285,6 +447,7 @@
     renderMirror();
     renderJobs();
     renderCatalog();
+    renderRepoFiles();
     schedulePoll();
     return next;
   }
@@ -339,8 +502,9 @@
         <label class="field">
           <span>下载源</span>
           <select data-hub-mirror aria-label="下载源">
+            <option value="modelscope">魔搭社区 (modelscope.cn)</option>
+            <option value="hf-mirror">HF 国内镜像 (hf-mirror.com)</option>
             <option value="hf">HuggingFace 官方 (huggingface.co)</option>
-            <option value="hf-mirror">国内镜像 (hf-mirror.com)</option>
           </select>
         </label>
         <div class="hub-add-dir">
@@ -359,6 +523,20 @@
         <div class="hub-jobs" data-hub-jobs></div>
       </section>
 
+      <section class="hub-section" data-hub-search-section>
+        <div class="hub-section-head">
+          <h3>在线搜索 GGUF 模型</h3>
+          <span>按当前下载源实时检索 · 自动评估本机内存适配与 SHA-256</span>
+        </div>
+        <form class="hub-add-dir" data-hub-search-form>
+          <input type="search" data-hub-search-input placeholder="输入模型名或关键词，例如 Qwen3、DeepSeek、Llama" autocomplete="off" spellcheck="false">
+          <button type="submit" class="button small primary" data-hub-search-btn>搜索</button>
+        </form>
+        <div class="hub-inline-error" data-hub-search-error role="alert" hidden></div>
+        <div class="hub-catalog" data-hub-search-results hidden></div>
+        <div class="hub-section" data-hub-files-panel hidden></div>
+      </section>
+
       <section class="hub-section">
         <div class="hub-section-head">
           <h3>常用 Mac 实测 GGUF 模型</h3>
@@ -370,11 +548,11 @@
       </section>
 
       <details class="hub-custom">
-        <summary>自定义 GGUF 下载（HuggingFace 仓库或 HTTPS 链接）</summary>
+        <summary>自定义 GGUF 下载（HuggingFace / 魔搭仓库或 HTTPS 链接）</summary>
         <form class="hub-custom-form" data-hub-custom-form>
           <div class="hub-custom-grid">
             <label class="field">
-              <span>HuggingFace 仓库（owner/repo）</span>
+              <span>模型仓库（owner/repo，随下载源切换）</span>
               <input type="text" name="hf_repo" placeholder="例如 Qwen/Qwen3-8B-GGUF" autocomplete="off" spellcheck="false">
             </label>
             <label class="field">
@@ -384,7 +562,7 @@
           </div>
           <label class="field">
             <span>或直接填写 HTTPS 下载地址（可选）</span>
-            <input type="url" name="url" placeholder="https://huggingface.co/.../model.gguf" autocomplete="off" spellcheck="false">
+            <input type="url" name="url" placeholder="https://modelscope.cn/models/.../model.gguf" autocomplete="off" spellcheck="false">
           </label>
           <div class="hub-custom-grid">
             <label class="field">
@@ -414,6 +592,7 @@
         selectedDir = e.target.value;
       } else if (e.target.matches('[data-hub-mirror]')) {
         selectedMirror = e.target.value;
+        renderCatalog();
       }
     });
 
@@ -490,8 +669,9 @@
         setInlineError('[data-hub-dir-error]', '');
         dlBtn.disabled = true;
         try {
+          const activeRepo = (selectedMirror === 'modelscope' && item.ms_repo) ? item.ms_repo : item.hf_repo;
           await startDownload({
-            hf_repo: item.hf_repo,
+            hf_repo: activeRepo,
             filename: item.filename,
             display_name: item.name,
           });
@@ -539,7 +719,7 @@
         resumeBtn.disabled = true;
         try {
           await startDownload({
-            url: job.hf_repo ? '' : job.url,
+            url: job.url || '',
             hf_repo: job.hf_repo || '',
             filename: job.filename,
             mirror: job.mirror || selectedMirror,
@@ -551,6 +731,97 @@
           if (typeof toast === 'function') toast(err.message);
           resumeBtn.disabled = false;
         }
+        return;
+      }
+
+      const inspectBtn = e.target.closest('[data-hub-inspect-repo]');
+      if (inspectBtn) {
+        const repo = inspectBtn.dataset.hubInspectRepo;
+        const mirror = normalizeSearchMirror(inspectBtn.dataset.hubInspectMirror || selectedMirror);
+        if (!repo) return;
+        setInlineError('[data-hub-search-error]', '');
+        inspectBtn.disabled = true;
+        const panel = dialog.querySelector('[data-hub-files-panel]');
+        if (panel) {
+          panel.hidden = false;
+          panel.innerHTML = '<div class="hub-catalog"><div class="hub-loading">正在读取仓库 GGUF 文件列表…</div></div>';
+        }
+        try {
+          activeFilesResp = await api(`hub/files?repo=${encodeURIComponent(repo)}&mirror=${encodeURIComponent(mirror)}`);
+          renderSearchResults();
+          renderRepoFiles();
+        } catch (err) {
+          activeFilesResp = null;
+          renderRepoFiles();
+          setInlineError('[data-hub-search-error]', err.message || '读取仓库文件列表失败');
+        } finally {
+          inspectBtn.disabled = false;
+        }
+        return;
+      }
+
+      const closeFilesBtn = e.target.closest('[data-hub-close-files]');
+      if (closeFilesBtn) {
+        activeFilesResp = null;
+        renderSearchResults();
+        renderRepoFiles();
+        return;
+      }
+
+      const fileDlBtn = e.target.closest('[data-hub-file-index]');
+      if (fileDlBtn) {
+        const idx = Number(fileDlBtn.dataset.hubFileIndex);
+        const file = activeFilesResp?.files?.[idx];
+        if (!activeFilesResp || !file) return;
+        setInlineError('[data-hub-search-error]', '');
+        fileDlBtn.disabled = true;
+        try {
+          const payload = buildFileDownloadPayload(
+            activeFilesResp.repo,
+            file,
+            activeFilesResp.mirror || selectedMirror,
+            selectedDir
+          );
+          await startDownload(payload);
+          if (typeof toast === 'function') toast(`已开始下载 ${file.filename}`);
+        } catch (err) {
+          setInlineError('[data-hub-search-error]', err.message || '启动下载失败');
+          fileDlBtn.disabled = false;
+        }
+        return;
+      }
+    });
+
+    const searchForm = dialog.querySelector('[data-hub-search-form]');
+    searchForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      const input = dialog.querySelector('[data-hub-search-input]');
+      const btn = dialog.querySelector('[data-hub-search-btn]');
+      const q = (input?.value || '').trim();
+      if (!q) {
+        setInlineError('[data-hub-search-error]', '请填写搜索关键词');
+        return;
+      }
+      setInlineError('[data-hub-search-error]', '');
+      btn.disabled = true;
+      activeFilesResp = null;
+      renderRepoFiles();
+      const resultsEl = dialog.querySelector('[data-hub-search-results]');
+      if (resultsEl) {
+        resultsEl.hidden = false;
+        resultsEl.innerHTML = '<div class="hub-loading">正在搜索在线 GGUF 仓库…</div>';
+      }
+      try {
+        const mirror = normalizeSearchMirror(selectedMirror);
+        const res = await api(`hub/search?q=${encodeURIComponent(q)}&mirror=${encodeURIComponent(mirror)}&limit=15`);
+        searchResults = Array.isArray(res?.results) ? res.results : [];
+        renderSearchResults();
+      } catch (err) {
+        searchResults = null;
+        renderSearchResults();
+        setInlineError('[data-hub-search-error]', err.message || '在线搜索失败');
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -567,7 +838,7 @@
         sha256: String(fd.get('sha256') || '').trim(),
       };
       if (!payload.url && (!payload.hf_repo || !payload.filename)) {
-        setInlineError('[data-hub-custom-error]', '请填写 HTTPS 下载地址，或同时填写 HuggingFace 仓库与 GGUF 文件名。');
+        setInlineError('[data-hub-custom-error]', '请填写 HTTPS 下载地址，或同时填写模型仓库与 GGUF 文件名。');
         return;
       }
       setInlineError('[data-hub-custom-error]', '');
@@ -585,6 +856,8 @@
 
     dialog.addEventListener('close', () => {
       stopPoll();
+      searchResults = null;
+      activeFilesResp = null;
       dialog.remove();
       if (dialogEl === dialog) dialogEl = null;
     });

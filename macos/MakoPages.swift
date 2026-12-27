@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // MARK: - 1. Overview / Dashboard Page
@@ -726,12 +727,19 @@ struct ModelsPageView: View {
                     }
                 }
 
+                if !store.nativeModels.isEmpty {
+                    NativeEnginePageView(store: store)
+                }
+
                 Text("模型别名是 Agent 使用的 model 参数。闪电按钮会发送一条短测试请求。外置盘模型可直接在右上角「下载模型」里选目录保存。")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
             }
             .padding(24)
             .frame(maxWidth: 1400, alignment: .leading)
+        }
+        .onAppear {
+            Task { await store.refreshNativeModels() }
         }
         .alert("删除模型配置？", isPresented: Binding(
             get: { deleteCandidate != nil },
@@ -756,9 +764,11 @@ struct ModelsPageView: View {
         let acct = store.account(for: route.accountID)
         let active = store.isRouteActive(route)
         let isNative = acct?.isNativeMetal == true
+        let nativeInfo = isNative ? store.nativeModels.first(where: { $0.id == route.model }) : nil
+        let isBertEmbedding = nativeInfo?.arch?.lowercased() == "bert"
         let isResident = isNative && store.residentModelID == route.model
         let slimReady = isNative && (store.slimProfiles[route.model]?.ready == true || (isResident && store.nativeStatus?.status?.slim?.ready == true))
-        let canChat = active && (acct?.protocol ?? "openai") == "openai"
+        let canChat = active && (acct?.protocol ?? "openai") == "openai" && !isBertEmbedding
 
         return HStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -773,6 +783,9 @@ struct ModelsPageView: View {
                         Text(route.name.isEmpty ? route.model : route.name)
                             .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
+                        if isBertEmbedding {
+                            MakoTag(text: "向量 · bert", tone: .info)
+                        }
                         if slimReady {
                             Button("已学习习惯 · 生成精简版") {
                                 store.activeSheet = .slimMoE(modelID: route.model)
@@ -782,7 +795,7 @@ struct ModelsPageView: View {
                             .controlSize(.mini)
                         }
                     }
-                    Text(route.alias)
+                    Text(isBertEmbedding ? "\(route.alias) · 支持 /v1/embeddings" : route.alias)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -875,6 +888,154 @@ struct ModelsPageView: View {
         }
         .buttonStyle(.borderless)
         .help(help)
+    }
+}
+
+// MARK: - 2b. Native Engine Discovered Local GGUF Models Panel
+
+struct NativeEnginePageView: View {
+    @ObservedObject var store: MakoStore
+
+    var body: some View {
+        let importedIDs = Set(
+            store.routes
+                .filter { store.account(for: $0.accountID)?.isNativeMetal == true }
+                .map { $0.model }
+        )
+
+        MakoCard(padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本机 Metal 引擎发现的 GGUF 模型")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("包含本机目录、外置盘与零拷贝索引权重（对话与向量嵌入模型均支持直接导入或预热）")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await store.refreshNativeModels() }
+                    } label: {
+                        Label("重新扫描", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11.5))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(14)
+
+                Divider()
+
+                ForEach(store.nativeModels) { model in
+                    nativeModelRow(model, imported: importedIDs.contains(model.id))
+                    if model.id != store.nativeModels.last?.id {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+
+    private func nativeModelRow(_ model: NativeModelItem, imported: Bool) -> some View {
+        let arch = (model.arch ?? "").lowercased()
+        let isBert = arch == "bert"
+        let isSupported = model.supported ?? false
+        let isResident = store.residentModelID == model.id
+        let sizeText: String = {
+            if let lbl = model.sizeLabel, !lbl.isEmpty { return lbl }
+            if let sz = model.sizeBytes, sz > 0 { return MakoFormat.bytes(Double(sz)) }
+            return "—"
+        }()
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(model.name?.isEmpty == false ? model.name! : model.id)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+
+                    if isBert {
+                        MakoTag(text: "向量 · bert", tone: .info)
+                    } else if isSupported {
+                        MakoTag(text: arch.isEmpty ? "gguf" : arch, tone: .neutral)
+                    } else {
+                        MakoTag(text: "不支持生成 · \(arch.isEmpty ? "unknown" : arch)", tone: .neutral)
+                    }
+
+                    MakoTag(text: sizeText)
+
+                    if model.externalVolume == true {
+                        MakoTag(text: "外置盘")
+                    }
+                    if isResident {
+                        MakoTag(text: "驻留中", tone: .success)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(model.id)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if isBert {
+                        Text(isSupported ? "· 支持 /v1/embeddings（已就绪）" : "· 支持 /v1/embeddings")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(nsColor: .systemTeal))
+                    } else if !isSupported {
+                        Text("· 仅索引（非对话模型）")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 10)
+
+            HStack(spacing: 6) {
+                if isSupported {
+                    if !imported {
+                        Button("一键导入") {
+                            Task { await store.importLocalNativeModel(model) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.nativeBusyAction != nil)
+                    } else if isBert {
+                        MakoTag(text: "已就绪 · /v1/embeddings", tone: .success)
+                    } else {
+                        MakoTag(text: "已导入", tone: .success)
+                    }
+
+                    if isResident {
+                        Button("释放") {
+                            Task { await store.unloadNativeModel() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.nativeBusyAction != nil || store.nativeStatus?.status?.busy == true)
+                    } else {
+                        Button("预热") {
+                            Task { await store.loadNativeModel(model.id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.nativeBusyAction != nil || store.nativeStatus?.status?.busy == true)
+                    }
+                } else if isBert {
+                    Text("支持 /v1/embeddings")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("仅索引")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
 
@@ -1305,93 +1466,121 @@ struct ActivityPageView: View {
     }
 }
 
-// MARK: - 5. Integrate Agent Page
+// MARK: - 5. Integrate Agent Page (1-Click Agent Onboarding)
+
+private enum IntegrateScenarioTab: String, CaseIterable, Identifiable {
+    case claudeCode = "Claude Code"
+    case codexCLI = "Codex CLI"
+    case cursorCline = "Cursor / Cline"
+    case projectMCP = "项目配置 & MCP"
+
+    var id: String { rawValue }
+}
 
 struct IntegratePageView: View {
     @ObservedObject var store: MakoStore
     @State private var selectedRouteID: String = ""
+    @State private var scenarioTab: IntegrateScenarioTab = .claudeCode
+    @State private var generatedEnvPaths: [String] = []
+    @State private var envWriteError: String?
+
+    private var availableRoutes: [RouteItem] {
+        store.activeRoutes.isEmpty ? store.routes : store.activeRoutes
+    }
 
     private var activeRoute: RouteItem? {
-        store.activeRoutes.first { $0.id == selectedRouteID } ?? store.activeRoutes.first
+        availableRoutes.first { $0.id == selectedRouteID } ?? availableRoutes.first
     }
 
     var body: some View {
         let route = activeRoute
         let acct = route.flatMap { store.account(for: $0.accountID) }
-        let base = store.appState?.baseURL ?? store.baseURL
-        let model = route?.alias ?? "bailian/project-1/your-model"
-        let isAnthropic = acct?.protocol == "anthropic"
+        let base = (store.appState?.baseURL.isEmpty == false)
+            ? store.appState!.baseURL
+            : (store.baseURL.isEmpty ? "http://127.0.0.1:\(store.servicePort)" : store.baseURL)
+        let model = route?.alias ?? "local/mako/your-model"
+        let apiKey = "mako-local"
         let cliPath = "/Applications/Mako.app/Contents/MacOS/mako-service"
-        let envSnippet = isAnthropic
-            ? "ANTHROPIC_BASE_URL=\(base)\nANTHROPIC_API_KEY=mako-local\nANTHROPIC_MODEL=\(model)"
-            : "OPENAI_BASE_URL=\(base)/v1\nOPENAI_API_KEY=mako-local\nOPENAI_MODEL=\(model)"
-        let curlSnippet = isAnthropic
-            ? "curl \(base)/v1/messages \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"model\":\"\(model)\",\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}'"
-            : "curl \(base)/v1/chat/completions \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"model\":\"\(model)\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}],\"stream\":true}'"
-        let mcpSnippet = "{\n  \"mcpServers\": {\n    \"mako\": {\n      \"command\": \"\(cliPath)\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 MakoPageHeader(
-                    eyebrow: "CONNECT YOUR AGENT",
+                    eyebrow: "AGENT ONBOARDING",
                     title: "接入你的 Agent",
-                    subtitle: "地址固定，模型可选。真实 Key 交给 Mako。"
+                    subtitle: "一次选好模型别名，一键复制到 Claude Code、Codex CLI、Cursor / Cline 或生成项目 .env.mako。"
                 ) { EmptyView() }
 
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(spacing: 14) {
-                        MakoCard(padding: 18) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("01 / 选择模型，复制配置")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Text("SDK 要求填写 API Key 时使用 mako-local 占位即可，真实 Key 只在转发时由本机注入。")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(.secondary)
-
-                                Picker("用于接入的模型", selection: $selectedRouteID) {
-                                    if store.activeRoutes.isEmpty {
-                                        Text("请先添加可用模型").tag("")
-                                    } else {
-                                        ForEach(store.activeRoutes) { r in
-                                            let a = store.account(for: r.accountID)
-                                            Text("\(a?.provider ?? "") / \(a?.name ?? "") / \(r.name.isEmpty ? r.model : r.name)").tag(r.id)
-                                        }
+                // Top Model Selector Bar
+                MakoCard(padding: 15) {
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("目标模型别名")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                            Picker("用于接入的模型", selection: $selectedRouteID) {
+                                if availableRoutes.isEmpty {
+                                    Text("请先在模型库添加可用模型").tag("")
+                                } else {
+                                    ForEach(availableRoutes) { r in
+                                        let a = store.account(for: r.accountID)
+                                        Text("\(a?.provider ?? "") / \(a?.name ?? "") · \(r.name.isEmpty ? r.model : r.name)").tag(r.id)
                                     }
                                 }
-                                .frame(maxWidth: 420)
+                            }
+                            .labelsHidden()
+                            .frame(minWidth: 320, maxWidth: 460)
+                        }
 
-                                MakoCodeBlock(label: ".env 环境变量", code: envSnippet) {
-                                    store.copyToClipboard(envSnippet)
-                                }
-                                MakoCodeBlock(label: isAnthropic ? "Anthropic Messages · 原生协议" : "OpenAI Chat Completions · 流式示例", code: curlSnippet) {
-                                    store.copyToClipboard(curlSnippet)
+                        if let route {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Model ID")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(route.alias)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    MakoTag(text: (acct?.protocol ?? "openai") == "anthropic" ? "Anthropic 原生" : "OpenAI / 桥接")
                                 }
                             }
                         }
 
-                        MakoCard(padding: 18) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("02 / 通过 CLI 与 MCP 发现本地配置")
-                                    .font(.system(size: 14, weight: .semibold))
-                                let sq: (String) -> String = { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-                                let resolveArgs = (acct != nil && route != nil)
-                                    ? [acct!.provider, acct!.name, route!.model].map(sq).joined(separator: " ")
-                                    : "百炼 项目1 deepseek"
-                                let resolveCmd = "\"\(cliPath)\" resolve \(resolveArgs)"
-                                let connectCmd = "\"\(cliPath)\" connect \\\n  --route '\(model)' \\\n  --dir '/path/to/your-agent'"
-                                MakoCodeBlock(label: "查询模型目录", code: "\"\(cliPath)\" models") {
-                                    store.copyToClipboard("\"\(cliPath)\" models")
-                                }
-                                MakoCodeBlock(label: "按厂商 / 项目 / 模型查找", code: resolveCmd) {
-                                    store.copyToClipboard(resolveCmd)
-                                }
-                                MakoCodeBlock(label: "为指定项目创建独立配置文件（.env.mako / mako.json）", code: connectCmd) {
-                                    store.copyToClipboard(connectCmd)
-                                }
-                                MakoCodeBlock(label: "通用 MCP 配置（list_models / resolve_model）", code: mcpSnippet) {
-                                    store.copyToClipboard(mcpSnippet)
-                                }
-                            }
+                        Spacer()
+
+                        Button {
+                            store.copyToClipboard(model, toast: "已复制模型别名")
+                        } label: {
+                            Label("复制别名", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(route == nil)
+                    }
+                }
+
+                // Scenario Segmented Picker
+                Picker("接入场景", selection: $scenarioTab) {
+                    ForEach(IntegrateScenarioTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 560)
+
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(spacing: 14) {
+                        switch scenarioTab {
+                        case .claudeCode:
+                            claudeCodeSection(base: base, apiKey: apiKey, model: model)
+                        case .codexCLI:
+                            codexCLISection(base: base, apiKey: apiKey, model: model)
+                        case .cursorCline:
+                            cursorClineSection(base: base, apiKey: apiKey, model: model)
+                        case .projectMCP:
+                            projectMCPSection(base: base, model: model, route: route, acct: acct, cliPath: cliPath)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -1400,28 +1589,324 @@ struct IntegratePageView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Label("本机凭证边界", systemImage: "checkmark.shield")
                                 .font(.system(size: 13, weight: .semibold))
-                            Text("主密钥保存在 macOS 钥匙串中，项目 Key 加密保存在本机配置目录，不随源码打包，也不记录对话正文。")
+                            Text("真实厂商 Key 仅加密保存在 macOS 钥匙串与本机配置中。所有 Agent 配置只填入本机回环地址与占位令牌 mako-local，转发时由 Mako 注入真实凭证。")
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                             Divider()
-                            Text("支持的协议与引擎")
+                            Text("本地网关协议能力")
                                 .font(.system(size: 12.5, weight: .semibold))
-                            Text("• OpenAI 兼容：Chat Completions（含 Tool Calling）、Responses、Embeddings\n• Anthropic 原生：Messages（含 tool_use / tool_result 桥接）、Token Count\n• Apple Silicon Metal 4 原生引擎：零拷贝直读本地与外置盘 GGUF")
+                            Text("• Anthropic Messages：/v1/messages（原生转发 + OpenAI / 本地 Metal 双向工具桥接）\n• OpenAI 兼容：/v1/chat/completions、/v1/responses\n• 向量嵌入：/v1/embeddings（支持本地 bert GGUF 与云端模型）\n• 模型发现：/v1/models、/health")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
                                 .lineSpacing(4)
                         }
                     }
-                    .frame(width: 268)
+                    .frame(width: 276)
                 }
             }
             .padding(24)
             .frame(maxWidth: 1400, alignment: .leading)
         }
         .onAppear {
-            if selectedRouteID.isEmpty, let first = store.activeRoutes.first {
+            if selectedRouteID.isEmpty, let first = availableRoutes.first {
                 selectedRouteID = first.id
             }
         }
+        .onChange(of: store.routes) { _ in
+            if selectedRouteID.isEmpty || !availableRoutes.contains(where: { $0.id == selectedRouteID }) {
+                selectedRouteID = availableRoutes.first?.id ?? ""
+            }
+        }
+    }
+
+    private func claudeCodeSection(base: String, apiKey: String, model: String) -> some View {
+        let shellExport = """
+        export ANTHROPIC_BASE_URL="\(base)"
+        export ANTHROPIC_AUTH_TOKEN="\(apiKey)"
+        export ANTHROPIC_MODEL="\(model)"
+        """
+        let settingsJSON = """
+        {
+          "env": {
+            "ANTHROPIC_BASE_URL": "\(base)",
+            "ANTHROPIC_AUTH_TOKEN": "\(apiKey)",
+            "ANTHROPIC_MODEL": "\(model)"
+          }
+        }
+        """
+        return MakoCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Claude Code 接入")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    Text("Mako 内置 Anthropic Messages 协议与 Tool Calling 桥接，既可直连 Anthropic，也可让 Claude Code 调用本机 Metal 模型或其他 OpenAI 兼容模型。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+
+                MakoCodeBlock(label: "终端临时启动（Shell Export）", code: shellExport) {
+                    store.copyToClipboard(shellExport, toast: "已复制 Claude Code 环境变量")
+                }
+
+                MakoCodeBlock(label: "持久化配置（~/.claude/settings.json）", code: settingsJSON) {
+                    store.copyToClipboard(settingsJSON, toast: "已复制 ~/.claude/settings.json 配置")
+                }
+            }
+        }
+    }
+
+    private func codexCLISection(base: String, apiKey: String, model: String) -> some View {
+        let shellExport = """
+        export OPENAI_BASE_URL="\(base)/v1"
+        export OPENAI_API_KEY="\(apiKey)"
+        export OPENAI_MODEL="\(model)"
+        """
+        let configToml = """
+        model_provider = "mako"
+        model = "\(model)"
+
+        [model_providers.mako]
+        name = "Mako Local Gateway"
+        base_url = "\(base)/v1"
+        env_key = "OPENAI_API_KEY"
+        wire_api = "responses"
+        """
+        return MakoCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Codex CLI 接入")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    Text("在终端导出环境变量，或写入 ~/.codex/config.toml，将请求路由至本机 Mako 网关。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+
+                MakoCodeBlock(label: "环境变量（Shell Export）", code: shellExport) {
+                    store.copyToClipboard(shellExport, toast: "已复制 Codex 环境变量")
+                }
+
+                MakoCodeBlock(label: "Provider 配置（~/.codex/config.toml）", code: configToml) {
+                    store.copyToClipboard(configToml, toast: "已复制 ~/.codex/config.toml 片段")
+                }
+            }
+        }
+    }
+
+    private func cursorClineSection(base: String, apiKey: String, model: String) -> some View {
+        let openAIBase = "\(base)/v1"
+        let embedCurl = """
+        curl \(openAIBase)/embeddings \\
+          -H 'Content-Type: application/json' \\
+          -H 'Authorization: Bearer \(apiKey)' \\
+          -d '{"model":"\(model)","input":"Mako local embeddings"}'
+        """
+        return MakoCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cursor / Cline / OpenAI 兼容客户端")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    Text("在 IDE 的 OpenAI Compatible / Custom Provider 设置中依次填入以下三项即可，无需填写任何真实云端 API Key。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+
+                VStack(spacing: 0) {
+                    copyFieldRow(label: "Base URL", value: openAIBase, note: "OpenAI 兼容入口")
+                    Divider()
+                    copyFieldRow(label: "API Key", value: apiKey, note: "本机回环占位令牌（真实 Key 由 Mako 注入）")
+                    Divider()
+                    copyFieldRow(label: "Model ID", value: model, note: "当前选中的本地模型别名")
+                }
+                .background(MakoPalette.canvas)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.border, lineWidth: 1))
+                .cornerRadius(8)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("向量嵌入端点（Embeddings）")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        MakoTag(text: "POST /v1/embeddings", tone: .info)
+                    }
+                    Text("Cline / RAG 索引或本机语义检索可直接调用 POST \(openAIBase)/embeddings；本地 bert 架构 GGUF（如 bge-m3 / nomic-embed）和云端 Embedding 模型均可直接使用。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    MakoCodeBlock(label: "Embeddings 调用示例", code: embedCurl) {
+                        store.copyToClipboard(embedCurl, toast: "已复制 Embeddings 请求示例")
+                    }
+                }
+            }
+        }
+    }
+
+    private func projectMCPSection(
+        base: String,
+        model: String,
+        route: RouteItem?,
+        acct: AccountItem?,
+        cliPath: String
+    ) -> some View {
+        let mcpSnippet = """
+        {
+          "mcpServers": {
+            "mako": {
+              "command": "\(cliPath)",
+              "args": ["mcp"]
+            }
+          }
+        }
+        """
+        let endpointsRef = """
+        Base URL (OpenAI):    \(base)/v1
+        Base URL (Anthropic): \(base)
+        Models Catalog:       GET  \(base)/v1/models
+        Chat Completions:     POST \(base)/v1/chat/completions
+        Responses API:        POST \(base)/v1/responses
+        Anthropic Messages:   POST \(base)/v1/messages
+        Embeddings:           POST \(base)/v1/embeddings
+        Health Check:         GET  \(base)/health
+        """
+        let sq: (String) -> String = { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let resolveArgs = (acct != nil && route != nil)
+            ? [acct!.provider, acct!.name, route!.model].map(sq).joined(separator: " ")
+            : "百炼 项目1 deepseek"
+        let cliSnippet = "\"\(cliPath)\" resolve \(resolveArgs)"
+
+        return VStack(spacing: 14) {
+            MakoCard(padding: 18) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("一键生成项目 .env.mako")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    Text("选择目标项目目录，写入权限为 0600 的 .env.mako（仅含本机 Mako 网关地址与模型别名，绝不泄露云端上游 Key，且不覆盖已有文件）。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            guard let targetRoute = route else {
+                                store.showToast("请先选择或添加一个模型")
+                                return
+                            }
+                            Task {
+                                envWriteError = nil
+                                guard let dir = await store.pickProjectDirectoryForEnvMako() else { return }
+                                do {
+                                    let paths = try store.writeProjectEnvMako(directory: dir, route: targetRoute)
+                                    generatedEnvPaths = paths
+                                    store.showToast("已生成 .env.mako")
+                                } catch {
+                                    envWriteError = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Label("选择项目目录生成 .env.mako", systemImage: "folder.badge.plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(route == nil)
+
+                        if let first = generatedEnvPaths.first {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting(
+                                    generatedEnvPaths.map { URL(fileURLWithPath: $0) }
+                                )
+                            } label: {
+                                Label("在访达中显示", systemImage: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+
+                            Button {
+                                store.copyToClipboard(first, toast: "已复制文件路径")
+                            } label: {
+                                Label("复制路径", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+                        }
+                    }
+
+                    if !generatedEnvPaths.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(MakoPalette.successText)
+                                Text("已写入项目配置文件（0600 仅当前用户可读）：")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            ForEach(generatedEnvPaths, id: \.self) { p in
+                                Text(p)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MakoPalette.successText.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(MakoPalette.successText.opacity(0.25), lineWidth: 1))
+                        .cornerRadius(7)
+                    }
+
+                    if let envWriteError {
+                        Text(envWriteError)
+                            .font(.system(size: 12))
+                            .foregroundColor(MakoPalette.dangerText)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(MakoPalette.dangerText.opacity(0.09))
+                            .cornerRadius(7)
+                    }
+                }
+            }
+
+            MakoCard(padding: 18) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("MCP 服务与本地网关端点参考")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    MakoCodeBlock(label: "通用 MCP 配置（list_models / resolve_model）", code: mcpSnippet) {
+                        store.copyToClipboard(mcpSnippet, toast: "已复制 MCP 配置")
+                    }
+                    MakoCodeBlock(label: "本地网关端点速查", code: endpointsRef) {
+                        store.copyToClipboard(endpointsRef, toast: "已复制端点列表")
+                    }
+                    MakoCodeBlock(label: "CLI 按关键词查找模型", code: cliSnippet) {
+                        store.copyToClipboard(cliSnippet, toast: "已复制 CLI 命令")
+                    }
+                }
+            }
+        }
+    }
+
+    private func copyFieldRow(label: String, value: String, note: String) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(note)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            }
+            .frame(width: 170, alignment: .leading)
+
+            Text(value)
+                .font(.system(size: 12, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                store.copyToClipboard(value, toast: "已复制 \(label)")
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+                    .font(.system(size: 11.5))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }

@@ -122,9 +122,9 @@ bool preadv_all(int fd, iovec* iov, int iovcnt, uint64_t offset) {
   return true;
 }
 constexpr uint32_t kL2Magic = 0x324C4B4Du;  // "MKL2"
-constexpr uint32_t kL2Version = 1u;
-constexpr uint64_t kL2DataOffset = 131072ull;  // 128 KiB (8 x 16 KiB Apple Silicon pages)
-constexpr size_t kL2KeyCount = kMaxTrunkExpertLayers * kMaxExpertsPerLayer;  // 40 * 256 = 10,240
+constexpr uint32_t kL2Version = 2u;
+constexpr uint64_t kL2DataOffset = 262144ull;  // 256 KiB (16 x 16 KiB Apple Silicon pages)
+constexpr size_t kL2KeyCount = kMaxTrunkExpertLayers * kMaxExpertsPerLayer;  // 64 * 256 = 16,384
 struct L2HeaderV1 {
   uint32_t magic = kL2Magic;
   uint32_t version = kL2Version;
@@ -139,7 +139,7 @@ struct L2HeaderV1 {
   uint8_t pad[kL2DataOffset - 48u - kL2KeyCount * sizeof(uint64_t) - kL2KeyCount * sizeof(uint32_t)] = {};
   uint64_t hash() const { return fnv(this, offsetof(L2HeaderV1, header_checksum)); }
 };
-static_assert(sizeof(L2HeaderV1) == kL2DataOffset, "L2HeaderV1 must be 128 KiB");
+static_assert(sizeof(L2HeaderV1) == kL2DataOffset, "L2HeaderV1 must be 256 KiB");
 bool is_local_internal_dir(const std::string& dir) {
   struct statfs volume{};
   if (dir.empty() || statfs(dir.c_str(), &volume) != 0) return false;
@@ -227,22 +227,28 @@ std::string resolve_l2_cache_path(uint64_t fp) {
 }
 bool expert_quant_fmt(GgmlType t, uint32_t& fmt) {
   switch (t) {
-    case GgmlType::Q4_K:
-      fmt = 0;
-      break;
-    case GgmlType::Q5_K:
-      fmt = 1;
-      break;
-    case GgmlType::Q6_K:
-      fmt = 2;
-      break;
-    case GgmlType::Q8_0:
-      fmt = 3;
-      break;
+    case GgmlType::Q4_K: fmt = static_cast<uint32_t>(ExpertQuantType::Q4_K); break;
+    case GgmlType::Q5_K: fmt = static_cast<uint32_t>(ExpertQuantType::Q5_K); break;
+    case GgmlType::Q6_K: fmt = static_cast<uint32_t>(ExpertQuantType::Q6_K); break;
+    case GgmlType::Q8_0: fmt = static_cast<uint32_t>(ExpertQuantType::Q8_0); break;
+    case GgmlType::F16:  fmt = static_cast<uint32_t>(ExpertQuantType::F16);  break;
+    case GgmlType::BF16: fmt = static_cast<uint32_t>(ExpertQuantType::BF16); break;
+    case GgmlType::F32:  fmt = static_cast<uint32_t>(ExpertQuantType::F32);  break;
+    case GgmlType::Q4_0: fmt = static_cast<uint32_t>(ExpertQuantType::Q4_0); break;
+    case GgmlType::Q5_0: fmt = static_cast<uint32_t>(ExpertQuantType::Q5_0); break;
     default:
       return false;
   }
   return true;
+}
+
+uint64_t expert_row_bytes(GgmlType t, uint32_t K) {
+  uint32_t fmt = 0u;
+  if (!expert_quant_fmt(t, fmt) || K == 0u) return 0u;
+  const size_t blk_sz = ggml_type_block_size(t);
+  const size_t blk_bytes = ggml_type_byte_size(t);
+  if (blk_sz == 0u || blk_bytes == 0u || (K % blk_sz) != 0u) return 0u;
+  return uint64_t(K / blk_sz) * uint64_t(blk_bytes);
 }
 bool inspect_qwen4_expert_layout(const GgufFile& g, ExpertModelLayout& out, std::string& err) {
   err.clear();
@@ -278,7 +284,7 @@ bool inspect_qwen4_expert_layout(const GgufFile& g, ExpertModelLayout& out, std:
        a.external_ple_path.find('\0') != std::string::npos || !fs::path(a.external_ple_path).is_absolute()))
     return fail(err, "Invalid external PLE metadata");
   std::unordered_set<const GgufTensorInfo*> routed;
-  for (uint32_t l = 0; l < kMaxExpertLayers; ++l) {
+  for (uint32_t l = 0; l < 41u; ++l) {
     auto p = prefix(l);
     auto r = g.find_tensor(p + "gate_inp.weight"), gate = g.find_tensor(p + "gate_exps.weight"),
          up = g.find_tensor(p + "up_exps.weight"), down = g.find_tensor(p + "down_exps.weight");
@@ -293,14 +299,17 @@ bool inspect_qwen4_expert_layout(const GgufFile& g, ExpertModelLayout& out, std:
     x.is_mtp = mtp;
     x.n_experts = r->dims[1];
     x.gu_type = gate->type;
+    x.up_type = up->type;
     x.down_type = down->type;
     if (!l) {
       a.hidden_dim = r->dims[0];
       a.moe_inter_dim = gate->dims[1];
     }
     if (r->dims[0] != a.hidden_dim || r->dims[0] % ggml_type_block_size(r->type) || gate->type != up->type ||
-        !expert_quant_fmt(x.gu_type, x.gu_fmt) || !expert_quant_fmt(x.down_type, x.down_fmt))
+        !expert_quant_fmt(x.gu_type, x.gu_fmt) || !expert_quant_fmt(x.down_type, x.down_fmt) ||
+        x.gu_fmt > 3u || x.down_fmt > 3u)
       return fail(err, "Unsupported expert type or router shape at " + p);
+    x.up_fmt = x.gu_fmt;
     for (auto t : {gate, up, down}) {
       if (t->n_dims != 3 || t->dims[2] != x.n_experts || t->dims[0] % ggml_type_block_size(t->type) ||
           t->dims[0] != (t == down ? a.moe_inter_dim : a.hidden_dim) ||
@@ -362,12 +371,13 @@ bool inspect_qwen4_expert_layout(const GgufFile& g, ExpertModelLayout& out, std:
       ++a.n_trunk_layers;
       a.routed_expert_bytes += x.total_exp_bytes * x.n_experts;
       while (x.bucket_id < a.buckets.size() &&
-             (a.buckets[x.bucket_id].gu_fmt != x.gu_fmt || a.buckets[x.bucket_id].down_fmt != x.down_fmt))
+             (a.buckets[x.bucket_id].gu_fmt != x.gu_fmt || a.buckets[x.bucket_id].up_fmt != x.up_fmt ||
+              a.buckets[x.bucket_id].down_fmt != x.down_fmt))
         ++x.bucket_id;
       if (x.bucket_id == a.buckets.size()) {
         if (x.bucket_id >= kMaxExpertBuckets) return fail(err, "Too many expert formats");
         a.buckets.push_back({x.bucket_id, x.gu_type, x.down_type, x.gu_fmt, x.down_fmt, x.gate_exp_bytes,
-                             x.up_exp_bytes, x.down_exp_bytes, x.total_exp_bytes, 0, 0});
+                             x.up_exp_bytes, x.down_exp_bytes, x.total_exp_bytes, 0, 0, x.up_type, x.up_fmt});
       }
       auto& b = a.buckets[x.bucket_id];
       ++b.layer_count;
@@ -402,8 +412,174 @@ bool inspect_qwen4_expert_layout(const GgufFile& g, ExpertModelLayout& out, std:
   out = std::move(a);
   return true;
 }
+
+bool inspect_general_moe_expert_layout(const GgufFile& g, ExpertModelLayout& out, std::string& err) {
+  err.clear();
+  if (!g.mapped_base()) return fail(err, "GGUF file is not mapped");
+  const std::string arch = g.get_string("general.architecture");
+  if (arch != "qwen3moe" && arch != "qwen2moe")
+    return fail(err, "Expected qwen3moe or qwen2moe GGUF (got '" + arch + "')");
+
+  ExpertModelLayout a;
+  a.file_size = g.file_size();
+  a.source_model_name = g.get_string("general.name", fs::path(g.path()).stem().string());
+  a.model_fingerprint = fnv(&a.file_size, sizeof a.file_size, fnv(g.mapped_base(), g.data_offset()));
+  struct statfs vol{};
+  a.is_external_volume =
+      g.path().starts_with("/Volumes/") ||
+      (!statfs(g.path().c_str(), &vol) &&
+       (std::string_view(vol.f_mntonname).starts_with("/Volumes/") || !(vol.f_flags & MNT_LOCAL)));
+  a.is_pruned = false;
+
+  const uint64_t n_layers = g.get_u64(arch + ".block_count", 0);
+  if (!n_layers || n_layers > kMaxTrunkExpertLayers)
+    return fail(err, "Unsupported general MoE block_count (" + std::to_string(n_layers) + ")");
+  const uint64_t used = g.get_u64(arch + ".expert_used_count", 0);
+  if (!used || used > 16) return fail(err, "Invalid expert_used_count");
+  a.n_expert_used = static_cast<uint32_t>(used);
+
+  const uint64_t meta_experts = g.get_u64(arch + ".expert_count", 0);
+  if (meta_experts < 2 || meta_experts > kMaxExpertsPerLayer)
+    return fail(err, "Invalid expert_count (" + std::to_string(meta_experts) + ")");
+  a.hidden_dim = static_cast<uint32_t>(g.get_u64(arch + ".embedding_length", 0));
+  a.moe_inter_dim = static_cast<uint32_t>(g.get_u64(arch + ".expert_feed_forward_length", 0));
+  if (a.moe_inter_dim == 0u) {
+    for (uint32_t l = 0; l < n_layers; ++l) {
+      if (const auto* gt = g.find_tensor(prefix(l) + "gate_exps.weight"); gt && gt->n_dims == 3) {
+        a.moe_inter_dim = static_cast<uint32_t>(gt->dims[1]);
+        break;
+      }
+    }
+  }
+  if (!a.hidden_dim || !a.moe_inter_dim)
+    return fail(err, "Missing hidden_dim or expert_feed_forward_length");
+
+  std::unordered_set<const GgufTensorInfo*> routed;
+  for (uint32_t l = 0; l < n_layers; ++l) {
+    auto p = prefix(l);
+    auto r = g.find_tensor(p + "gate_inp.weight");
+    auto gate = g.find_tensor(p + "gate_exps.weight");
+    auto up = g.find_tensor(p + "up_exps.weight");
+    auto down = g.find_tensor(p + "down_exps.weight");
+    if (!r || !gate || !up || !down || r->n_dims != 2 || !r->n_bytes ||
+        r->dims[0] != a.hidden_dim || r->dims[1] < 2 || r->dims[1] > kMaxExpertsPerLayer)
+      return fail(err, "Invalid general MoE expert layout at " + p);
+
+    ExpertLayerLayout x;
+    x.layer_idx = l;
+    x.is_mtp = false;
+    x.n_experts = static_cast<uint32_t>(r->dims[1]);
+    x.gu_type = gate->type;
+    x.up_type = up->type;
+    x.down_type = down->type;
+    if (!expert_quant_fmt(x.gu_type, x.gu_fmt) || !expert_quant_fmt(x.up_type, x.up_fmt) ||
+        !expert_quant_fmt(x.down_type, x.down_fmt))
+      return fail(err, "Unsupported general MoE expert quant type at " + p);
+
+    for (auto t : {gate, up, down}) {
+      const uint32_t exp_K = (t == down) ? a.moe_inter_dim : a.hidden_dim;
+      const uint32_t exp_N = (t == down) ? a.hidden_dim : a.moe_inter_dim;
+      const uint64_t row_b = expert_row_bytes(t->type, exp_K);
+      if (t->n_dims != 3 || t->dims[2] != x.n_experts || t->dims[0] != exp_K || t->dims[1] != exp_N ||
+          row_b == 0u || t->n_bytes != row_b * uint64_t(exp_N) * uint64_t(x.n_experts))
+        return fail(err, "Invalid general MoE expert dimensions/bytes: " + t->name);
+      routed.insert(t);
+    }
+
+    a.model_fingerprint = fnv(g.tensor_data(*r), std::min<uint64_t>(4096, r->n_bytes), a.model_fingerprint);
+    bool computed_prior = false;
+    if (r->type == GgmlType::F32 && r->n_bytes == uint64_t(x.n_experts) * a.hidden_dim * sizeof(float)) {
+      const auto* rw = reinterpret_cast<const float*>(g.tensor_data(*r));
+      std::array<double, kMaxExpertsPerLayer> norms{};
+      double norm_sum = 0.0;
+      bool all_finite = true;
+      for (uint32_t e = 0; e < x.n_experts; ++e) {
+        double acc = 0.0;
+        const float* row = rw + uint64_t(e) * a.hidden_dim;
+        for (uint32_t d = 0; d < a.hidden_dim; ++d) {
+          float v = row[d];
+          if (!std::isfinite(v)) { all_finite = false; break; }
+          acc += double(v) * double(v);
+        }
+        if (!all_finite) break;
+        double nrm = std::sqrt(acc);
+        if (!std::isfinite(nrm)) { all_finite = false; break; }
+        norms[e] = nrm;
+        norm_sum += nrm;
+      }
+      if (all_finite && std::isfinite(norm_sum) && norm_sum > 0.0) {
+        for (uint32_t e = 0; e < x.n_experts; ++e) x.structural_prior[e] = float(norms[e] / norm_sum);
+        computed_prior = true;
+      }
+    }
+    if (!computed_prior) {
+      float u = 1.0f / float(x.n_experts);
+      for (uint32_t e = 0; e < x.n_experts; ++e) x.structural_prior[e] = u;
+    }
+
+    x.router_file_off = r->file_offset;
+    x.router_bytes = r->n_bytes;
+    x.gate_file_off = gate->file_offset;
+    x.up_file_off = up->file_offset;
+    x.down_file_off = down->file_offset;
+    x.gate_exp_bytes = gate->n_bytes / x.n_experts;
+    x.up_exp_bytes = up->n_bytes / x.n_experts;
+    x.down_exp_bytes = down->n_bytes / x.n_experts;
+    x.total_exp_bytes = x.gate_exp_bytes + x.up_exp_bytes + x.down_exp_bytes;
+
+    ++a.n_trunk_layers;
+    a.routed_expert_bytes += x.total_exp_bytes * x.n_experts;
+    while (x.bucket_id < a.buckets.size() &&
+           (a.buckets[x.bucket_id].gu_fmt != x.gu_fmt || a.buckets[x.bucket_id].up_fmt != x.up_fmt ||
+            a.buckets[x.bucket_id].down_fmt != x.down_fmt ||
+            a.buckets[x.bucket_id].gate_exp_bytes != x.gate_exp_bytes ||
+            a.buckets[x.bucket_id].up_exp_bytes != x.up_exp_bytes ||
+            a.buckets[x.bucket_id].down_exp_bytes != x.down_exp_bytes))
+      ++x.bucket_id;
+    if (x.bucket_id == a.buckets.size()) {
+      if (x.bucket_id >= kMaxExpertBuckets) return fail(err, "Too many general MoE expert format buckets");
+      a.buckets.push_back({x.bucket_id, x.gu_type, x.down_type, x.gu_fmt, x.down_fmt, x.gate_exp_bytes,
+                           x.up_exp_bytes, x.down_exp_bytes, x.total_exp_bytes, 0, 0, x.up_type, x.up_fmt});
+    }
+    auto& b = a.buckets[x.bucket_id];
+    ++b.layer_count;
+    b.total_logical_experts += x.n_experts;
+    a.layers.push_back(x);
+  }
+  if (!a.n_trunk_layers) return fail(err, "Missing routed MoE layers");
+
+  std::vector<const GgufTensorInfo*> sorted;
+  for (auto& t : g.tensors()) sorted.push_back(&t);
+  std::sort(sorted.begin(), sorted.end(), [](auto l, auto r) { return l->file_offset < r->file_offset; });
+  uint64_t end = g.data_offset();
+  auto& ranges = a.non_dynamic_warm_ranges;
+  for (auto t : sorted) {
+    if (!t->n_bytes || t->file_offset < end || g.find_tensor(t->name) != t)
+      return fail(err, "Invalid or overlapping tensor: " + t->name);
+    end = t->file_offset + t->n_bytes;
+    if (routed.contains(t)) continue;
+    a.dense_gpu_bytes += t->n_bytes;
+    if (!ranges.empty() && ranges.back().first + ranges.back().second == t->file_offset)
+      ranges.back().second += t->n_bytes;
+    else
+      ranges.emplace_back(t->file_offset, t->n_bytes);
+  }
+  out = std::move(a);
+  return true;
+}
+
+bool inspect_general_moe_expert_layout(const GgufFile& gguf, ExpertLayout* out, std::string* err) {
+  std::string local_err;
+  if (!out) {
+    if (err) *err = "Null output pointer";
+    return false;
+  }
+  bool ok = inspect_general_moe_expert_layout(gguf, *out, local_err);
+  if (err) *err = std::move(local_err);
+  return ok;
+}
 namespace {
-// Fixed-width little-endian v1. Only counts and aggregate scores go on disk.
+// Fixed-width little-endian v1 (<= 41 layers) and v2 (<= 65 layers). Only counts and aggregate scores go on disk.
 struct ProfileV1 {
   uint32_t magic = 0x46525045, version = 1;
   uint64_t fingerprint = 0, tokens = 0, exact = 0;
@@ -414,6 +590,16 @@ struct ProfileV1 {
   uint64_t hash() const { return fnv(this, offsetof(ProfileV1, checksum)); }
 };
 static_assert(sizeof(ProfileV1) == 168144);
+
+struct ProfileV2 {
+  uint32_t magic = 0x46525045, version = 2;
+  uint64_t fingerprint = 0, tokens = 0, exact = 0;
+  uint32_t layers = 0, widths[kMaxExpertLayers] = {};
+  uint64_t hits[kMaxExpertLayers][kMaxExpertsPerLayer] = {};
+  double scores[kMaxExpertLayers][kMaxExpertsPerLayer] = {};
+  uint64_t checksum = 0;
+  uint64_t hash() const { return fnv(this, offsetof(ProfileV2, checksum)); }
+};
 }  // namespace
 void ExpertProfile::reset(uint64_t fp, uint32_t n, const uint32_t* widths) {
   fingerprint_ = fp;
@@ -421,43 +607,76 @@ void ExpertProfile::reset(uint64_t fp, uint32_t n, const uint32_t* widths) {
   observed_tokens_ = exact_saliency_tokens_ = last_flushed_tokens_ = 0;
   memset(hits_, 0, sizeof hits_);
   memset(saliency_, 0, sizeof saliency_);
-  for (uint32_t l = 0; l < 41; ++l)
+  for (uint32_t l = 0; l < kMaxExpertLayers; ++l)
     layer_experts_[l] = l < n_layers_ ? (widths ? std::min(widths[l], 256u) : 256) : 0;
 }
 bool ExpertProfile::save_to_file(const std::string& path) const {
-  auto d = std::make_unique<ProfileV1>();
+  TempFile f;
+  if (n_layers_ <= 41u) {
+    auto d = std::make_unique<ProfileV1>();
+    d->fingerprint = fingerprint_;
+    d->layers = n_layers_;
+    d->tokens = observed_tokens_;
+    d->exact = exact_saliency_tokens_;
+    memcpy(d->widths, layer_experts_, sizeof d->widths);
+    memcpy(d->hits, hits_, sizeof d->hits);
+    memcpy(d->scores, saliency_, sizeof d->scores);
+    d->checksum = d->hash();
+    return f.create(path) && f.put(d.get(), sizeof *d) && f.publish(path, true);
+  }
+  auto d = std::make_unique<ProfileV2>();
   d->fingerprint = fingerprint_;
   d->layers = n_layers_;
   d->tokens = observed_tokens_;
   d->exact = exact_saliency_tokens_;
-  memcpy(d->widths, layer_experts_, sizeof layer_experts_);
-  memcpy(d->hits, hits_, sizeof hits_);
-  memcpy(d->scores, saliency_, sizeof saliency_);
+  memcpy(d->widths, layer_experts_, sizeof d->widths);
+  memcpy(d->hits, hits_, sizeof d->hits);
+  memcpy(d->scores, saliency_, sizeof d->scores);
   d->checksum = d->hash();
-  TempFile f;
   return f.create(path) && f.put(d.get(), sizeof *d) && f.publish(path, true);
 }
 bool ExpertProfile::load_from_file(const std::string& path, uint64_t fp) {
   Fd f;
   f.fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   struct stat st{};
-  auto d = std::make_unique<ProfileV1>();
-  if (f.fd < 0 || fstat(f.fd, &st) || !S_ISREG(st.st_mode) || st.st_size != sizeof *d ||
-      !read_all(f.fd, d.get(), sizeof *d, 0) || d->magic != 0x46525045 || d->version != 1 ||
-      d->fingerprint != fp || !d->layers || d->layers > 41 || d->exact > d->tokens ||
-      d->checksum != d->hash())
-    return false;
-  for (uint32_t l = 0; l < d->layers; ++l) {
-    if (!d->widths[l] || d->widths[l] > 256) return false;
-    for (double v : d->scores[l])
-      if (!std::isfinite(v) || v < 0) return false;
+  if (f.fd < 0 || fstat(f.fd, &st) || !S_ISREG(st.st_mode)) return false;
+  if (st.st_size == static_cast<off_t>(sizeof(ProfileV1))) {
+    auto d = std::make_unique<ProfileV1>();
+    if (!read_all(f.fd, d.get(), sizeof *d, 0) || d->magic != 0x46525045 || d->version != 1 ||
+        d->fingerprint != fp || !d->layers || d->layers > 41 || d->exact > d->tokens ||
+        d->checksum != d->hash())
+      return false;
+    for (uint32_t l = 0; l < d->layers; ++l) {
+      if (!d->widths[l] || d->widths[l] > 256) return false;
+      for (double v : d->scores[l])
+        if (!std::isfinite(v) || v < 0) return false;
+    }
+    reset(fp, d->layers, d->widths);
+    observed_tokens_ = last_flushed_tokens_ = d->tokens;
+    exact_saliency_tokens_ = d->exact;
+    memcpy(hits_, d->hits, sizeof d->hits);
+    memcpy(saliency_, d->scores, sizeof d->scores);
+    return true;
   }
-  reset(fp, d->layers, d->widths);
-  observed_tokens_ = last_flushed_tokens_ = d->tokens;
-  exact_saliency_tokens_ = d->exact;
-  memcpy(hits_, d->hits, sizeof hits_);
-  memcpy(saliency_, d->scores, sizeof saliency_);
-  return true;
+  if (st.st_size == static_cast<off_t>(sizeof(ProfileV2))) {
+    auto d = std::make_unique<ProfileV2>();
+    if (!read_all(f.fd, d.get(), sizeof *d, 0) || d->magic != 0x46525045 || d->version != 2 ||
+        d->fingerprint != fp || !d->layers || d->layers > kMaxExpertLayers || d->exact > d->tokens ||
+        d->checksum != d->hash())
+      return false;
+    for (uint32_t l = 0; l < d->layers; ++l) {
+      if (!d->widths[l] || d->widths[l] > 256) return false;
+      for (double v : d->scores[l])
+        if (!std::isfinite(v) || v < 0) return false;
+    }
+    reset(fp, d->layers, d->widths);
+    observed_tokens_ = last_flushed_tokens_ = d->tokens;
+    exact_saliency_tokens_ = d->exact;
+    memcpy(hits_, d->hits, sizeof d->hits);
+    memcpy(saliency_, d->scores, sizeof d->scores);
+    return true;
+  }
+  return false;
 }
 bool ExpertProfile::flush_if_needed(const std::string& path, bool force) {
   if (!force && observed_tokens_ - last_flushed_tokens_ < 256) return true;
@@ -467,7 +686,7 @@ bool ExpertProfile::flush_if_needed(const std::string& path, bool force) {
 }
 void ExpertProfile::record_layer_token(uint32_t l, const uint32_t* ids, const float* scores, uint32_t k,
                                        bool exact) {
-  if (l >= n_layers_ || !ids || !scores || !k || k > 8) return;
+  if (l >= n_layers_ || !ids || !scores || !k || k > 16) return;
   // Layer zero is the token boundary for callers recording a layer at a time.
   if (l == 0) {
     ++observed_tokens_;
@@ -545,7 +764,7 @@ std::vector<Key> ExpertProfile::top_hot_experts_for_bucket(const ExpertModelLayo
 bool solve_reap_prune_plan(const ExpertModelLayout& a, const ExpertProfile& profile, const PruneOptions& opts,
                            PrunePlan& out, std::string& err, const ExpertProfile* anchor_profile) {
   err.clear();
-  if (!a.n_trunk_layers || a.n_trunk_layers > 40 || a.layers.size() != a.n_trunk_layers + a.has_mtp ||
+  if (!a.n_trunk_layers || a.n_trunk_layers > kMaxTrunkExpertLayers || a.layers.size() != a.n_trunk_layers + a.has_mtp ||
       profile.model_fingerprint() != a.model_fingerprint || profile.n_layers() < a.n_trunk_layers ||
       !(opts.target_keep_ratio > 0 && opts.target_keep_ratio <= 1) || opts.min_experts_per_layer < 8 ||
       opts.min_experts_per_layer > 256 || opts.min_experts_per_layer % 8 ||
@@ -584,7 +803,7 @@ bool solve_reap_prune_plan(const ExpertModelLayout& a, const ExpertProfile& prof
   uint32_t common_width = 256;
   for (auto& l : a.layers) {
     if (l.is_mtp && opts.preserve_mtp) continue;
-    if (l.n_experts < 8 || l.n_experts > 256 || l.n_experts % 8 || l.layer_idx >= 41 || !l.total_exp_bytes)
+    if (l.n_experts < 8 || l.n_experts > 256 || l.n_experts % 8 || l.layer_idx >= kMaxExpertLayers || !l.total_exp_bytes)
       return fail(err, "Invalid expert geometry");
     common_width = std::min(common_width, l.n_experts);
     auto& d = plan.layers.emplace_back();
@@ -908,11 +1127,13 @@ struct ExpertCacheManager::Impl {
           best = j;
         if (++candidates == 32) break;
       }
-      if (slots[best].tier == 1) {
-        slots[best].tier = 0;
-        if (protected_count) --protected_count;
+      if (best < slots.size()) {
+        if (slots[best].tier == 1) {
+          slots[best].tier = 0;
+          if (protected_count) --protected_count;
+        }
+        prot_hand = (best + 1) % slots.size();
       }
-      prot_hand = (best + 1) % slots.size();
       return best;
     }
   };
@@ -1329,13 +1550,13 @@ struct ExpertCacheManager::Impl {
     return true;
   }
   bool fill(uint32_t layer, const uint32_t* ids, uint32_t n, std::string& err) {
-    if (layer >= layout.n_trunk_layers || n > 64 || (!ids && n))
+    if (layer >= layout.n_trunk_layers || n > kMaxTrapMissingIds || (!ids && n))
       return fail(err, "Invalid routed expert request");
     auto& l = layout.layers[layer];
     auto& b = buckets[l.bucket_id];
-    std::array<bool, 256> seen{};
-    std::array<std::pair<int, size_t>, 64> jobs{};
-    std::array<uint8_t, 64> job_hit_l2{};
+    std::array<bool, kMaxExpertsPerLayer> seen{};
+    std::array<std::pair<int, size_t>, kMaxTrapMissingIds> jobs{};
+    std::array<uint8_t, kMaxTrapMissingIds> job_hit_l2{};
     size_t misses = 0, hits = 0;
     for (uint32_t i = 0; i < n; ++i)
       if (ids[i] >= l.n_experts) return fail(err, "Expert ID out of range");
@@ -1354,8 +1575,19 @@ struct ExpertCacheManager::Impl {
       b.touch_hit(s, tick, policy == CachePolicy::TWO_Q);
       ++hits;
     }
+    if (hits + misses > b.slots.size()) {
+      for (uint32_t i = 0; i < n; ++i) {
+        int sl = map[layer * 256 + ids[i]];
+        if (sl >= 0) b.slots[sl].pinned = false;
+      }
+      return fail(err, "Required experts exceed bucket slot capacity");
+    }
     for (size_t i = 0; i < misses; ++i) {
       auto j = b.victim(policy == CachePolicy::TWO_Q);
+      if (j >= b.slots.size()) {
+        for (auto& s : b.slots) s.pinned = false;
+        return fail(err, "No unpinned victim slot available");
+      }
       auto& s = b.slots[j];
       if (s.key >= 0) {
         // Exclusive victim promotion: copy evicted L1 expert into L2 asynchronously (zero L3 reads).
@@ -1443,12 +1675,12 @@ bool ExpertCacheManager::init(void* device, const std::string& path, const Exper
                               uint64_t budget, const ExpertProfile* profile, std::string& err) {
   err.clear();
   shutdown();
-  if (!device || !a.n_trunk_layers || a.n_trunk_layers > 40 || a.layers.size() < a.n_trunk_layers ||
-      a.buckets.empty() || a.buckets.size() > 4 || budget < minimum_pool(a))
+  if (!device || !a.n_trunk_layers || a.n_trunk_layers > kMaxTrunkExpertLayers || a.layers.size() < a.n_trunk_layers ||
+      a.buckets.empty() || a.buckets.size() > kMaxExpertBuckets || budget < minimum_pool(a))
     return fail(err, "Missing Metal device, invalid layout or insufficient expert budget");
   for (uint32_t i = 0; i < a.n_trunk_layers; ++i) {
     const auto& l = a.layers[i];
-    if (l.layer_idx != i || l.is_mtp || l.n_experts < 8 || l.n_experts > 256 ||
+    if (l.layer_idx != i || l.is_mtp || l.n_experts < 2 || l.n_experts > kMaxExpertsPerLayer ||
         l.bucket_id >= a.buckets.size())
       return fail(err, "Invalid cache layer");
     const auto& b = a.buckets[l.bucket_id];
@@ -1472,10 +1704,11 @@ bool ExpertCacheManager::init(void* device, const std::string& path, const Exper
   if (p->source.fd < 0 || fstat(p->source.fd, &st) || uint64_t(st.st_size) != a.file_size)
     return fail(err, "Cannot open matching expert source");
   fcntl(p->source.fd, F_NOCACHE, 1);
-  p->table = [p->device newBufferWithLength:40 * 256 * sizeof(int32_t) options:MTLResourceStorageModeShared];
+  p->table = [p->device newBufferWithLength:kMaxTrunkExpertLayers * kMaxExpertsPerLayer * sizeof(int32_t)
+                                   options:MTLResourceStorageModeShared];
   if (!p->table) return fail(err, "Metal slot table allocation failed");
   p->map = static_cast<int32_t*>(p->table.contents);
-  std::fill_n(p->map, 40 * 256, -1);
+  std::fill_n(p->map, kMaxTrunkExpertLayers * kMaxExpertsPerLayer, -1);
   // Open persistent exclusive L2 NVMe cache (if model is on external volume or override dir is set)
   // before L1 warmup so warmup can also benefit from already-persisted L2 entries.
   (void)p->open_or_create_l2();

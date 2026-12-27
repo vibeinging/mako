@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "md_expert.h"
 #include "md_tokenizer.h"
 
 namespace mdock {
@@ -27,10 +28,15 @@ struct LlmConfig {
   bool neox_rope = true;
   bool has_qk_norm = false;
   bool tie_word_embeddings = false;
+  uint32_t expert_count = 0;
+  uint32_t expert_used_count = 0;
+  uint32_t expert_inter_size = 0;
+  uint32_t shared_inter_size = 0;
+  bool norm_top_k_prob = false;
 };
 
 struct LlmLoadOptions {
-  uint32_t max_seq_len = 4096;
+  uint32_t max_seq_len = 0;  // 0 = auto (32768 >= 24GiB, 16384 >= 16GiB, 8192 < 16GiB; clamped to context_length)
   bool repack_q4k = true;  // Lossless Q4_K -> Apple SIMD Swizzled Q4_32 (~1.8x faster)
   std::string shader_path = "engine/metal/md_llm_kernels.metal";
   std::string cache_path = "build/engine/md_llm_kernels.binarchive";
@@ -40,6 +46,8 @@ struct LlmLoadOptions {
   std::function<void(uint64_t done_bytes, uint64_t total_bytes, uint64_t read_bps, bool external_vol)>
       progress_cb;
   std::function<void(const char* subphase, uint32_t done_layers, uint32_t total_layers)> stage_cb;
+  std::string memory_mode;            // "" / "auto" / "full" / "budget"
+  uint64_t memory_budget_bytes = 0;   // Explicit total budget when memory_mode == "budget"
 };
 
 struct LlmGenerateParams {
@@ -107,6 +115,18 @@ class NativeLlmEngine {
                 std::function<bool(int32_t token_id, const std::string& text)> on_token,
                 LlmStats& out_stats,
                 std::string& err);
+
+  // Dynamic Flash-MoE expert cache management (for qwen3moe / qwen2moe)
+  ExpertCacheStats expert_cache_stats() const;
+  uint32_t trim_expert_cache(double target_fraction = 0.60); // Returns total L1 expert slots freed
+  bool is_flash_moe_active() const;
+
+  // Extract last-token post-out_norm hidden embedding (optionally L2-normalized)
+  bool embed(const std::string& text,
+             std::vector<float>* out_vec,
+             int32_t* out_prompt_tokens = nullptr,
+             std::string* err = nullptr,
+             bool normalize = true);
 
  private:
   struct Impl;

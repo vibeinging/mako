@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SwiftUI
 import UserNotifications
 
@@ -28,12 +29,27 @@ final class MakoStore: ObservableObject {
     @Published var dashAlias: String = ""
     @Published var dashCurrency: String = "CNY"
     @Published var nativeStatus: NativeStatusResponse?
+    @Published var nativeModels: [NativeModelItem] = []
     @Published var slimProfiles: [String: NativeSlimItem] = [:]
     @Published var nativeBusyAction: String?
     @Published var hubState: HubStateResponse?
+    @Published var hubSearchResults: [HubSearchResult] = []
+    @Published var hubSearchLoading = false
+    @Published var hubSearchError: String?
+    @Published var hubLastSearchQuery: String = ""
+    @Published var hubLastSearchMirror: String = ""
+    @Published var hubRepoFilesCache: [String: HubFilesResponse] = [:]
+    @Published var hubRepoFilesLoading: Set<String> = []
+    @Published var hubRepoFilesError: [String: String] = [:]
+    @Published var updateState: UpdateStateResponse?
     @Published var themePreference: String = "system"
+    @Published var launchAtLogin: Bool = false
+    @Published var launchAtLoginStatusText: String = ""
+    @Published var keepInMenuBar: Bool = true
+    @Published var hideDockInBackground: Bool = false
     @Published var toastMessage: String?
     @Published var isRefreshing = false
+    var onResidencyPrefsChanged: (() -> Void)?
     private var notificationAuthRequested = false
 
     let servicePort: Int
@@ -76,6 +92,82 @@ final class MakoStore: ObservableObject {
             ?? UserDefaults.standard.string(forKey: "ModelDockTheme")
             ?? "system"
         self.themePreference = ["system", "light", "dark"].contains(saved) ? saved : "system"
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "MakoKeepInMenuBar") != nil {
+            self.keepInMenuBar = defaults.bool(forKey: "MakoKeepInMenuBar")
+        } else {
+            self.keepInMenuBar = true
+        }
+        self.hideDockInBackground = defaults.bool(forKey: "MakoHideDockInBackground")
+        refreshLaunchAtLoginStatus()
+    }
+
+    // MARK: - Launch at Login & Background Residency
+
+    func refreshLaunchAtLoginStatus() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            launchAtLogin = false
+            launchAtLoginStatusText = "仅打包后的 Mako.app 支持开机自启"
+            return
+        }
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            launchAtLogin = true
+            launchAtLoginStatusText = "已开启开机自启"
+        case .requiresApproval:
+            launchAtLogin = false
+            launchAtLoginStatusText = "需在「系统设置 › 通用 › 登录项」中允许 Mako"
+        case .notRegistered:
+            launchAtLogin = false
+            launchAtLoginStatusText = ""
+        case .notFound:
+            launchAtLogin = false
+            launchAtLoginStatusText = "请将 Mako.app 移至「应用程序」后开启"
+        @unknown default:
+            launchAtLogin = false
+            launchAtLoginStatusText = "开机自启状态暂不可用"
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            launchAtLogin = false
+            launchAtLoginStatusText = "仅打包后的 Mako.app 支持开机自启"
+            showToast(launchAtLoginStatusText)
+            onResidencyPrefsChanged?()
+            return
+        }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            refreshLaunchAtLoginStatus()
+            if enabled && SMAppService.mainApp.status == .requiresApproval {
+                showToast("请在「系统设置 › 通用 › 登录项」中允许 Mako")
+            } else {
+                showToast(launchAtLogin ? "已开启开机自启" : "已关闭开机自启")
+            }
+        } catch {
+            refreshLaunchAtLoginStatus()
+            let detail = error.localizedDescription
+            launchAtLoginStatusText = detail.isEmpty ? "无法更改开机自启设置（请确认 Mako.app 位于「应用程序」中）" : "无法更改开机自启：\(detail)"
+            showToast(launchAtLoginStatusText)
+        }
+        onResidencyPrefsChanged?()
+    }
+
+    func setKeepInMenuBar(_ enabled: Bool) {
+        keepInMenuBar = enabled
+        UserDefaults.standard.set(enabled, forKey: "MakoKeepInMenuBar")
+        onResidencyPrefsChanged?()
+    }
+
+    func setHideDockInBackground(_ enabled: Bool) {
+        hideDockInBackground = enabled
+        UserDefaults.standard.set(enabled, forKey: "MakoHideDockInBackground")
+        onResidencyPrefsChanged?()
     }
 
     // MARK: - Startup & Lifecycle
@@ -140,6 +232,7 @@ final class MakoStore: ObservableObject {
             "--parent", String(ProcessInfo.processInfo.processIdentifier),
             "--port", String(servicePort),
             "--native-port", String(nativePort),
+            "--app-bundle", Bundle.main.bundlePath,
         ]
         var env = ProcessInfo.processInfo.environment
         env["MAKO_APP_NAME"] = appDisplayName
@@ -238,7 +331,8 @@ final class MakoStore: ObservableObject {
                     || !(self.nativeStatus?.status?.loadingModel ?? "").isEmpty
                     || self.nativeStatus?.status?.busy == true
                 let hasRunningDownload = (self.hubState?.jobs ?? []).contains { $0.state == "running" }
-                let intervalNS: UInt64 = (hasActiveNativeLoad || hasRunningDownload) ? 1_000_000_000 : 5_000_000_000
+                let hasActiveUpdate = self.updateState?.state == "downloading" || self.updateState?.state == "verifying"
+                let intervalNS: UInt64 = (hasActiveNativeLoad || hasRunningDownload || hasActiveUpdate) ? 1_000_000_000 : 5_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNS)
                 guard !Task.isCancelled else { return }
                 await self.refreshAll(includeHub: hasRunningDownload || self.activeSheet?.id == "modelHub")
@@ -257,6 +351,7 @@ final class MakoStore: ObservableObject {
         async let natTask: NativeStatusResponse? = try? apiRequest("native/status?models=0")
         async let dashTask: DashboardResponse? = wantDash ? (try? fetchDashboard()) : nil
         async let hubTask: HubStateResponse? = wantHub ? (try? apiRequest("hub/state")) : nil
+        async let updTask: UpdateStateResponse? = try? apiRequest("update/state")
 
         if let st = await stTask {
             appState = st
@@ -271,6 +366,9 @@ final class MakoStore: ObservableObject {
         if let hub = await hubTask {
             handleHubTransitions(hub)
             hubState = hub
+        }
+        if let upd = await updTask {
+            updateState = upd
         }
     }
 
@@ -297,7 +395,33 @@ final class MakoStore: ObservableObject {
                 out.append(item)
             }
         }
+        nativeModels = out
         return out
+    }
+
+    func refreshNativeModels() async {
+        _ = await fetchNativeModelsSnapshot()
+    }
+
+    func importLocalNativeModel(_ model: NativeModelItem) async {
+        guard nativeBusyAction == nil else { return }
+        nativeBusyAction = "bootstrap"
+        defer { nativeBusyAction = nil }
+        do {
+            let res: NativeBootstrapResponse = try await apiRequest(
+                "native/bootstrap",
+                method: "POST",
+                jsonBody: ["models": [model.id]],
+                timeout: 30
+            )
+            await refreshAll()
+            _ = await fetchNativeModelsSnapshot()
+            chatController.notifyStateChanged()
+            let added = res.added?.count ?? 0
+            showToast(added > 0 ? "已导入 \(model.name ?? model.id) 到模型库" : "该模型已在模型库中")
+        } catch {
+            showToast(error.localizedDescription)
+        }
     }
 
     func postBackgroundNotification(title: String, body: String) {
@@ -725,22 +849,176 @@ final class MakoStore: ObservableObject {
         filename: String = "",
         mirror: String = "hf",
         targetDir: String = "",
-        sha256: String = "",
+        sha256: String? = nil,
         displayName: String = ""
     ) async throws -> HubJobItem {
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "url": url,
             "hf_repo": hfRepo,
             "filename": filename,
             "mirror": mirror,
             "target_dir": targetDir,
-            "sha256": sha256,
             "display_name": displayName,
         ]
+        if let cleanSHA = sha256?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanSHA.isEmpty {
+            body["sha256"] = cleanSHA
+        }
         let job: HubJobItem = try await apiRequest("hub/download", method: "POST", jsonBody: body)
         prevHubJobStates[job.id] = job.state
         await refreshHub()
         return job
+    }
+
+    func searchHubModels(query: String, mirror: String, limit: Int = 15) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            hubSearchResults = []
+            hubSearchError = nil
+            hubLastSearchQuery = ""
+            return
+        }
+        hubSearchLoading = true
+        hubSearchError = nil
+        hubLastSearchQuery = trimmed
+        hubLastSearchMirror = mirror
+        defer { hubSearchLoading = false }
+
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "mirror", value: mirror),
+            URLQueryItem(name: "limit", value: String(max(1, min(limit, 50)))),
+        ]
+        let qs = comps.percentEncodedQuery ?? ""
+        do {
+            let resp: HubSearchResponse = try await apiRequest("hub/search?\(qs)", timeout: 25)
+            if hubLastSearchQuery == trimmed && hubLastSearchMirror == mirror {
+                hubSearchResults = resp.results ?? []
+            }
+        } catch {
+            if hubLastSearchQuery == trimmed && hubLastSearchMirror == mirror {
+                hubSearchError = error.localizedDescription
+                hubSearchResults = []
+            }
+        }
+    }
+
+    func hubFilesCacheKey(repo: String, mirror: String) -> String {
+        "\(mirror)|\(repo)"
+    }
+
+    func fetchHubRepoFiles(repo: String, mirror: String, force: Bool = false) async {
+        let key = hubFilesCacheKey(repo: repo, mirror: mirror)
+        if !force && hubRepoFilesCache[key] != nil {
+            return
+        }
+        guard !hubRepoFilesLoading.contains(key) else { return }
+        hubRepoFilesLoading.insert(key)
+        hubRepoFilesError.removeValue(forKey: key)
+        defer { hubRepoFilesLoading.remove(key) }
+
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "repo", value: repo),
+            URLQueryItem(name: "mirror", value: mirror),
+        ]
+        let qs = comps.percentEncodedQuery ?? ""
+        do {
+            let resp: HubFilesResponse = try await apiRequest("hub/files?\(qs)", timeout: 25)
+            hubRepoFilesCache[key] = resp
+        } catch {
+            hubRepoFilesError[key] = error.localizedDescription
+        }
+    }
+
+    // MARK: - Project .env.mako Generation
+
+    func pickProjectDirectoryForEnvMako(parentWindow: NSWindow? = nil) async -> String? {
+        await withCheckedContinuation { continuation in
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.prompt = "生成 .env.mako"
+            panel.message = "选择项目目录，将仅写入本机 Mako 网关地址与模型别名（不含真实云端 Key）"
+            if let win = parentWindow ?? NSApp.keyWindow {
+                panel.beginSheetModal(for: win) { resp in
+                    continuation.resume(returning: resp == .OK ? panel.url?.path : nil)
+                }
+            } else {
+                let resp = panel.runModal()
+                continuation.resume(returning: resp == .OK ? panel.url?.path : nil)
+            }
+        }
+    }
+
+    func writeProjectEnvMako(directory: String, route: RouteItem) throws -> [String] {
+        let dirURL = URL(fileURLWithPath: directory, isDirectory: true)
+        let envURL = dirURL.appendingPathComponent(".env.mako")
+        let fm = FileManager.default
+        let exeURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/mako-service")
+
+        if fm.isExecutableFile(atPath: exeURL.path) {
+            let jsonURL = dirURL.appendingPathComponent("mako.json")
+            if !fm.fileExists(atPath: envURL.path) && !fm.fileExists(atPath: jsonURL.path) {
+                let proc = Process()
+                proc.executableURL = exeURL
+                proc.arguments = ["connect", "--route", route.alias, "--dir", directory]
+                var env = ProcessInfo.processInfo.environment
+                env["MAKO_PORT"] = String(servicePort)
+                proc.environment = env
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                try proc.run()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    return [envURL.path, jsonURL.path]
+                }
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !errText.isEmpty {
+                    throw MakoAPIError.message(errText)
+                }
+            }
+        }
+
+        let base = (appState?.baseURL.isEmpty == false) ? appState!.baseURL : (baseURL.isEmpty ? "http://127.0.0.1:\(servicePort)" : baseURL)
+        let acct = account(for: route.accountID)
+        let isAnthropic = acct?.protocol == "anthropic"
+        let content: String
+        if isAnthropic {
+            content = """
+            ANTHROPIC_BASE_URL=\(base)
+            ANTHROPIC_AUTH_TOKEN=mako-local
+            ANTHROPIC_API_KEY=mako-local
+            ANTHROPIC_MODEL=\(route.alias)
+            """ + "\n"
+        } else {
+            content = """
+            OPENAI_BASE_URL=\(base)/v1
+            OPENAI_API_KEY=mako-local
+            OPENAI_MODEL=\(route.alias)
+            """ + "\n"
+        }
+
+        if fm.fileExists(atPath: envURL.path) {
+            throw MakoAPIError.message("\(envURL.path) 已存在，为避免覆盖现有配置未做修改")
+        }
+        guard let data = content.data(using: .utf8) else {
+            throw MakoAPIError.message("无法编码配置文件内容")
+        }
+        let ok = fm.createFile(
+            atPath: envURL.path,
+            contents: data,
+            attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]
+        )
+        guard ok else {
+            throw MakoAPIError.message("无法写入 \(envURL.path)，请检查目录权限")
+        }
+        return [envURL.path]
     }
 
     func cancelHubJob(id: String, deletePart: Bool) async throws {
@@ -751,6 +1029,74 @@ final class MakoStore: ObservableObject {
             jsonBody: ["id": id, "delete_part": deletePart]
         )
         await refreshHub()
+    }
+
+    // MARK: - Self-Updater Actions
+
+    func refreshUpdateState() async {
+        if let st: UpdateStateResponse = try? await apiRequest("update/state") {
+            updateState = st
+        }
+    }
+
+    func checkForUpdates() async {
+        if var cur = updateState {
+            cur.state = "checking"
+            cur.error = nil
+            updateState = cur
+        }
+        do {
+            let st: UpdateStateResponse = try await apiRequest("update/check", method: "POST", jsonBody: [:], timeout: 25)
+            updateState = st
+        } catch {
+            showToast(error.localizedDescription)
+            await refreshUpdateState()
+        }
+    }
+
+    func startUpdateDownload() async {
+        do {
+            let st: UpdateStateResponse = try await apiRequest("update/download", method: "POST", jsonBody: [:], timeout: 25)
+            updateState = st
+        } catch {
+            showToast(error.localizedDescription)
+            await refreshUpdateState()
+        }
+    }
+
+    func cancelUpdateDownload() async {
+        do {
+            let st: UpdateStateResponse = try await apiRequest("update/cancel", method: "POST", jsonBody: [:], timeout: 15)
+            updateState = st
+            showToast("已取消更新下载")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func saveUpdatePrefs(autoCheck: Bool? = nil, skippedVersion: String? = nil) async {
+        var body: [String: Any] = [:]
+        if let autoCheck { body["auto_check"] = autoCheck }
+        if let skippedVersion { body["skipped_version"] = skippedVersion }
+        do {
+            let st: UpdateStateResponse = try await apiRequest("update/prefs", method: "POST", jsonBody: body, timeout: 15)
+            updateState = st
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func installUpdateAndRelaunch() async {
+        do {
+            let st: UpdateStateResponse = try await apiRequest("update/install", method: "POST", jsonBody: [:], timeout: 20)
+            updateState = st
+            showToast("正在应用更新并重启 Mako…")
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            NSApp.terminate(nil)
+        } catch {
+            showToast(error.localizedDescription)
+            await refreshUpdateState()
+        }
     }
 
     // MARK: - Chat Navigation

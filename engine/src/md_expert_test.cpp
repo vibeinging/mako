@@ -47,15 +47,16 @@ struct Fixture {
     t.rel_offset = offset;
     offset = (offset + t.n_bytes + 63) & ~63ull;
   }
-  explicit Fixture(const std::string& path) : stream(path, std::ios::binary) {
+  explicit Fixture(const std::string& path, uint32_t n_layers = layers, uint32_t n_width = width)
+      : stream(path, std::ios::binary) {
     tensor("per_layer_token_embd.weight", GgmlType::Q5_0, {128, 19});
     tensor("token_embd.weight", GgmlType::F16, {256, 17});
-    for (unsigned l = 0; l < layers; ++l) {
+    for (unsigned l = 0; l < n_layers; ++l) {
       auto p = "blk." + std::to_string(l) + ".ffn_";
-      tensor(p + "gate_inp.weight", GgmlType::F32, {256, width});
-      tensor(p + "gate_exps.weight", GgmlType::Q4_K, {256, 256, width});
-      tensor(p + "up_exps.weight", GgmlType::Q4_K, {256, 256, width});
-      tensor(p + "down_exps.weight", l % 2 ? GgmlType::Q6_K : GgmlType::Q4_K, {256, 256, width});
+      tensor(p + "gate_inp.weight", GgmlType::F32, {256, n_width});
+      tensor(p + "gate_exps.weight", GgmlType::Q4_K, {256, 256, n_width});
+      tensor(p + "up_exps.weight", GgmlType::Q4_K, {256, 256, n_width});
+      tensor(p + "down_exps.weight", l % 2 ? GgmlType::Q6_K : GgmlType::Q4_K, {256, 256, n_width});
     }
     put(0x46554747u);
     put(3u);
@@ -87,7 +88,7 @@ struct Fixture {
     unsigned seed = 1;
     for (auto& t : tensors) {
       stream.seekp(base + t.rel_offset);
-      auto n = t.name.starts_with("blk.") ? width : 1u;
+      auto n = t.name.starts_with("blk.") ? n_width : 1u;
       for (unsigned i = 0; i < n; ++i) {
         std::string bytes(t.n_bytes / n, char(seed + i));
         bytes.back() = char(seed + i + 1);
@@ -104,7 +105,7 @@ void verify_cache(ExpertCacheManager& c, const ExpertModelLayout& a, const GgufF
   uint64_t resident = 0;
   for (auto& l : a.layers) {
     auto b = l.bucket_id;
-    for (unsigned e = 0; e < width; ++e) {
+    for (unsigned e = 0; e < l.n_experts; ++e) {
       auto j = map[l.layer_idx * 256 + e];
       if (j < 0) continue;
       assert(uint32_t(j) < c.bucket_capacity_slots(b));
@@ -118,6 +119,60 @@ void verify_cache(ExpertCacheManager& c, const ExpertModelLayout& a, const GgufF
     }
   }
   assert(resident == c.stats().resident_bytes);
+}
+void test_wide_trap(const std::string& root) {
+  static_assert(kMaxTrapMissingIds == 256u, "kMaxTrapMissingIds must be 256 for B=64/128 dynamic prefill");
+  static_assert(sizeof(ExpertTrapState) == (6u + 2u * 256u) * sizeof(uint32_t),
+                "ExpertTrapState must match 256-slot ABI");
+  const std::string wide_path = root + "/wide256.gguf";
+  Fixture wide_fix(wide_path, 2u, 256u);
+  GgufFile g;
+  ExpertModelLayout a;
+  std::string err;
+  assert(g.open(wide_path, err) && inspect_qwen4_expert_layout(g, a, err));
+  assert(a.layers[0].n_experts == 256u);
+  a.is_external_volume = true;
+
+  auto device = MTLCreateSystemDefaultDevice();
+  assert(device);
+  ExpertCacheManager cache;
+  setenv("MAKO_L2_CACHE", "0", 1);
+  setenv("MAKO_EXTERNAL_WARM_MIB", "0", 1);  // leave all L1 slots empty so all 120 requested experts miss
+  // Allocate 160 slots per bucket (> 120 required, < 256 total) to exercise >64 misses and capacity check.
+  const uint64_t pool_160 = 160ull * (a.buckets[0].total_exp_bytes + a.buckets[1].total_exp_bytes);
+  assert(cache.init(device, g.path(), a, pool_160, nullptr, err));
+  assert(cache.bucket_capacity_slots(0) >= 160u);
+  assert(cache.stats().resident_bytes == 0u);
+
+  // Resolve a single-layer trap with 120 unique missing experts (> old 64 limit).
+  uint32_t req120[120];
+  for (uint32_t i = 0; i < 120u; ++i) req120[i] = i * 2u;  // 0, 2, 4, ..., 238
+  assert(cache.ensure_layer_experts(0, req120, 120u, err));
+  assert(cache.stats().layer_traps == 1u);
+  assert(cache.stats().expert_misses == 120u);
+  auto* smap = contents<int32_t>(cache.slot_table_buf());
+  for (uint32_t e : req120) assert(smap[0 * 256 + e] >= 0);
+  verify_cache(cache, a, g);
+
+  // Second fill with 60 hits + 60 new misses (120 unique total) must preserve all 120 cleanly.
+  uint32_t req120_mix[120];
+  for (uint32_t i = 0; i < 60u; ++i) req120_mix[i] = i * 2u;
+  for (uint32_t i = 0; i < 60u; ++i) req120_mix[60u + i] = i * 2u + 1u;
+  assert(cache.ensure_layer_experts(0, req120_mix, 120u, err));
+  for (uint32_t e : req120_mix) assert(smap[0 * 256 + e] >= 0);
+  verify_cache(cache, a, g);
+
+  // Requesting more unique experts than bucket capacity (200 > 160) must fail cleanly without OOB.
+  uint32_t req200[200];
+  std::iota(req200, req200 + 200u, 0u);
+  assert(!cache.ensure_layer_experts(0, req200, 200u, err));
+  verify_cache(cache, a, g);
+
+  cache.shutdown();
+  unsetenv("MAKO_EXTERNAL_WARM_MIB");
+  unsetenv("MAKO_L2_CACHE");
+  reinterpret_cast<void (*)(void*, SEL)>(objc_msgSend)(device, sel_registerName("release"));
+  fs::remove(wide_path);
 }
 void test_cache(const GgufFile& g, ExpertModelLayout a, ExpertProfile& profile) {
   auto device = MTLCreateSystemDefaultDevice();
@@ -472,6 +527,7 @@ void run(const std::string& root) {
   assert(!loaded->load_from_file(file, fp) && loaded->observed_tokens() == 3);
   assert(profile->save_to_file(file));
   test_cache(g, a, *profile);
+  test_wide_trap(root);
   PruneOptions opts;
   opts.source_gguf = path;
   PrunePlan plan;
@@ -604,6 +660,145 @@ void run(const std::string& root) {
     auto cmd = "/tmp/md_prune --model " + path + " --profile " + file + " --out " + dir + "/cli.gguf";
     assert(system((cmd + " --dry-run").c_str()) == 0 && !fs::exists(dir + "/cli.gguf"));
     assert(system((cmd + " --standalone --uniform").c_str()) == 0 && fs::exists(dir + "/cli.gguf"));
+  }
+
+  // ---- General MoE Tests: 48-layer qwen3moe (ProfileV2 + 64-layer slot_table) & 60-expert qwen2moe ----
+  {
+    auto write_general_moe_fixture = [](const std::string& out_path, const std::string& arch,
+                                        uint32_t n_layers, uint32_t n_experts, uint32_t H, uint32_t I,
+                                        bool include_inter_kv, GgmlType gate_t, GgmlType up_t, GgmlType down_t) {
+      std::ofstream s(out_path, std::ios::binary);
+      auto put = [&](auto v) { s.write(reinterpret_cast<const char*>(&v), sizeof v); };
+      auto str = [&](const std::string& v) { put(uint64_t(v.size())); s << v; };
+      std::vector<GgufTensorInfo> ts;
+      uint64_t off = 0;
+      auto add_t = [&](const std::string& name, GgmlType ty, std::initializer_list<uint64_t> dims) {
+        auto& t = ts.emplace_back();
+        t.name = name;
+        t.type = ty;
+        t.n_dims = static_cast<uint32_t>(dims.size());
+        std::copy(dims.begin(), dims.end(), t.dims);
+        t.n_elements = std::accumulate(dims.begin(), dims.end(), uint64_t(1), std::multiplies<>());
+        t.n_bytes = t.n_elements / ggml_type_block_size(ty) * ggml_type_byte_size(ty);
+        t.rel_offset = off;
+        off = (off + t.n_bytes + 31ull) & ~31ull;
+      };
+      add_t("token_embd.weight", GgmlType::F16, {H, 16});
+      for (uint32_t l = 0; l < n_layers; ++l) {
+        std::string p = "blk." + std::to_string(l) + ".ffn_";
+        add_t(p + "gate_inp.weight", GgmlType::F32, {H, n_experts});
+        add_t(p + "gate_exps.weight", gate_t, {H, I, n_experts});
+        add_t(p + "up_exps.weight", up_t, {H, I, n_experts});
+        add_t(p + "down_exps.weight", down_t, {I, H, n_experts});
+      }
+      put(0x46554747u);
+      put(3u);
+      put(uint64_t(ts.size()));
+      put(uint64_t(include_inter_kv ? 7 : 6));
+      str("general.architecture"); put(8u); str(arch);
+      str("general.alignment"); put(4u); put(32u);
+      str(arch + ".block_count"); put(4u); put(n_layers);
+      str(arch + ".embedding_length"); put(4u); put(H);
+      str(arch + ".expert_count"); put(4u); put(n_experts);
+      str(arch + ".expert_used_count"); put(4u); put(4u);
+      if (include_inter_kv) {
+        str(arch + ".expert_feed_forward_length"); put(4u); put(I);
+      }
+      for (auto& t : ts) {
+        str(t.name);
+        put(t.n_dims);
+        for (uint32_t d = 0; d < t.n_dims; ++d) put(t.dims[d]);
+        put(uint32_t(t.type));
+        put(t.rel_offset);
+      }
+      uint64_t base = (uint64_t(s.tellp()) + 31ull) & ~31ull;
+      unsigned seed = 3;
+      for (auto& t : ts) {
+        s.seekp(static_cast<std::streamoff>(base + t.rel_offset));
+        std::vector<uint8_t> data(static_cast<size_t>(t.n_bytes));
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((seed + i * 7u) & 0xFFu);
+        s.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        seed += 19;
+      }
+      s.close();
+      assert(s);
+    };
+
+    auto device = MTLCreateSystemDefaultDevice();
+    assert(device);
+    setenv("MAKO_L2_CACHE", "0", 1);
+
+    // A) 48-layer qwen3moe (Q8_0) + ProfileV2 save/load + Trap-and-Resume at layer 47
+    const std::string q3_48_path = root + "/qwen3moe_48l.gguf";
+    write_general_moe_fixture(q3_48_path, "qwen3moe", 48u, 16u, 32u, 32u, true,
+                              GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::F16);
+    GgufFile g48;
+    ExpertLayout lay48;
+    assert(g48.open(q3_48_path, err) && inspect_general_moe_expert_layout(g48, &lay48, &err));
+    assert(lay48.n_trunk_layers == 48u && lay48.layers.size() == 48u && lay48.buckets.size() == 1u);
+    assert(lay48.layers[47].layer_idx == 47u && lay48.layers[47].n_experts == 16u);
+    assert(lay48.layers[47].gu_fmt == static_cast<uint32_t>(ExpertQuantType::Q8_0));
+    assert(lay48.layers[47].down_fmt == static_cast<uint32_t>(ExpertQuantType::F16));
+
+    // ProfileV2 persistence (> 41 layers)
+    auto prof48 = std::make_unique<ExpertProfile>();
+    std::vector<uint32_t> w48(48u, 16u);
+    prof48->reset(lay48.model_fingerprint, 48u, w48.data());
+    uint32_t eids47[4] = {1, 5, 9, 15};
+    float sal47[4] = {2.0f, 3.0f, 4.0f, 5.0f};
+    prof48->record_layer_token(0, eids47, sal47, 4, true);
+    prof48->record_layer_token(47, eids47, sal47, 4, true);
+    const std::string p48_file = root + "/prof48.eprof";
+    assert(prof48->save_to_file(p48_file));
+    auto prof48_loaded = std::make_unique<ExpertProfile>();
+    assert(prof48_loaded->load_from_file(p48_file, lay48.model_fingerprint));
+    assert(prof48_loaded->n_layers() == 48u && prof48_loaded->hits(47, 15) == 1u &&
+           prof48_loaded->saliency(47, 15) == 5.0);
+
+    // Dynamic Flash-MoE cache with tight budget (24 slots across 48 * 16 = 768 logical experts)
+    ExpertCacheManager cache48;
+    const uint64_t tight_budget48 = 24ull * lay48.buckets[0].total_exp_bytes;
+    assert(cache48.init(device, g48.path(), lay48, tight_budget48, prof48_loaded.get(), err));
+    assert(cache48.bucket_capacity_slots(0) == 24u);
+    // Trap on layer 47 (beyond old 40-layer boundary!), then layer 0, then layer 47 again -> hits + evictions
+    uint32_t req47[4] = {0, 5, 10, 15};
+    assert(cache48.ensure_layer_experts(47, req47, 4, err));
+    assert(cache48.ensure_layer_experts(47, req47, 4, err));  // must hit 100%
+    uint32_t req_other[16];
+    std::iota(req_other, req_other + 16u, 0u);
+    assert(cache48.ensure_layer_experts(12, req_other, 16, err));
+    assert(cache48.ensure_layer_experts(35, req_other, 16, err));  // forces eviction
+    assert(cache48.ensure_layer_experts(47, req47, 4, err));
+    assert(cache48.stats().layer_traps > 0 && cache48.stats().layer_hits > 0);
+    verify_cache(cache48, lay48, g48);
+    cache48.shutdown();
+
+    // B) 60-expert qwen2moe (non-%8 expert count, omitted expert_feed_forward_length, mixed Q5_0/Q4_0/F32)
+    const std::string q2_60_path = root + "/qwen2moe_60e.gguf";
+    write_general_moe_fixture(q2_60_path, "qwen2moe", 4u, 60u, 32u, 64u, false,
+                              GgmlType::Q5_0, GgmlType::Q4_0, GgmlType::F32);
+    GgufFile g60;
+    ExpertLayout lay60;
+    assert(g60.open(q2_60_path, err) && inspect_general_moe_expert_layout(g60, &lay60, &err));
+    assert(lay60.n_trunk_layers == 4u && lay60.moe_inter_dim == 64u && lay60.layers[0].n_experts == 60u);
+    assert(lay60.layers[0].gu_fmt == static_cast<uint32_t>(ExpertQuantType::Q5_0));
+    assert(lay60.layers[0].up_fmt == static_cast<uint32_t>(ExpertQuantType::Q4_0));
+    assert(lay60.layers[0].down_fmt == static_cast<uint32_t>(ExpertQuantType::F32));
+
+    ExpertCacheManager cache60;
+    const uint64_t tight_budget60 = 60ull * lay60.buckets[0].total_exp_bytes;
+    assert(cache60.init(device, g60.path(), lay60, tight_budget60, nullptr, err));
+    uint32_t req60[4] = {0, 19, 41, 59};
+    assert(cache60.ensure_layer_experts(3, req60, 4, err));
+    assert(cache60.ensure_layer_experts(3, req60, 4, err));
+    verify_cache(cache60, lay60, g60);
+    cache60.shutdown();
+
+    unsetenv("MAKO_L2_CACHE");
+    reinterpret_cast<void (*)(void*, SEL)>(objc_msgSend)(device, sel_registerName("release"));
+    fs::remove(q3_48_path);
+    fs::remove(q2_60_path);
+    fs::remove(p48_file);
   }
 }
 }  // namespace

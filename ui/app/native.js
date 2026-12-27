@@ -55,6 +55,17 @@
     return source ? String(source) : '本机存储';
   }
 
+  function archBadge(arch, supported = true) {
+    const key = String(arch || '').toLowerCase().trim();
+    if (key === 'bert') {
+      return { label: '向量 · bert', tone: 'info', kind: 'embedding', hint: '支持 /v1/embeddings' };
+    }
+    if (!supported) {
+      return { label: key ? `不支持生成 · ${key}` : '不支持', tone: 'paused', kind: 'unsupported', hint: '仅索引（非对话模型）' };
+    }
+    return { label: key || 'gguf', tone: '', kind: 'chat', hint: '' };
+  }
+
   function memoryPressureBadge(pressure) {
     const key = String(pressure || '').toLowerCase().trim();
     if (key === 'normal') return { label: '内存正常', tone: 'success' };
@@ -225,6 +236,7 @@
       formatMs,
       formatPercent,
       sourceLabel,
+      archBadge,
       memoryPressureBadge,
       specBadge,
       formatSpecFoot,

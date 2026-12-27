@@ -6,13 +6,13 @@ using namespace metal;
 // Shared ABI with md_expert.h. Slot 30 stays bound for the entire serial encoder.
 struct ExpertTrapState {
     uint32_t epoch, tripped, miss_layer, batch_size, required_count, missing_count;
-    uint32_t required_ids[64], missing_ids[64];
+    uint32_t required_ids[256], missing_ids[256];
 };
 struct ExpertStepSlotObs {
     uint32_t logical_eid;
     float saliency;
 };
-static_assert(sizeof(ExpertTrapState) == 536 && sizeof(ExpertStepSlotObs) == 8, "Expert ABI");
+static_assert(sizeof(ExpertTrapState) == 2072 && sizeof(ExpertStepSlotObs) == 8, "Expert ABI");
 
 // Called by lane zero after selection. On a miss leave every ID logical so the
 // host can rebind the schedule after eviction, including hits moved by the fill.
@@ -5474,21 +5474,66 @@ kernel void q4e_moe_topk_mb(
         tg_flat_ts[pos] = uint16_t((b << 4) | k);
     }
 
-    // Phase 4: Flash-MoE trap check & observation logging
-    if (B <= 8u) {
-        if (tid == 0u) {
-            bool hit = q4e_route_slots(expert_ids, expert_wts, slot_table, trap, step_obs, layer_idx, B);
-            tg_meta[0] = uint32_t(hit);
+    // Phase 4: Parallel 256-thread Flash-MoE trap check & observation logging (1 <= B <= 512)
+    {
+        const bool my_req  = (my_cnt > 0u);
+        const bool my_miss = my_req && (slot_table[tid] < 0);
+        const bool sg_miss = simd_any(my_miss);
+        if (lane == 0u) sg_sums[sg_id] = uint32_t(sg_miss);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            bool any_m = simd_any((lane < 8u) && (sg_sums[lane] != 0u));
+            if (lane == 0u) tg_meta[0] = any_m ? 0u : 1u;
         }
-    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t hit_flag = tg_meta[0];
         for (uint32_t idx = tid; idx < n_pairs; idx += 256u) {
             uint32_t eid = uint32_t(tg_eids[idx]);
             step_obs[idx] = ExpertStepSlotObs{eid, expert_wts[idx]};
-            expert_ids[idx] = uint32_t(slot_table[eid]);
+            if (hit_flag != 0u) {
+                expert_ids[idx] = uint32_t(slot_table[eid]);
+            }
         }
-        if (tid == 0u) tg_meta[0] = 1u;
+
+        if (hit_flag == 0u && trap != nullptr) {
+            const uint32_t r_val = my_req ? 1u : 0u;
+            const uint32_t r_in  = simd_prefix_exclusive_sum(r_val);
+            if (lane == 31u) sg_sums[sg_id] = r_in + r_val;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u) {
+                uint32_t s  = (lane < 8u) ? sg_sums[lane] : 0u;
+                uint32_t sp = simd_prefix_exclusive_sum(s);
+                if (lane < 8u) sg_sums[lane] = sp;
+                if (lane == 7u) trap->required_count = sp + s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (my_req) {
+                trap->required_ids[sg_sums[sg_id] + r_in] = tid;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint32_t m_val = my_miss ? 1u : 0u;
+            const uint32_t m_in  = simd_prefix_exclusive_sum(m_val);
+            if (lane == 31u) sg_sums[sg_id] = m_in + m_val;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u) {
+                uint32_t s  = (lane < 8u) ? sg_sums[lane] : 0u;
+                uint32_t sp = simd_prefix_exclusive_sum(s);
+                if (lane < 8u) sg_sums[lane] = sp;
+                if (lane == 7u) trap->missing_count = sp + s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (my_miss) {
+                trap->missing_ids[sg_sums[sg_id] + m_in] = tid;
+            }
+            if (tid == 0u) {
+                trap->miss_layer = layer_idx;
+                trap->batch_size = B;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint32_t all_hit = tg_meta[0];
     const uint32_t n_sh_cold = (hot_enable != 0u) ? 0u : ((B + 3u) >> 2);
