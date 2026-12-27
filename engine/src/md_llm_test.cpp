@@ -685,8 +685,8 @@ int main(int argc, char** argv) {
     add_q4k(pfx + "ffn_down.weight", cpu.H, cpu.I, s + 14, lw.w_down);
   }
 
-  // Write valid GGUF v3 file
-  {
+  // Share identical weights between the short parity and long Quest fixtures.
+  auto write_gqa_fixture = [&](uint32_t context_length) {
     GgufWriter w;
     w.put<uint32_t>(0x46554747u); // GGUF
     w.put<uint32_t>(3u);
@@ -707,7 +707,7 @@ int main(int argc, char** argv) {
     w.kv_u32("qwen3.attention.head_count", cpu.n_heads);
     w.kv_u32("qwen3.attention.head_count_kv", cpu.n_kv_heads);
     w.kv_u32("qwen3.attention.key_length", cpu.D);
-    w.kv_u32("qwen3.context_length", cpu.max_seq);
+    w.kv_u32("qwen3.context_length", context_length);
     w.kv_f32("qwen3.rope.freq_base", cpu.freq_base);
     w.kv_f32("qwen3.attention.layer_norm_rms_epsilon", cpu.eps);
     w.kv_str("tokenizer.ggml.model", "gpt2");
@@ -735,7 +735,9 @@ int main(int argc, char** argv) {
     }
     std::ofstream ofs(tmp_gguf, std::ios::binary);
     ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
-  }
+    return ofs.good();
+  };
+  if (!write_gqa_fixture(cpu.max_seq)) return 2;
 
   // Run CPU reference over 8 sequential tokens (verifies KV cache + RoPE across pos=0..7!)
   std::vector<uint32_t> seq = {7, 42, 13, 99, 256, 3, 511, 88};
@@ -1943,7 +1945,7 @@ int main(int argc, char** argv) {
         w.kv_u32("qwen3moe.attention.head_count", NH);
         w.kv_u32("qwen3moe.attention.head_count_kv", NKV);
         w.kv_u32("qwen3moe.attention.key_length", D);
-        w.kv_u32("qwen3moe.context_length", MS);
+        w.kv_u32("qwen3moe.context_length", 4096u);
         w.kv_f32("qwen3moe.rope.freq_base", 1000000.0f);
         w.kv_f32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
         w.kv_u32("qwen3moe.expert_count", E);
@@ -2056,6 +2058,56 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(cst.layer_traps),
                     trimmed, pass8b ? "PASS" : "FAIL");
         if (!pass8b) all_ok = false;
+
+        // Keep the expert slot budget fixed when replacing the short full KV allocation.
+        mdock::NativeLlmEngine paged;
+        auto opt_paged = opt_dyn;
+        opt_paged.max_seq_len = 4096;
+        opt_paged.kv_config.mode = mdock::FlashKvMode::FLASH_KV;
+        opt_paged.memory_budget_bytes += uint64_t(L) *
+            (2ull * NKV * (4160 - MS) * D * 2 + 4160 * 4 + NH * D * 2);
+        std::vector<int32_t> generated;
+        std::vector<float> logits;
+        bool pass8c = paged.load(dyn_gguf, opt_paged, err) && paged.flash_kv_stats().active &&
+                      run_case(paged, "1", generated, logits) && generated == g_full_b1 &&
+                      logits.size() == V && diff_vec(logits, l_full_b1) < 1e-3 &&
+                      run_case(paged, "32", generated, logits) && generated == g_full_b32 &&
+                      logits.size() == V && diff_vec(logits, l_full_b32) < 1e-3 &&
+                      paged.expert_cache_stats().layer_traps > 0;
+        unsetenv("MD_LLM_PREFILL_BATCH");
+        std::printf("  8C Quest + Flash-MoE trap/resume B=1,32 | %s\n", pass8c ? "PASS" : "FAIL");
+        if (!pass8c) all_ok = false;
+
+        // Hold KV policy and weights fixed and vary only expert residency. Force
+        // traps during exact tail prefill and compare spill volume and logits.
+        mdock::NativeLlmEngine resident;
+        auto opt_resident = opt_paged;
+        opt_resident.memory_mode = "full";
+        opt_resident.memory_budget_bytes = 0;
+        std::vector<int32_t> long_ids(2144);
+        for (size_t i = 0; i < long_ids.size(); ++i) long_ids[i] = mprompt[i % mprompt.size()];
+        auto long_case = [&](mdock::NativeLlmEngine& model, std::vector<float>& result,
+                             uint64_t& writes) {
+          model.reset_kv_cache();
+          const auto before = model.flash_kv_stats();
+          mdock::LlmStats st;
+          if (!model.generate(long_ids, gp1, nullptr, st, err) ||
+              !model.forward_logits(31, uint32_t(long_ids.size()), result, err)) return false;
+          writes = model.flash_kv_stats().nvme_write_bytes - before.nvme_write_bytes;
+          return result.size() == V;
+        };
+        uint64_t resident_bytes = 0, paged_bytes = 0;
+        std::vector<float> reference;
+        const auto traps_before = paged.expert_cache_stats().layer_traps;
+        bool pass8d = pass8c && resident.load(dyn_gguf, opt_resident, err) &&
+                      long_case(resident, reference, resident_bytes) &&
+                      long_case(paged, logits, paged_bytes) && paged_bytes > 0 &&
+                      resident_bytes == paged_bytes && diff_vec(reference, logits) < 1e-3 &&
+                      paged.expert_cache_stats().layer_traps > traps_before;
+        std::printf("  8D Quest + Flash-MoE S=2144 spill bytes=%llu/%llu | %s\n",
+                    static_cast<unsigned long long>(paged_bytes),
+                    static_cast<unsigned long long>(resident_bytes), pass8d ? "PASS" : "FAIL");
+        if (!pass8d) all_ok = false;
       }
       unsetenv("MAKO_L2_CACHE");
       std::remove(dyn_gguf.c_str());
@@ -2531,6 +2583,95 @@ int main(int argc, char** argv) {
                     pass9c ? "PASS" : "FAIL");
         if (!pass9c) all_ok = false;
       }
+    }
+  }
+
+  // Test 10. Use identical teacher-forced tokens and the complete vocabulary.
+  // Measure reads before the prompt snapshot so export I/O cannot fake retrieval.
+  std::printf("\n=== Test 10: encrypted Quest GQA, S=2600 ===\n");
+  {
+    constexpr uint32_t S = 2600, context = 4096;
+    if (!write_gqa_fixture(context)) return 2;
+    std::mt19937 rng(1010);
+    std::vector<int32_t> prompt(S);
+    for (auto& token : prompt) token = 1 + rng() % (cpu.vocab - 1);
+    const uint32_t probes[] = {19, 67, 11, 23, 9, 55, 37, 22, 13, 43};
+    using Distributions = std::vector<std::vector<float>>;
+    auto run = [&](mdock::FlashKvMode mode, mdock::FlashKvQuant quant,
+                   Distributions& out) -> bool {
+      mdock::NativeLlmEngine eng;
+      mdock::LlmLoadOptions opts;
+      opts.max_seq_len = context;
+      opts.kv_config.mode = mode;
+      opts.kv_config.quant = quant;
+      opts.kv_config.refresh_interval = 1;
+      opts.kv_config.prefill_exact_all = true;
+      opts.kv_config.encrypt_spill = true;
+      std::string err;
+      if (!eng.load(tmp_gguf, opts, err)) {
+        std::fprintf(stderr, "  Test 10 load: %s\n", err.c_str());
+        return false;
+      }
+      const bool paged = mode == mdock::FlashKvMode::FLASH_KV;
+      if (eng.flash_kv_stats().active != paged || eng.config().max_seq_len != context) return false;
+      mdock::LlmGenerateParams params;
+      params.max_tokens = 1;
+      mdock::LlmStats stats;
+      uint64_t reads = 0;
+      params.prefill_cb = [&](uint32_t done, uint32_t, uint32_t) {
+        if (paged && done == S) reads = eng.flash_kv_stats().nvme_read_bytes;
+      };
+      if (!eng.generate(prompt, params, nullptr, stats, err)) {
+        std::fprintf(stderr, "  Test 10 prefill: %s\n", err.c_str());
+        return false;
+      }
+      uint32_t pos = S;
+      for (auto token : probes) {
+        auto& logits = out.emplace_back();
+        if (!eng.forward_logits(token, pos++, logits, err) || logits.size() != cpu.vocab) return false;
+      }
+      if (!paged) return true;
+      auto kv = eng.flash_kv_stats();
+      const uint64_t expected = uint64_t(cpu.n_layers) * 2 * cpu.n_kv_heads * 4160 * cpu.D * 2;
+      if (!kv.encrypted || kv.phys_gpu_tokens != 4160 || kv.nvme_kv_bytes == 0 ||
+          !kv.nvme_write_bytes || !reads || !kv.refreshes ||
+          (kv.async_prefetch && !kv.async_prefetch_hits) || kv.quant != mdock::flash_kv_quant_name(quant) ||
+          eng.stats().kv_cache_bytes != expected) return false;
+
+      // Restore a shorter prefix from the slot, then recompute its last token.
+      params.prefill_cb = nullptr;
+      if (!eng.generate(prompt, params, nullptr, stats, err) || stats.cached_prefix_tokens != S - 1)
+        return false;
+      auto& restored = out.emplace_back();
+      return eng.forward_logits(probes[0], S, restored, err) && restored.size() == cpu.vocab;
+    };
+
+    auto log_partition = [](const std::vector<float>& logits) {
+      const double peak = *std::max_element(logits.begin(), logits.end());
+      double sum = 0;
+      for (float x : logits) sum += std::exp(double(x) - peak);
+      return peak + std::log(sum);
+    };
+    Distributions baseline;
+    const bool full_ok = run(mdock::FlashKvMode::FULL, mdock::FlashKvQuant::FP16, baseline);
+    for (auto quant : {mdock::FlashKvQuant::FP16, mdock::FlashKvQuant::Q8_0}) {
+      Distributions candidate;
+      bool ok = full_ok && run(mdock::FlashKvMode::FLASH_KV, quant, candidate);
+      double worst = 0;
+      for (size_t i = 0; ok && i < candidate.size(); ++i) {
+        const auto& p = baseline[i % baseline.size()];
+        const auto& q = candidate[i];
+        const double zp = log_partition(p), zq = log_partition(q);
+        double kl = 0;
+        for (uint32_t v = 0; v < cpu.vocab; ++v)
+          kl += std::exp(p[v] - zp) * ((p[v] - zp) - (q[v] - zq));
+        ok = std::isfinite(kl) && kl >= -1e-10 && kl < 0.02;
+        worst = std::max(worst, kl);
+      }
+      std::printf("  10%c %s max full-vocab KL=%.8g | %s\n",
+                  quant == mdock::FlashKvQuant::FP16 ? 'A' : 'B',
+                  mdock::flash_kv_quant_name(quant), worst, ok ? "PASS" : "FAIL");
+      if (!ok) all_ok = false;
     }
   }
 

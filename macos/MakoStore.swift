@@ -809,6 +809,31 @@ final class MakoStore: ObservableObject {
         }
     }
 
+    func setKvPolicy(kvMode: String, kvQuant: String, refreshInterval: Int? = nil,
+                     persistPrefixDisk: Bool? = nil, reloadIfLoaded: Bool = true) async {
+        guard nativeBusyAction == nil else { return }
+        nativeBusyAction = "kv"
+        defer { nativeBusyAction = nil }
+        var body: [String: Any] = [
+            "kv_mode": kvMode,
+            "kv_quant": kvQuant,
+            "reload_if_loaded": reloadIfLoaded,
+        ]
+        if let refreshInterval { body["kv_refresh_interval"] = refreshInterval }
+        if let persistPrefixDisk { body["persist_prefix_disk"] = persistPrefixDisk }
+        do {
+            let result: NativeEngineStatusItem = try await apiRequest(
+                "native/autopilot", method: "POST", jsonBody: body, timeout: 900
+            )
+            await refreshAll()
+            showToast(result.kvMode == kvMode && result.kvQuant == kvQuant
+                      ? "KV 缓存策略已更新" : "引擎未确认 KV 缓存策略")
+        } catch {
+            showToast(error.localizedDescription)
+            await refreshAll()
+        }
+    }
+
     // MARK: - Model Hub Actions
 
     func addHubDir(_ path: String) async throws -> String {

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1612,6 +1613,33 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("memory_budget_bytes", Value::integer(st.memory_budget_bytes));
   root.set("enable_expert_profile", Value::boolean(st.enable_expert_profile));
   root.set("idle_unload_sec", Value::integer(st.idle_unload_sec));
+  const auto& kv = st.flash_kv;
+  json::Value flash = json::Value::object();
+  flash.set("active", json::Value::boolean(kv.active));
+  flash.set("mode", json::Value::string(kv.mode));
+  flash.set("quant", json::Value::string(kv.quant));
+  flash.set("encrypted", json::Value::boolean(kv.encrypted));
+  flash.set("async_prefetch", json::Value::boolean(kv.async_prefetch));
+  flash.set("max_seq_len", json::Value::integer(kv.max_seq_len));
+  flash.set("phys_gpu_tokens", json::Value::integer(kv.phys_gpu_tokens));
+  flash.set("refresh_interval", json::Value::integer(kv.refresh_interval));
+  flash.set("gpu_kv_bytes", json::Value::integer(kv.gpu_kv_bytes));
+  flash.set("full_equiv_kv_bytes", json::Value::integer(kv.full_equiv_kv_bytes));
+  flash.set("nvme_kv_bytes", json::Value::integer(kv.nvme_kv_bytes));
+  flash.set("nvme_write_bytes", json::Value::integer(kv.nvme_write_bytes));
+  flash.set("nvme_read_bytes", json::Value::integer(kv.nvme_read_bytes));
+  flash.set("refreshes", json::Value::integer(kv.refreshes));
+  flash.set("async_prefetch_hits", json::Value::integer(kv.async_prefetch_hits));
+  flash.set("io_wait_ms", json::Value::number(kv.io_wait_ms));
+  flash.set("disk_prefix_hits", json::Value::integer(kv.disk_prefix_hits));
+  flash.set("disk_prefix_saves", json::Value::integer(kv.disk_prefix_saves));
+  flash.set("disk_prefix_bytes", json::Value::integer(kv.disk_prefix_bytes));
+  root.set("flash_kv", std::move(flash));
+  root.set("kv_mode", json::Value::string(st.kv_mode));
+  root.set("kv_quant", json::Value::string(st.kv_quant));
+  root.set("kv_refresh_interval", json::Value::integer(st.kv_refresh_interval));
+  root.set("persist_prefix_disk", json::Value::boolean(st.persist_prefix_disk));
+
   const auto& cache = st.expert_cache;
   Value experts = Value::object();
   experts.set("active", Value::boolean(cache.active));
@@ -2210,6 +2238,27 @@ struct ServeServer::Impl {
         }
       }
     }
+    FlashKvMode mode;
+    FlashKvQuant quant;
+    if (const char* v = std::getenv("MAKO_KV_MODE"); v && parse_flash_kv_mode(v, mode))
+      config.kv_mode = flash_kv_mode_name(mode);
+    if (const char* v = std::getenv("MAKO_KV_QUANT"); v && parse_flash_kv_quant(v, quant))
+      config.kv_quant = flash_kv_quant_name(quant);
+    if (const char* v = std::getenv("MAKO_KV_REFRESH_INTERVAL")) {
+      uint32_t interval = 0;
+      const auto* end = v + std::strlen(v);
+      const auto result = std::from_chars(v, end, interval);
+      if (result.ec == std::errc{} && result.ptr == end && interval >= 1 && interval <= 128)
+        config.kv_refresh_interval = interval;
+    }
+    if (const char* v = std::getenv("MAKO_KV_PERSIST_DISK")) {
+      std::string value(v);
+      for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (value == "1" || value == "true" || value == "yes" || value == "on")
+        config.persist_prefix_disk = true;
+      else if (value == "0" || value == "false" || value == "no" || value == "off")
+        config.persist_prefix_disk = false;
+    }
     publish_defaults();
     status.ok = true;
     status.engine = "mako-native-metal";
@@ -2262,6 +2311,10 @@ struct ServeServer::Impl {
   bool active_enable_mtp = false;
 
   void publish_defaults() {
+    status.kv_mode = config.kv_mode;
+    status.kv_quant = config.kv_quant;
+    status.kv_refresh_interval = config.kv_refresh_interval;
+    status.persist_prefix_disk = config.persist_prefix_disk;
     status.memory_mode = config.memory_mode;
     status.memory_budget_bytes = config.memory_budget_bytes;
     status.enable_expert_profile = config.enable_expert_profile;
@@ -2273,19 +2326,23 @@ struct ServeServer::Impl {
   void refresh_expert_status() {
     if (qwen4) {
       const auto cache = qwen4->expert_cache_stats();
+      const auto flash = qwen4->flash_kv_stats();
       const auto slim = qwen4->slim_readiness();
       const auto& st = qwen4->stats();
       std::lock_guard<std::mutex> lk(status_mu);
       status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes;
       status.expert_cache = cache;
+      status.flash_kv = flash;
       status.slim = slim;
       status.model_fingerprint = st.model_fingerprint;
     } else if (llm) {
       const auto cache = llm->expert_cache_stats();
+      const auto flash = llm->flash_kv_stats();
       const auto& st = llm->stats();
       std::lock_guard<std::mutex> lk(status_mu);
       status.gpu_bytes = st.zerocopy_bytes + st.repacked_bytes + cache.capacity_bytes;
       status.expert_cache = cache;
+      status.flash_kv = flash;
     }
   }
 #endif
@@ -2766,6 +2823,7 @@ struct ServeServer::Impl {
     status.cpu_mmap_bytes = 0;
     status.state_kv_bytes = 0;
     status.expert_cache = {};
+    status.flash_kv = {};
     status.slim = {};
     status.model_fingerprint = 0;
   }
@@ -2883,11 +2941,20 @@ struct ServeServer::Impl {
 
     const uint32_t seq_len = (max_seq_len > 0) ? max_seq_len : config.default_max_seq_len;
 
+    FlashKvConfig kv;
+#ifndef MD_SERVE_MOCK_ONLY
+    apply_flash_kv_env_overrides(kv);
+#endif
+    parse_flash_kv_mode(config.kv_mode, kv.mode);
+    parse_flash_kv_quant(config.kv_quant, kv.quant);
+    kv.refresh_interval = config.kv_refresh_interval;
+    kv.persist_prefix_disk = config.persist_prefix_disk;
     active_max_seq_len = seq_len;
     active_enable_mtp = enable_mtp;
     if (is_qwen4) {
       auto eng = std::make_unique<Qwen4Engine>();
       Qwen4LoadOptions opts;
+      opts.kv_config = kv;
       opts.memory_mode = parse_expert_memory_mode(config.memory_mode);
       opts.memory_budget_bytes = config.memory_budget_bytes;
       opts.enable_expert_profile = config.enable_expert_profile;
@@ -2937,6 +3004,7 @@ struct ServeServer::Impl {
         return false;
       }
       const auto& st = eng->stats();
+      const auto flash = eng->flash_kv_stats();
       qwen4 = std::move(eng);
       active_model = model;
       active_arch = arch;
@@ -2958,6 +3026,7 @@ struct ServeServer::Impl {
         status.draft_accept_rate = 0.0;
         status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + st.expert_cache.capacity_bytes;
         status.expert_cache = st.expert_cache;
+        status.flash_kv = flash;
         status.slim = st.slim_readiness;
         status.model_fingerprint = st.model_fingerprint;
         status.cpu_mmap_bytes = st.cpu_ple_mmap_bytes;
@@ -3017,6 +3086,7 @@ struct ServeServer::Impl {
 
     auto eng = std::make_unique<NativeLlmEngine>();
     LlmLoadOptions opts;
+    opts.kv_config = kv;
     opts.max_seq_len = seq_len;
     opts.repack_q4k = true;
     opts.memory_mode = config.memory_mode;
@@ -3032,6 +3102,7 @@ struct ServeServer::Impl {
     }
     const auto& st = eng->stats();
     const auto ecache = eng->expert_cache_stats();
+    const auto flash = eng->flash_kv_stats();
     llm = std::move(eng);
     active_model = model;
     active_arch = arch;
@@ -3053,6 +3124,7 @@ struct ServeServer::Impl {
       status.draft_accept_rate = 0.0;
       status.gpu_bytes = st.zerocopy_bytes + st.repacked_bytes + ecache.capacity_bytes;
       status.expert_cache = ecache;
+      status.flash_kv = flash;
       status.cpu_mmap_bytes = 0;
       status.state_kv_bytes = st.kv_cache_bytes;
     }
@@ -3314,6 +3386,7 @@ struct ServeServer::Impl {
     bool was_started = started.exchange(false, std::memory_order_acq_rel);
     stop_requested.store(true, std::memory_order_release);
     cancel_active_generation();
+    prune_cancel.store(true, std::memory_order_release);
     wake_accept_loop();
 
     if (accept_thread.joinable()) {
@@ -3551,11 +3624,23 @@ struct ServeServer::Impl {
     const auto* profile = parsed.get("enable_expert_profile");
     const auto* reload = parsed.get("reload_if_loaded");
     const auto* idle_sec = parsed.get("idle_unload_sec");
+    const auto* kv_mode = parsed.get("kv_mode");
+    const auto* kv_quant = parsed.get("kv_quant");
+    const auto* interval = parsed.get("kv_refresh_interval");
+    const auto* persist = parsed.get("persist_prefix_disk");
+    const auto* seq = parsed.get("max_seq_len");
+    FlashKvMode parsed_mode;
+    FlashKvQuant parsed_quant;
     if (!autopilot && (!mv || !mv->is_string() || mv->s.empty())) {
       send_error_response(fd, 400, "missing required string field: model", "invalid_request_error");
       return;
     }
     if ((mode && (!mode->is_string() || (mode->s != "auto" && mode->s != "full" && mode->s != "budget"))) ||
+        (kv_mode && (!kv_mode->is_string() || !parse_flash_kv_mode(kv_mode->s, parsed_mode))) ||
+        (kv_quant && (!kv_quant->is_string() || !parse_flash_kv_quant(kv_quant->s, parsed_quant))) ||
+        (interval && (!interval->is_int() || interval->i < 1 || interval->i > 128)) ||
+        (persist && !persist->is_bool()) ||
+        (seq && (!seq->is_int() || (seq->i != 0 && seq->i < 256) || seq->i > 262144)) ||
         (budget && (!budget->is_int() || budget->i < 0)) ||
         (profile && !profile->is_bool()) || (reload && !reload->is_bool()) ||
         (idle_sec && (!idle_sec->is_int() || idle_sec->i < 0 || idle_sec->i > 86400 * 7))) {
@@ -3570,11 +3655,17 @@ struct ServeServer::Impl {
     uint32_t max_seq_len = autopilot ? active_max_seq_len : config.default_max_seq_len;
     bool enable_mtp = autopilot ? active_enable_mtp : config.default_enable_mtp;
     if (!autopilot) {
-      if (const auto* sv = parsed.get("max_seq_len"); sv && sv->is_number()) {
-        max_seq_len = static_cast<uint32_t>(std::max<int64_t>(256, sv->as_int(max_seq_len)));
-      }
       if (const auto* ev = parsed.get("enable_mtp"); ev && ev->is_bool()) enable_mtp = ev->b;
     }
+    const auto previous_seq = config.default_max_seq_len;
+    if (seq) {
+      max_seq_len = static_cast<uint32_t>(seq->i);
+      if (autopilot) config.default_max_seq_len = max_seq_len;
+    }
+    if (kv_mode) config.kv_mode = flash_kv_mode_name(parsed_mode);
+    if (kv_quant) config.kv_quant = flash_kv_quant_name(parsed_quant);
+    if (interval) config.kv_refresh_interval = static_cast<uint32_t>(interval->i);
+    if (persist) config.persist_prefix_disk = persist->b;
     if (mode) config.memory_mode = mode->s;
     if (budget) config.memory_budget_bytes = budget->i;
     if (profile) config.enable_expert_profile = profile->b;
@@ -3592,6 +3683,11 @@ struct ServeServer::Impl {
       if (ok) {
         publish_defaults();
       } else {
+        config.default_max_seq_len = previous_seq;
+        config.kv_mode = status.kv_mode;
+        config.kv_quant = status.kv_quant;
+        config.kv_refresh_interval = status.kv_refresh_interval;
+        config.persist_prefix_disk = status.persist_prefix_disk;
         config.memory_mode = status.memory_mode;
         config.memory_budget_bytes = status.memory_budget_bytes;
         config.enable_expert_profile = status.enable_expert_profile;

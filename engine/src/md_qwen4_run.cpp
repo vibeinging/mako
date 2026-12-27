@@ -1,5 +1,9 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <charconv>
+#include <cstring>
+#include <sstream>
 #include <fstream>
 #include <iterator>
 #include <cstdio>
@@ -9,6 +13,34 @@
 #include <vector>
 
 #include "md_qwen4.h"
+
+namespace {
+bool positive_uint(const char* value, uint32_t limit, uint32_t& result) {
+  auto end = value + std::strlen(value);
+  const auto parsed = std::from_chars(value, end, result);
+  return parsed.ec == std::errc{} && parsed.ptr == end && result && result <= limit;
+}
+
+// Accept decimal whitespace-separated IDs and native little-endian int32 arrays.
+bool read_ids(const std::string& bytes, std::vector<int32_t>& ids) {
+  if (bytes.empty()) return false;
+  if (bytes.find(char(0)) != std::string::npos) {
+    if (bytes.size() % sizeof(int32_t)) return false;
+    ids.resize(bytes.size() / sizeof(int32_t));
+    std::memcpy(ids.data(), bytes.data(), bytes.size());
+    return std::all_of(ids.begin(), ids.end(), [](int32_t id) { return id >= 0; });
+  }
+  std::istringstream input(bytes);
+  for (std::string word; input >> word;) {
+    int32_t id = 0;
+    const char* end = word.data() + word.size();
+    auto parsed = std::from_chars(word.data(), end, id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || id < 0) return false;
+    ids.push_back(id);
+  }
+  return !ids.empty();
+}
+} // namespace
 
 int main(int argc, char** argv) {
   const bool has_model = argc > 1 && argv[1][0] != '-';
@@ -26,10 +58,41 @@ int main(int argc, char** argv) {
   float temperature = 0.0f;
   mdock::Qwen4LoadOptions opts;
 
+  std::string prompt_file, ids_file, eval_path;
+  std::vector<int32_t> input_ids;
+  uint32_t eval_tokens = 0;
+  auto& kv = opts.kv_config;
+  mdock::apply_flash_kv_env_overrides(kv);
   std::string calibration_file;
   for (int i = has_model ? 2 : 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--force-dynamic-moe") opts.force_dynamic_moe = true;
+    if (a == "--kv-no-encrypt") kv.encrypt_spill = false;
+    else if (a == "--kv-no-persist") kv.persist_prefix_disk = false;
+    else if (a == "--kv-sync-prefetch") kv.async_prefetch = false;
+    else if (a == "--kv-prefill-exact") kv.prefill_exact_all = true;
+    else if (a == "--kv-mode" || a == "--kv-quant" || a == "--kv-refresh" ||
+             a == "--kv-cache-dir" || a == "--eval-kl-out" || a == "--eval-tokens" ||
+             a == "--prompt-file" || a == "--token-ids-file" || a == "--max-seq") {
+      if (++i >= argc || !argv[i][0]) {
+        std::fprintf(stderr, "Missing value for %s\n", a.c_str());
+        return 2;
+      }
+      bool ok = true;
+      if (a == "--kv-mode") ok = mdock::parse_flash_kv_mode(argv[i], kv.mode);
+      else if (a == "--kv-quant") ok = mdock::parse_flash_kv_quant(argv[i], kv.quant);
+      else if (a == "--kv-refresh") ok = positive_uint(argv[i], 128u, kv.refresh_interval);
+      else if (a == "--max-seq") {
+        if (std::strcmp(argv[i], "0") == 0) opts.max_seq_len = 0;
+        else ok = positive_uint(argv[i], UINT32_MAX, opts.max_seq_len);
+      }
+      else if (a == "--eval-tokens") ok = positive_uint(argv[i], 262143u, eval_tokens);
+      else if (a == "--kv-cache-dir") kv.cache_dir = argv[i];
+      else if (a == "--prompt-file") prompt_file = argv[i];
+      else if (a == "--token-ids-file") ids_file = argv[i];
+      else eval_path = argv[i];
+      if (!ok) { std::fprintf(stderr, "Invalid value for %s\n", a.c_str()); return 2; }
+    }
+    else if (a == "--force-dynamic-moe") opts.force_dynamic_moe = true;
     else if (a == "--memory-mode" || a == "--memory-budget-gib" || a == "--calibrate") {
       if (++i >= argc || !argv[i][0]) {
         std::fprintf(stderr, "Missing value for %s\n", a.c_str());
@@ -56,7 +119,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--runs" && i + 1 < argc) runs = std::atoi(argv[++i]);
-    else if ((a == "--ctx" || a == "--max-seq" || a == "--max-seq-len") && i + 1 < argc) opts.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
+    else if ((a == "--ctx" || a == "--max-seq-len") && i + 1 < argc) opts.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--temp" && i + 1 < argc) temperature = static_cast<float>(std::atof(argv[++i]));
     else if (a == "--no-repack") opts.repack_q4k_dense = false;
     else if (a == "--no-mtp") opts.enable_mtp = false;
@@ -77,6 +140,19 @@ int main(int argc, char** argv) {
     else if (a[0] != '-') prompt = a;
   }
 
+  if (!prompt_file.empty() && !ids_file.empty()) {
+    std::fprintf(stderr, "Choose one input file\n");
+    return 2;
+  }
+  if (!prompt_file.empty() || !ids_file.empty()) {
+    std::ifstream file(ids_file.empty() ? prompt_file : ids_file, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(file)), {});
+    if (file.bad() || bytes.empty() || (!ids_file.empty() && !read_ids(bytes, input_ids))) {
+      std::fprintf(stderr, "Cannot read input or invalid token IDs\n");
+      return 2;
+    }
+    if (ids_file.empty()) prompt = std::move(bytes);
+  }
   std::vector<std::string> calibration;
   if (!calibration_file.empty()) {
     std::ifstream input(calibration_file);
@@ -105,6 +181,26 @@ int main(int argc, char** argv) {
   struct CacheReport {
     const mdock::Qwen4Engine& engine;
     ~CacheReport() {
+      const auto fk = engine.flash_kv_stats();
+      if (fk.active || fk.disk_prefix_hits || fk.disk_prefix_saves) {
+        std::fprintf(stderr,
+                     "[FlashKV] active=%d mode=%s quant=%s enc=%d async=%d max_seq=%u phys_tok=%u ri=%u "
+                     "gpu_kv_mib=%.2f full_equiv_mib=%.2f nvme_kv_mib=%.2f wr_mib=%.2f rd_mib=%.2f "
+                     "refreshes=%llu async_hits=%llu io_wait_ms=%.2f "
+                     "disk_hits=%llu disk_saves=%llu disk_mib=%.2f\n",
+                     fk.active ? 1 : 0, fk.mode.c_str(), fk.quant.c_str(),
+                     fk.encrypted ? 1 : 0, fk.async_prefetch ? 1 : 0,
+                     fk.max_seq_len, fk.phys_gpu_tokens, fk.refresh_interval,
+                     fk.gpu_kv_bytes / 1048576.0, fk.full_equiv_kv_bytes / 1048576.0,
+                     fk.nvme_kv_bytes / 1048576.0, fk.nvme_write_bytes / 1048576.0,
+                     fk.nvme_read_bytes / 1048576.0,
+                     static_cast<unsigned long long>(fk.refreshes),
+                     static_cast<unsigned long long>(fk.async_prefetch_hits),
+                     fk.io_wait_ms,
+                     static_cast<unsigned long long>(fk.disk_prefix_hits),
+                     static_cast<unsigned long long>(fk.disk_prefix_saves),
+                     fk.disk_prefix_bytes / 1048576.0);
+      }
       const auto c = engine.expert_cache_stats();
       if (!c.active) return;
       std::fprintf(stderr,
@@ -147,7 +243,50 @@ int main(int argc, char** argv) {
     return engine->tokenizer().encode_chat_messages({{"user", p, ""}}, cf);
   };
 
-  auto formatted = build_single_prompt(prompt);
+  mdock::FormattedChatPrompt formatted;
+  if (input_ids.empty()) formatted = build_single_prompt(prompt);
+  else {
+    const auto vocab = engine->tokenizer().vocab_size();
+    for (auto id : input_ids) {
+      if (uint32_t(id) >= vocab) { std::fprintf(stderr, "Token ID outside vocabulary\n"); return 2; }
+    }
+    formatted.token_ids = std::move(input_ids);
+  }
+  if (eval_tokens || !eval_path.empty()) {
+    const auto& ids = formatted.token_ids;
+    if (ids.size() < 2 || ids.size() > 262144u || eval_tokens >= ids.size()) {
+      std::fprintf(stderr, "Evaluation requires one more input token than predicted tokens\n");
+      return 2;
+    }
+    if (!eval_tokens) eval_tokens = uint32_t(ids.size() - 1);
+    const uint32_t offset = uint32_t(ids.size() - 1) - eval_tokens;
+    std::ofstream out;
+    if (!eval_path.empty()) {
+      out.open(eval_path, std::ios::binary);
+      if (!out) { std::fprintf(stderr, "Cannot open logits output\n"); return 1; }
+    }
+    double nll = 0;
+    uint32_t rows = 0, width = 0;
+    auto collect = [&](uint32_t step, const float* logits, uint32_t vocab) {
+      // Headerless row-major FP32, one complete vocabulary per prediction.
+      if (out.is_open()) out.write(reinterpret_cast<const char*>(logits), vocab * sizeof(float));
+      const double peak = *std::max_element(logits, logits + vocab);
+      double sum = 0;
+      for (uint32_t i = 0; i < vocab; ++i) sum += std::exp(double(logits[i]) - peak);
+      nll += std::log(sum) + peak - logits[ids[offset + step + 1u]];
+      ++rows;
+      width = vocab;
+    };
+    const bool ok = engine->eval_logprobs(ids, offset, collect, err);
+    if (out.is_open()) out.close();
+    if (!ok || !out || rows != eval_tokens || !std::isfinite(nll)) {
+      std::fprintf(stderr, "Evaluation or logits write failed: %s\n", err.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "offset=%u rows=%u vocab=%u mean_nll=%.10g ppl=%.10g\n",
+                 offset, rows, width, nll / rows, std::exp(nll / rows));
+    return 0;
+  }
   if (debug) {
     if (formatted.token_ids.empty() ||
         !engine->debug_trace(static_cast<uint32_t>(formatted.token_ids[0]), err)) {
@@ -598,16 +737,27 @@ int main(int argc, char** argv) {
   mdock::Qwen4GenerateParams gp;
   gp.max_tokens = max_tokens;
   gp.temperature = temperature;
-  gp.reuse_prefix_cache = false;
+  gp.reuse_prefix_cache = engine->flash_kv_stats().active && kv.persist_prefix_disk;
   gp.checkpoint_pos = formatted.prefix_checkpoint_pos;
 
   for (int r = 1; r <= runs; ++r) {
+    if (!gp.reuse_prefix_cache) engine->reset_state();
     mdock::Qwen4Stats st;
     if (r == 1) std::fprintf(stderr, "\n--- Run %d (streaming output, temp=%.2f, think=%s) ---\n",
                              r, temperature, no_think ? "off" : "on");
+    std::vector<double> step_ms;
+    auto last_t = std::chrono::steady_clock::now();
+    bool saw_first = false;
     bool ok = engine->generate(
         formatted.token_ids, gp,
         [&](int32_t /*id*/, const std::string& piece) {
+          auto now = std::chrono::steady_clock::now();
+          if (saw_first) {
+            double dt = std::chrono::duration<double, std::milli>(now - last_t).count();
+            if (dt > 0.5) step_ms.push_back(dt);
+          }
+          saw_first = true;
+          last_t = now;
           if (r == 1) {
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);
@@ -620,6 +770,19 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "Run %d failed: %s\n", r, err.c_str());
       return 2;
     }
+    double p50 = 0.0, p95 = 0.0, p99 = 0.0;
+    if (!step_ms.empty()) {
+      std::sort(step_ms.begin(), step_ms.end());
+      auto pct = [&](double q) {
+        size_t idx = std::min(step_ms.size() - 1, size_t(q * double(step_ms.size() - 1)));
+        return step_ms[idx];
+      };
+      p50 = pct(0.50);
+      p95 = pct(0.95);
+      p99 = pct(0.99);
+    }
+    std::fprintf(stderr, "[StepLat %d] cycles=%zu p50=%.2f ms p95=%.2f ms p99=%.2f ms\n",
+                 r, step_ms.size(), p50, p95, p99);
     if (st.dflash_enabled) {
       std::fprintf(stderr,
                    "[Run %d] Prompt=%u tok (cached=%u, %.1f ms, %.1f tok/s) | Decode=%u tok (%.1f ms, %.1f tok/s) | dflash=on mean_accept_len=%.2f dflash_acc=%u/%u mtp_acc=%u/%u ngram_acc=%u/%u | TTFT=%.1f ms\n",

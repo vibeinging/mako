@@ -18,27 +18,37 @@ clang++ -std=c++20 -O3 -arch arm64 \
   "$ROOT/engine/src/md_inspect.cpp" \
   -o "$ROOT/build/engine/md_inspect"
 
-clang++ -std=c++20 -O3 -arch arm64 \
+clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
+  -fobjc-arc -Wall -Wextra \
+  -I"$ROOT/engine/include" \
+  "$ROOT/engine/src/md_flash_kv.mm" \
+  "$ROOT/engine/src/md_flash_kv_test.cpp" \
+  -framework Metal -framework Foundation -framework Security \
+  -o "$ROOT/build/engine/md_flash_kv_test"
+
+clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
   -fobjc-arc -Wall -Wextra \
   -I"$ROOT/engine/include" \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
   "$ROOT/engine/src/md_expert.mm" \
+  "$ROOT/engine/src/md_flash_kv.mm" \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_run.cpp" \
-  -framework Metal -framework Foundation \
+  -framework Metal -framework Foundation -framework Security \
   -o "$ROOT/build/engine/md_run"
 
-clang++ -std=c++20 -O3 -arch arm64 \
+clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
   -fobjc-arc -Wall -Wextra \
   -I"$ROOT/engine/include" \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
   "$ROOT/engine/src/md_expert.mm" \
+  "$ROOT/engine/src/md_flash_kv.mm" \
   "$ROOT/engine/src/md_embed.mm" \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_llm_test.cpp" \
-  -framework Metal -framework Foundation \
+  -framework Metal -framework Foundation -framework Security \
   -o "$ROOT/build/engine/md_llm_test"
 
 clang++ -std=c++20 -O3 -arch arm64 \
@@ -68,31 +78,33 @@ clang++ -std=c++20 -O3 -arch arm64 \
   -framework Metal -framework Foundation \
   -o "$ROOT/build/engine/md_expert_test"
 
-clang++ -std=c++20 -O3 -arch arm64 \
+clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
   -fobjc-arc -Wall -Wextra \
   -I"$ROOT/engine/include" \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
   "$ROOT/engine/src/md_expert.mm" \
+  "$ROOT/engine/src/md_flash_kv.mm" \
   "$ROOT/engine/src/md_dflash2.mm" \
   "$ROOT/engine/src/md_qwen4.mm" \
   "$ROOT/engine/src/md_qwen4_run.cpp" \
-  -framework Metal -framework Foundation \
+  -framework Metal -framework Foundation -framework Security \
   -o "$ROOT/build/engine/md_qwen4_run"
 
-clang++ -std=c++20 -O3 -arch arm64 \
+clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
   -fobjc-arc -Wall -Wextra \
   -I"$ROOT/engine/include" \
   "$ROOT/engine/src/md_gguf.cpp" \
   "$ROOT/engine/src/md_tokenizer.cpp" \
   "$ROOT/engine/src/md_expert.mm" \
+  "$ROOT/engine/src/md_flash_kv.mm" \
   "$ROOT/engine/src/md_embed.mm" \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_dflash2.mm" \
   "$ROOT/engine/src/md_qwen4.mm" \
   "$ROOT/engine/src/md_serve.mm" \
   "$ROOT/engine/src/md_serve_main.cpp" \
-  -framework Metal -framework Foundation \
+  -framework Metal -framework Foundation -framework Security \
   -o "$ROOT/build/engine/md_serve"
 
 clang++ -std=c++20 -O3 -arch arm64 \
@@ -104,4 +116,4 @@ clang++ -std=c++20 -O3 -arch arm64 \
   -framework Foundation \
   -o "$ROOT/build/engine/md_serve_test"
 
-echo "Built: $ROOT/build/engine/{md_bench,md_inspect,md_run,md_llm_test,md_dflash2_test,md_prune,md_expert_test,md_qwen4_run,md_serve,md_serve_test}"
+echo "Built: $ROOT/build/engine/{md_bench,md_inspect,md_flash_kv_test,md_run,md_llm_test,md_dflash2_test,md_prune,md_expert_test,md_qwen4_run,md_serve,md_serve_test}"

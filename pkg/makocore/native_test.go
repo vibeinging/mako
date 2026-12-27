@@ -1014,6 +1014,8 @@ func TestNativeAutopilotAndPrune(t *testing.T) {
 	var mu sync.Mutex
 	job := NativePruneJob{State: "idle"}
 	status := NativeEngineStatus{MemoryMode: "budget", MemoryBudgetBytes: 12 << 30,
+		KVMode: "flash_kv", KVQuant: "q8_0", KVRefreshInterval: 1, PersistPrefixDisk: true,
+		FlashKV:     NativeFlashKVStatus{Active: true, Encrypted: true, PhysGPUTokens: 4160, DiskPrefixBytes: 1 << 34},
 		ExpertCache: NativeExpertCacheStatus{Active: true, ExpertHitRate: .98},
 		Slim:        NativeSlimStatus{Ready: true, ObservedTokens: 18000, ModelFingerprint: "abc"}}
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1372,5 +1374,63 @@ func TestNativeExternalVolumeAndWarmStatusDecode(t *testing.T) {
 	}
 	if !m.ExternalVolume || !m.Supported || m.ID != "qwen4:35b-a3b-q4_K_M" {
 		t.Fatalf("unexpected decoded NativeModelInfo: %+v", m)
+	}
+}
+
+func TestNativeKVPolicy(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(200)
+			return
+		}
+		var in map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			return
+		}
+		if in["kv_mode"] != "flash_kv" || in["kv_quant"] != "q8_0" || in["kv_refresh_interval"] != float64(128) || in["persist_prefix_disk"] != false || in["max_seq_len"] != float64(262144) {
+			t.Error("KV options lost in transit")
+		}
+		if in["memory_mode"] != nil || in["memory_budget_bytes"] != nil {
+			t.Error("KV-only change replaced memory policy")
+		}
+		switch r.URL.Path {
+		case "/v1/engine/load":
+			if in["model"] != "test" || in["enable_mtp"] != true {
+				t.Error("load options lost")
+			}
+		case "/v1/engine/autopilot":
+			if in["reload_if_loaded"] != true {
+				t.Error("reload lost")
+			}
+		default:
+			t.Error("unexpected endpoint")
+		}
+		jsonOut(w, 200, NativeEngineStatus{KVMode: "flash_kv", KVQuant: "q8_0", KVRefreshInterval: 128, FlashKV: NativeFlashKVStatus{Active: true, GPUKVBytes: 1 << 34, NVMEKVBytes: 1 << 35, IOWaitMS: 1.25}})
+	}))
+	defer engine.Close()
+	s, ts, _ := nativeFixture(t, engine.URL)
+	for _, endpoint := range []string{"load", "autopilot"} {
+		post := func(fields string, want int) {
+			t.Helper()
+			resp := apiRequest(t, ts, "POST", "/api/native/"+endpoint, s.Token, `{"model":"test","reload_if_loaded":true,`+fields+`}`)
+			defer resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Fatalf("%s returned %d, want %d", endpoint, resp.StatusCode, want)
+			}
+			if want == 200 {
+				var st NativeEngineStatus
+				if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+					t.Fatal(err)
+				}
+				if st.KVMode != "flash_kv" || st.KVQuant != "q8_0" || st.KVRefreshInterval != 128 || !st.FlashKV.Active || st.FlashKV.GPUKVBytes != 1<<34 || st.FlashKV.NVMEKVBytes != 1<<35 || st.FlashKV.IOWaitMS != 1.25 {
+					t.Error("KV telemetry lost")
+				}
+			}
+		}
+		for _, bad := range []string{`"kv_mode":"nvme"`, `"kv_quant":"q8"`, `"kv_refresh_interval":0`, `"kv_refresh_interval":129`, `"kv_refresh_interval":1.5`, `"persist_prefix_disk":1`, `"max_seq_len":-1`, `"max_seq_len":262145`} {
+			post(bad, 400)
+		}
+		post(`"kv_mode":"flash_kv","kv_quant":"q8_0","kv_refresh_interval":128,"persist_prefix_disk":false,"max_seq_len":262144`, 200)
 	}
 }

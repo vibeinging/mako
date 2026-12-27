@@ -89,6 +89,7 @@ struct Q4eRopeParams {
     uint32_t max_seq;
     float    freq_base;  // 1e7
     float    eps;        // 1e-6
+    uint32_t tiered;
 };
 
 struct Q4eAttnParams {
@@ -1087,7 +1088,8 @@ kernel void q4e_attn_qknorm_rope_kv(
         if (kh >= p.n_kv_heads) return;
         device const float* ksrc = K_in + uint64_t(kh) * D;
         device const float* vsrc = V_in + uint64_t(kh) * D;
-        const uint64_t coff = (uint64_t(kh) * p.max_seq + p.pos) * D;
+        const uint32_t dst_pos = p.tiered ? (p.pos & 2047u) : p.pos;
+        const uint64_t coff = (uint64_t(kh) * p.max_seq + dst_pos) * D;
         device half* kc = K_cache + coff;
         device half* vc = V_cache + coff;
 
@@ -1108,6 +1110,10 @@ kernel void q4e_attn_qknorm_rope_kv(
         }
         for (uint32_t d = lane; d < D; d += 32u) {
             vc[d] = half(vsrc[d]);
+            if (p.tiered && dst_pos < 64u && p.pos < 64u) {
+                kc[2048u * D + d] = kc[d];
+                vc[2048u * D + d] = vc[d];
+            }
         }
     }
 }
@@ -7838,6 +7844,7 @@ struct Q4eIdxParams {
     uint32_t n_pool;
     float    freq_base;
     float    eps;
+    uint32_t raw_ring_mask, batch_start, want;
 };
 
 // 11A. Store raw indexer K at cur_pos; when (cur_pos & 3) == 3, average block [4*b .. 4*b+3],
@@ -7859,15 +7866,15 @@ kernel void q4e_idx_k_store_pool(
     threadgroup float tmp[128];
 
     const half kh = half(k_in[d]);
-    idx_k_raw[uint64_t(p.pos) * 128u + d] = kh;
+    idx_k_raw[uint64_t((p.pos) & p.raw_ring_mask) * 128u + d] = kh;
 
     if ((p.pos & 3u) != 3u) return;
 
     const uint32_t b = p.pos >> 2;
     const uint32_t base_pos = b << 2; // 4 * b (FIRST token of block b!)
-    float v0 = float(idx_k_raw[uint64_t(base_pos + 0u) * 128u + d]);
-    float v1 = float(idx_k_raw[uint64_t(base_pos + 1u) * 128u + d]);
-    float v2 = float(idx_k_raw[uint64_t(base_pos + 2u) * 128u + d]);
+    float v0 = float(idx_k_raw[uint64_t((base_pos + 0u) & p.raw_ring_mask) * 128u + d]);
+    float v1 = float(idx_k_raw[uint64_t((base_pos + 1u) & p.raw_ring_mask) * 128u + d]);
+    float v2 = float(idx_k_raw[uint64_t((base_pos + 2u) & p.raw_ring_mask) * 128u + d]);
     float v3 = float(kh);
     float mean_v = (v0 + v1 + v2 + v3) * 0.25f;
 
@@ -8104,6 +8111,7 @@ kernel void q4e_flash_decode_d256_qsa(
             uint32_t ld = idx & 255u;
             if (lt < cur_t) {
                 uint32_t tok_pos = sel_pos[t0 + lt];
+                if (tok_pos == 0xFFFFFFFFu) continue;
                 uint64_t goff = kv_base + uint64_t(tok_pos) * HEAD_DIM + ld;
                 *(threadgroup half4*)(k_smem + idx) = *(device const half4*)(K_cache + goff);
                 *(threadgroup half4*)(v_smem + idx) = *(device const half4*)(V_cache + goff);
@@ -8112,6 +8120,7 @@ kernel void q4e_flash_decode_d256_qsa(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint32_t lt = 0; lt < cur_t; ++lt) {
+            if (sel_pos[t0 + lt] == 0xFFFFFFFFu) continue;
             threadgroup const half* ks = k_smem + lt * HEAD_DIM + d_off;
             float score = simd_sum(dot(q0, float4(*(threadgroup const half4*)ks)) +
                                    dot(q1, float4(*(threadgroup const half4*)(ks + 4u))));
@@ -8377,7 +8386,8 @@ kernel void q4e_attn_qknorm_rope_kv_mb(
         if (kh >= p.n_kv_heads) return;
         device const float* ksrc = K_in + uint64_t(m) * 512u + uint64_t(kh) * D;
         device const float* vsrc = V_in + uint64_t(m) * 512u + uint64_t(kh) * D;
-        const uint64_t coff = (uint64_t(kh) * p.max_seq + cur_pos) * D;
+        const uint32_t dst_pos = p.tiered ? (cur_pos & 2047u) : cur_pos;
+        const uint64_t coff = (uint64_t(kh) * p.max_seq + dst_pos) * D;
         device half* kc = K_cache + coff;
         device half* vc = V_cache + coff;
 
@@ -8398,6 +8408,10 @@ kernel void q4e_attn_qknorm_rope_kv_mb(
         }
         for (uint32_t d = lane; d < D; d += 32u) {
             vc[d] = half(vsrc[d]);
+            if (p.tiered && dst_pos < 64u && cur_pos < 64u) {
+                kc[2048u * D + d] = kc[d];
+                vc[2048u * D + d] = vc[d];
+            }
         }
     }
 }
@@ -8409,6 +8423,7 @@ struct Q4eIdxMbParams {
     uint32_t scores_stride;
     float    freq_base;
     float    eps;
+    uint32_t raw_ring_mask, batch_start, want;
 };
 
 // 12G. Batched Indexer K Raw Store (Grid: (1, B, 1), TG: (128, 1, 1))
@@ -8423,7 +8438,7 @@ kernel void q4e_idx_k_store_mb(
     if (trap && trap->tripped != 0u) return;
     const uint32_t m = tg_id.y;
     if (m >= p.B || d >= 128u) return;
-    idx_k_raw[uint64_t(p.start_pos + m) * 128u + d] = half(k_in[uint64_t(m) * 128u + d]);
+    idx_k_raw[uint64_t((p.start_pos + m) & p.raw_ring_mask) * 128u + d] = half(k_in[uint64_t(m) * 128u + d]);
 }
 
 // 12H. Batched Indexer Block-4 Pool + RMSNorm + IMRoPE (Grid: (n_pool_blks, 1, 1), TG: (128, 1, 1))
@@ -8445,10 +8460,10 @@ kernel void q4e_idx_k_pool_mb(
 
     const uint32_t blk      = p.start_pos + tgid;
     const uint32_t base_pos = blk << 2;
-    float v0 = float(idx_k_raw[uint64_t(base_pos + 0u) * 128u + d]);
-    float v1 = float(idx_k_raw[uint64_t(base_pos + 1u) * 128u + d]);
-    float v2 = float(idx_k_raw[uint64_t(base_pos + 2u) * 128u + d]);
-    float v3 = float(idx_k_raw[uint64_t(base_pos + 3u) * 128u + d]);
+    float v0 = float(idx_k_raw[uint64_t((base_pos + 0u) & p.raw_ring_mask) * 128u + d]);
+    float v1 = float(idx_k_raw[uint64_t((base_pos + 1u) & p.raw_ring_mask) * 128u + d]);
+    float v2 = float(idx_k_raw[uint64_t((base_pos + 2u) & p.raw_ring_mask) * 128u + d]);
+    float v3 = float(idx_k_raw[uint64_t((base_pos + 3u) & p.raw_ring_mask) * 128u + d]);
     float mean_v = (v0 + v1 + v2 + v3) * 0.25f;
 
     float ss = simd_sum(mean_v * mean_v);
@@ -8764,6 +8779,7 @@ kernel void q4e_flash_prefill_d256_qsa_mb(
             uint32_t ld = idx & 255u;
             if (lt < cur_t) {
                 uint32_t tok_pos = sel_pos[t0 + lt];
+                if (tok_pos == 0xFFFFFFFFu) continue;
                 uint64_t goff = kv_base + uint64_t(tok_pos) * HEAD_DIM + ld;
                 *(threadgroup half4*)(k_smem + idx) = *(device const half4*)(K_cache + goff);
                 *(threadgroup half4*)(v_smem + idx) = *(device const half4*)(V_cache + goff);
@@ -8772,6 +8788,7 @@ kernel void q4e_flash_prefill_d256_qsa_mb(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint32_t lt = 0u; lt < cur_t; ++lt) {
+            if (sel_pos[t0 + lt] == 0xFFFFFFFFu) continue;
             threadgroup const half* ks = k_smem + lt * HEAD_DIM + d_off;
             float score = simd_sum(dot(q0, float4(*(threadgroup const half4*)ks)) +
                                    dot(q1, float4(*(threadgroup const half4*)(ks + 4u))));
@@ -8795,4 +8812,149 @@ kernel void q4e_flash_prefill_d256_qsa_mb(
     device float* o_ptr = O_out + uint64_t(q_idx) * 4096u + uint64_t(head_id) * HEAD_DIM + d_off;
     *(device float4*)(o_ptr)      = (o0 * inv_l) * g0;
     *(device float4*)(o_ptr + 4u) = (o1 * inv_l) * g1;
+}
+
+// Only completed blocks participate. A partial block spanning the batch
+// boundary becomes readable from the hot ring when its fourth token arrives.
+inline void q4e_tiered_select(device const float* scores, device uint32_t* sel_pos,
+                              device const ushort* map, device uint32_t* want_blks,
+                              uint first, uint seq_len, bool global_top, uint tid,
+                              threadgroup atomic_uint* hist, threadgroup uint& tg_prefix,
+                              threadgroup uint& tg_need, threadgroup atomic_uint& tg_out_cnt,
+                              threadgroup atomic_uint& tg_tie_taken) {
+    const uint n_pool = seq_len >> 2;
+    if (tid == 0u) atomic_store_explicit(&tg_out_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!global_top) {
+        uint count = 0u;
+        for (uint b = tid; b < n_pool; b += 256u)
+            count += uint(b >= first || map[b] != 0xFFFFu);
+        atomic_fetch_add_explicit(&tg_out_cnt, count, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint k_sel = min(512u, global_top ? n_pool : atomic_load_explicit(&tg_out_cnt, memory_order_relaxed));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_need   = k_sel;
+        atomic_store_explicit(&tg_out_cnt, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_tie_taken, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        const uint32_t shift = (3u - pass) * 8u;
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t cur_prefix = tg_prefix;
+        const uint32_t mask = (pass > 0u) ? ~((1u << (shift + 8u)) - 1u) : 0u;
+        for (uint32_t b = tid; b < n_pool; b += 256u) {
+            if (!global_top && b < first && map[b] == 0xFFFFu) continue;
+            uint32_t key = f32_to_ordered_u32(scores[b]);
+            if (pass == 0u || ((key & mask) == cur_prefix)) {
+                uint32_t bin = (key >> shift) & 0xFFu;
+                atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint32_t need = tg_need;
+            for (int bin = 255; bin >= 0; --bin) {
+                uint32_t c = atomic_load_explicit(&hist[bin], memory_order_relaxed);
+                if (c < need) {
+                    need -= c;
+                } else {
+                    tg_prefix |= (uint32_t(bin) << shift);
+                    tg_need = need;
+                    break;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint32_t thresh_key = tg_prefix;
+    const uint32_t tie_quota  = tg_need;
+    for (uint32_t b = tid; b < n_pool; b += 256u) {
+        if (!global_top && b < first && map[b] == 0xFFFFu) continue;
+        uint32_t key = f32_to_ordered_u32(scores[b]);
+        bool take = (key > thresh_key);
+        if (!take && key == thresh_key) {
+            take = (atomic_fetch_add_explicit(&tg_tie_taken, 1u, memory_order_relaxed) < tie_quota);
+        }
+        if (take) {
+            uint32_t slot = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
+            if (slot < k_sel) {
+                if (global_top) {
+                    want_blks[slot] = b;
+                    continue;
+                }
+                uint32_t base = (b >= first ? (b & 511u) : uint32_t(map[b])) << 2;
+                sel_pos[slot * 4u + 0u] = base + 0u;
+                sel_pos[slot * 4u + 1u] = base + 1u;
+                sel_pos[slot * 4u + 2u] = base + 2u;
+                sel_pos[slot * 4u + 3u] = base + 3u;
+            }
+        }
+    }
+
+
+    if (!global_top) {
+        const uint tail = seq_len & 3u;
+        if (tid < tail) sel_pos[k_sel * 4u + tid] = ((n_pool << 2) + tid) & 2047u;
+        for (uint i = k_sel * 4u + tail + tid; i < 2052u; i += 256u)
+            sel_pos[i] = 0xFFFFFFFFu;
+    }
+}
+
+kernel void q4e_idx_topk_select_tiered(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const float* scores [[buffer(0)]],
+    device uint* sel_pos [[buffer(1)]],
+    constant Q4eIdxParams& p [[buffer(2)]],
+    device const ushort* map [[buffer(3)]],
+    device uint* want_blks [[buffer(4)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup atomic_uint hist[256], count, ties;
+    threadgroup uint prefix, need;
+    const uint seq = p.seq_len;
+    (void)m;
+    if (p.want != 2u)
+        q4e_tiered_select(scores, sel_pos, map, want_blks, p.batch_start >> 2, seq, false,
+                          tid, hist, prefix, need, count, ties);
+    if (p.want) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        q4e_tiered_select(scores, sel_pos, map, want_blks, p.batch_start >> 2, seq, true,
+                          tid, hist, prefix, need, count, ties);
+    }
+}
+
+kernel void q4e_idx_topk_select_tiered_mb(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const float* scores [[buffer(0)]],
+    device uint* sel_pos [[buffer(1)]],
+    constant Q4eIdxMbParams& p [[buffer(2)]],
+    device const ushort* map [[buffer(3)]],
+    device uint* want_blks [[buffer(4)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup atomic_uint hist[256], count, ties;
+    threadgroup uint prefix, need;
+    const uint seq = p.start_pos + m + 1u;
+    scores += m * p.scores_stride;
+    sel_pos += m * 2056u;
+    if (p.want == 2u) want_blks += m * 512u;
+    if (p.want != 2u)
+        q4e_tiered_select(scores, sel_pos, map, want_blks, p.batch_start >> 2, seq, false,
+                          tid, hist, prefix, need, count, ties);
+    if (p.want && (p.want == 2u || m + 1u == p.B)) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        q4e_tiered_select(scores, sel_pos, map, want_blks, p.batch_start >> 2, seq, true,
+                          tid, hist, prefix, need, count, ties);
+    }
 }

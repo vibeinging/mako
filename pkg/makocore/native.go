@@ -86,8 +86,50 @@ type NativePruneJob struct {
 	Error         string  `json:"error"`
 }
 
+type NativeFlashKVStatus struct {
+	Active            bool    `json:"active"`
+	Mode              string  `json:"mode"`
+	Quant             string  `json:"quant"`
+	Encrypted         bool    `json:"encrypted"`
+	AsyncPrefetch     bool    `json:"async_prefetch"`
+	MaxSeqLen         uint32  `json:"max_seq_len"`
+	PhysGPUTokens     uint32  `json:"phys_gpu_tokens"`
+	RefreshInterval   uint32  `json:"refresh_interval"`
+	GPUKVBytes        uint64  `json:"gpu_kv_bytes"`
+	FullEquivKVBytes  uint64  `json:"full_equiv_kv_bytes"`
+	NVMEKVBytes       uint64  `json:"nvme_kv_bytes"`
+	NVMEWriteBytes    uint64  `json:"nvme_write_bytes"`
+	NVMEReadBytes     uint64  `json:"nvme_read_bytes"`
+	Refreshes         uint64  `json:"refreshes"`
+	AsyncPrefetchHits uint64  `json:"async_prefetch_hits"`
+	IOWaitMS          float64 `json:"io_wait_ms"`
+	DiskPrefixHits    uint64  `json:"disk_prefix_hits"`
+	DiskPrefixSaves   uint64  `json:"disk_prefix_saves"`
+	DiskPrefixBytes   uint64  `json:"disk_prefix_bytes"`
+}
+
+type nativeKVOptions struct {
+	KVMode            string `json:"kv_mode,omitempty"`
+	KVQuant           string `json:"kv_quant,omitempty"`
+	KVRefreshInterval *int   `json:"kv_refresh_interval,omitempty"`
+	PersistPrefixDisk *bool  `json:"persist_prefix_disk,omitempty"`
+	MaxSeqLen         *int   `json:"max_seq_len,omitempty"`
+}
+
+func (o nativeKVOptions) valid() bool {
+	return (o.KVMode == "" || o.KVMode == "auto" || o.KVMode == "full" || o.KVMode == "flash_kv") &&
+		(o.KVQuant == "" || o.KVQuant == "fp16" || o.KVQuant == "q8_0") &&
+		(o.KVRefreshInterval == nil || (*o.KVRefreshInterval >= 1 && *o.KVRefreshInterval <= 128)) &&
+		(o.MaxSeqLen == nil || *o.MaxSeqLen == 0 || (*o.MaxSeqLen >= 256 && *o.MaxSeqLen <= 262144))
+}
+
 // NativeEngineStatus mirrors GET /health & GET /v1/engine/status from md_serve.
 type NativeEngineStatus struct {
+	KVMode            string                  `json:"kv_mode"`
+	KVQuant           string                  `json:"kv_quant"`
+	KVRefreshInterval uint32                  `json:"kv_refresh_interval"`
+	PersistPrefixDisk bool                    `json:"persist_prefix_disk"`
+	FlashKV           NativeFlashKVStatus     `json:"flash_kv"`
 	MemoryMode        string                  `json:"memory_mode"`
 	MemoryBudgetBytes uint64                  `json:"memory_budget_bytes"`
 	ExpertCache       NativeExpertCacheStatus `json:"expert_cache"`
@@ -120,13 +162,13 @@ type NativeEngineStatus struct {
 
 // NativeModelInfo mirrors entries returned by md_serve GET /v1/models.
 type NativeModelInfo struct {
-	ID        string `json:"id"`
-	Object    string `json:"object,omitempty"`
-	OwnedBy   string `json:"owned_by,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Arch      string `json:"arch,omitempty"`
-	SizeLabel string `json:"size_label,omitempty"`
-	SizeBytes int64  `json:"size_bytes,omitempty"`
+	ID             string `json:"id"`
+	Object         string `json:"object,omitempty"`
+	OwnedBy        string `json:"owned_by,omitempty"`
+	Name           string `json:"name,omitempty"`
+	Arch           string `json:"arch,omitempty"`
+	SizeLabel      string `json:"size_label,omitempty"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
 	Source         string `json:"source,omitempty"`
 	Supported      bool   `json:"supported"`
 	ExternalVolume bool   `json:"external_volume,omitempty"`
@@ -503,17 +545,33 @@ func (s *Server) handleNativeAPI(w http.ResponseWriter, r *http.Request, sub str
 	switch {
 	case sub == "autopilot" && r.Method == "POST":
 		var in struct {
-			MemoryMode        string `json:"memory_mode"`
-			MemoryBudgetBytes uint64 `json:"memory_budget_bytes"`
-			ReloadIfLoaded    bool   `json:"reload_if_loaded"`
+			nativeKVOptions
+			MemoryMode        string  `json:"memory_mode,omitempty"`
+			MemoryBudgetBytes *uint64 `json:"memory_budget_bytes,omitempty"`
+			ReloadIfLoaded    bool    `json:"reload_if_loaded"`
 		}
 		if err := decode(w, r, &in); err != nil {
 			problem(w, 400, err.Error())
 			return
 		}
-		if in.MemoryMode != "auto" && in.MemoryMode != "full" && in.MemoryMode != "budget" {
-			problem(w, 400, "请选择有效的内存模式")
+		if !in.valid() {
+			problem(w, 400, "请检查 KV 缓存设置和上下文长度")
 			return
+		}
+		if in.MemoryMode == "" {
+			if in.nativeKVOptions == (nativeKVOptions{}) || in.MemoryBudgetBytes != nil {
+				problem(w, 400, "请选择有效的内存模式")
+				return
+			}
+		} else {
+			if in.MemoryMode != "auto" && in.MemoryMode != "full" && in.MemoryMode != "budget" {
+				problem(w, 400, "请选择有效的内存模式")
+				return
+			}
+			// Preserve the legacy three-field payload, including an explicit zero budget.
+			if in.MemoryBudgetBytes == nil {
+				in.MemoryBudgetBytes = new(uint64)
+			}
 		}
 		if err := s.Native.EnsureRunning(r.Context()); err != nil {
 			problem(w, 502, err.Error())
@@ -762,11 +820,11 @@ func (s *Server) handleNativeBootstrap(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Model               string  `json:"model"`
-		MemoryMode          string  `json:"memory_mode"`
-		MemoryBudgetBytes   *uint64 `json:"memory_budget_bytes"`
-		EnableExpertProfile *bool   `json:"enable_expert_profile"`
-		MaxSeqLen           int     `json:"max_seq_len,omitempty"`
-		EnableMTP           *bool   `json:"enable_mtp,omitempty"`
+		MemoryMode          string  `json:"memory_mode,omitempty"`
+		MemoryBudgetBytes   *uint64 `json:"memory_budget_bytes,omitempty"`
+		EnableExpertProfile *bool   `json:"enable_expert_profile,omitempty"`
+		nativeKVOptions
+		EnableMTP *bool `json:"enable_mtp,omitempty"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		problem(w, 400, err.Error())
@@ -777,29 +835,19 @@ func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "请指定要加载的本机模型 ID")
 		return
 	}
+	if !in.valid() {
+		problem(w, 400, "请检查 KV 缓存设置和上下文长度")
+		return
+	}
 	if err := s.Native.EnsureRunning(r.Context()); err != nil {
 		problem(w, 502, err.Error())
 		return
 	}
-	payload := map[string]any{"model": in.Model}
-	if in.MemoryMode != "" {
-		payload["memory_mode"] = in.MemoryMode
+	if in.EnableMTP == nil {
+		enabled := true
+		in.EnableMTP = &enabled
 	}
-	if in.MemoryBudgetBytes != nil {
-		payload["memory_budget_bytes"] = *in.MemoryBudgetBytes
-	}
-	if in.EnableExpertProfile != nil {
-		payload["enable_expert_profile"] = *in.EnableExpertProfile
-	}
-	if in.MaxSeqLen > 0 {
-		payload["max_seq_len"] = in.MaxSeqLen
-	}
-	if in.EnableMTP != nil {
-		payload["enable_mtp"] = *in.EnableMTP
-	} else {
-		payload["enable_mtp"] = true
-	}
-	s.forwardNativeControl(w, r, "/v1/engine/load", payload, nativeLoadHeaderTimeout)
+	s.forwardNativeControl(w, r, "/v1/engine/load", in, nativeLoadHeaderTimeout)
 }
 
 func (s *Server) handleNativeUnload(w http.ResponseWriter, r *http.Request) {

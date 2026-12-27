@@ -77,6 +77,9 @@ struct Q4eIdxMbParams {
   uint32_t scores_stride;
   float freq_base;
   float eps;
+  uint32_t raw_ring_mask = UINT32_MAX;
+  uint32_t batch_start = 0;
+  uint32_t want = 0; // 1: refresh last query, 2: global selection per query
 };
 
 struct Q4eIdxParams {
@@ -85,6 +88,9 @@ struct Q4eIdxParams {
   uint32_t n_pool;
   float freq_base;
   float eps;
+  uint32_t raw_ring_mask = UINT32_MAX;
+  uint32_t batch_start = 0;
+  uint32_t want = 0; // 1: refresh last query, 2: global selection per query
 };
 
 struct AttnKvSlice {
@@ -161,6 +167,7 @@ struct Q4eRopeParams {
   uint32_t max_seq;
   float freq_base;
   float eps;
+  uint32_t tiered = 0;
 };
 
 struct Q4eAttnParams {
@@ -980,6 +987,20 @@ struct Qwen4Engine::Impl {
   uint32_t n_layers = 40;
   uint32_t vocab_size = 248320;
   uint32_t max_seq = 2048;
+  using Tier = QsaTieredKvManager;
+  FlashKvConfig kv_config;
+  std::unique_ptr<Tier> tier;
+  std::unique_ptr<PersistentHybridPrefixStore> disk;
+  uint32_t phys_seq = 2048, raw_mask = UINT32_MAX;
+  uint32_t write_start = 0, decode_step = 0, mtp_start = 0, mtp_end = 0, mtp_pending = 0;
+  bool exact_batch = false, prefilling = false, kv_write_pending = false;
+  std::array<bool, 11> refresh{};
+  std::string kv_error;
+  id<MTLBuffer> b_want = nil, b_exact = nil;
+  id<MTLComputePipelineState> pso_tier = nil, pso_tier_mb = nil;
+  uint64_t index_bytes() const {
+    return (uint64_t(Tier::kIdxRawRingTokens) + (max_seq + 3u) / 4u) * 256u;
+  }
   float eps = 1e-6f;
   float freq_base = 1e7f;
 
@@ -2325,10 +2346,105 @@ struct Qwen4Engine::Impl {
   }
 
   // Exact full or QSA Block-4 attention for single token m at position cur_pos
+  uint32_t attn_slot(const Q4eLayer& lw) const {
+    return &lw == &mtp.block ? 10u : lw.layer_idx / 4u;
+  }
+
+  static uint16_t* fp16(id<MTLBuffer> buf) { return static_cast<uint16_t*>(buf.contents); }
+
+  bool prepare_layer(const Q4eLayer& lw, uint32_t committed, uint32_t pos, uint32_t count) {
+    const auto slot = attn_slot(lw);
+    auto* k = fp16(lw.k_cache);
+    auto* v = fp16(lw.v_cache);
+    if (tier->has_inflight_prefetch(slot) &&
+        !tier->apply_completed_prefetch(slot, k, v, true, kv_error)) return false;
+    return tier->prepare_write_range(slot, committed, pos, count, k, v, kv_error);
+  }
+
+  bool begin_trunk(uint32_t pos, uint32_t count, std::string& err) {
+    if (!tier) return true;
+    kv_write_pending = true;
+    write_start = pos;
+    for (const auto& lw : layers) {
+      if (lw.is_recr) continue;
+      if (!prepare_layer(lw, pos, pos, count)) { err = kv_error; return false; }
+      const auto slot = attn_slot(lw);
+      refresh[slot] = !prefilling && pos + 1u > Tier::kHotTokens &&
+          tier->should_trigger_refresh(slot, decode_step, pos + 1u);
+    }
+    return true;
+  }
+
+  // MTP writes only known successors. Several pending updates may share a command buffer.
+  void begin_mtp(uint32_t pos, uint32_t count, bool draft) {
+    if (!tier || !kv_error.empty()) return;
+    kv_write_pending = true;
+    // A cancelled turn may have drafted the successor of its last live
+    // hidden state. The bridge must replace that slot on the next turn.
+    if (pos < mtp_end && mtp_pending == mtp_end) {
+      tier->commit_tokens(10u, pos, mtp_end);
+      mtp_pending = mtp_end = pos;
+    }
+    if (mtp_pending == mtp_end) {
+      refresh[10] = false;
+      mtp_start = pos;
+    }
+    if (!prepare_layer(mtp.block, mtp_end, pos, count)) return;
+    mtp_pending = pos + count;
+    refresh[10] = draft && mtp_pending > Tier::kHotTokens &&
+        (mtp_end <= Tier::kHotTokens || tier->should_trigger_refresh(10, decode_step, mtp_pending));
+  }
+
+  bool finish_layer(const Q4eLayer& lw, uint32_t end, uint32_t tentative, std::string& err) {
+    const auto slot = attn_slot(lw);
+    tier->commit_tokens(slot, end, tentative);
+    if (!refresh[slot]) return true;
+    refresh[slot] = false;
+    auto* wanted = static_cast<const uint32_t*>(b_want.contents) + slot * 512u;
+    if (kv_config.async_prefetch) tier->enqueue_async_prefetch(slot, wanted, 512u);
+    else if (!tier->ensure_blocks_resident_sync(slot, wanted, 512u, fp16(lw.k_cache),
+                                                 fp16(lw.v_cache), err)) return false;
+    return true;
+  }
+
+  bool finish_kv(uint32_t pos, uint32_t accepted, uint32_t batch, std::string& err) {
+    if (!tier) return true;
+    if (!kv_error.empty()) { err = kv_error; return false; }
+    if (mtp_pending != mtp_end) {
+      if (!finish_layer(mtp.block, mtp_pending, mtp_pending, err)) return false;
+      mtp_end = mtp_pending;
+    }
+    if (exact_batch && batch && mtp.loaded && mtp_pending + 1u == pos + batch) {
+      // MTP has only KV projections during prefill. Seed it from the last
+      // trunk query until its first draft supplies an independent ranking.
+      const auto* last = static_cast<const uint32_t*>(b_exact.contents)
+                       + ((batch - 1u) % kMaxQsaSubBatch) * 512u;
+      if (mtp_pending > Tier::kHotTokens &&
+          !tier->ensure_blocks_resident_sync(10u, last, 512u, fp16(mtp.block.k_cache),
+                                              fp16(mtp.block.v_cache), err)) return false;
+    }
+    if (batch) {
+      for (const auto& lw : layers)
+        if (!lw.is_recr && !finish_layer(lw, pos + accepted, pos + batch, err)) return false;
+      if (!prefilling) ++decode_step;
+    }
+    kv_write_pending = false;
+    return true;
+  }
+
+  template<class Params>
+  void bind_tier(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw, Params& ip, bool exact) {
+    const auto slot = attn_slot(lw);
+    ip.batch_start = slot == 10u ? mtp_start : write_start;
+    ip.want = exact ? 2u : uint32_t(refresh[slot]);
+    [enc setBuffer:(__bridge id<MTLBuffer>)tier->block_to_phys_buf(slot) offset:0 atIndex:3];
+    [enc setBuffer:(exact ? b_exact : b_want) offset:(exact ? 0 : slot * 2048u) atIndex:4];
+  }
+
   void enc_attn_single_token(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw,
                              uint32_t m, uint32_t cur_pos, bool has_precomputed_idx_q) {
     const uint32_t seq_len = cur_pos + 1u;
-    Q4eRopeParams rp{16u, 2u, 256u, 64u, cur_pos, max_seq, freq_base, eps};
+    Q4eRopeParams rp{16u, 2u, 256u, 64u, cur_pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
     [enc setComputePipelineState:pso_attn_rope_kv];
     [enc setBuffer:b_qfull offset:m * 8192u * sizeof(float) atIndex:0];
     [enc setBuffer:b_k offset:m * 512u * sizeof(float) atIndex:1];
@@ -2342,7 +2458,7 @@ struct Qwen4Engine::Impl {
     [enc dispatchThreadgroups:MTLSizeMake(18, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     if (lw.has_indexer) {
-      Q4eIdxParams ip{cur_pos, seq_len, seq_len >> 2, freq_base, eps};
+      Q4eIdxParams ip{cur_pos, seq_len, seq_len >> 2, freq_base, eps, raw_mask};
       [enc setComputePipelineState:pso_idx_k_store_pool];
       [enc setBuffer:b_idx_k offset:m * 128u * sizeof(float) atIndex:0];
       [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:1];
@@ -2354,7 +2470,7 @@ struct Qwen4Engine::Impl {
 
     if (seq_len <= 2048u || !lw.has_indexer) {
       const uint32_t split_k = (seq_len < 64u) ? 1u : (seq_len < 256u ? 4u : (seq_len < 1024u ? 16u : 32u));
-      Q4eAttnParams ap{16u, 2u, 256u, seq_len, max_seq, split_k, 1.0f / 16.0f};
+      Q4eAttnParams ap{16u, 2u, 256u, seq_len, phys_seq, split_k, 1.0f / 16.0f};
       [enc setComputePipelineState:pso_flash_d256];
       [enc setBuffer:b_q16 offset:0 atIndex:0];
       [enc setBuffer:lw.k_cache offset:0 atIndex:1];
@@ -2377,7 +2493,7 @@ struct Qwen4Engine::Impl {
         enc_mat(enc, lw.idx_q_proj, b_cur, m * 2048u * sizeof(float),
                 b_idx_q, m * 512u * sizeof(float));
       }
-      Q4eIdxParams ip{cur_pos, seq_len, seq_len >> 2, freq_base, eps};
+      Q4eIdxParams ip{cur_pos, seq_len, seq_len >> 2, freq_base, eps, raw_mask};
       [enc setComputePipelineState:pso_idx_q_norm_rope];
       [enc setBuffer:b_idx_q offset:m * 512u * sizeof(float) atIndex:0];
       [enc setBuffer:lw.idx_q_norm.buf offset:lw.idx_q_norm.off atIndex:1];
@@ -2392,7 +2508,12 @@ struct Qwen4Engine::Impl {
       [enc setBytes:&ip length:sizeof(ip) atIndex:3];
       [enc dispatchThreadgroups:MTLSizeMake((ip.n_pool + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-      [enc setComputePipelineState:pso_idx_topk_select];
+      [enc setComputePipelineState:(tier ? pso_tier : pso_idx_topk_select)];
+      if (tier) {
+        bind_tier(enc, lw, ip, false);
+        // Only the anchor is guaranteed to survive speculative verification.
+        if (m != 0u) ip.want = 0u;
+      }
       [enc setBuffer:b_idx_scores offset:0 atIndex:0];
       [enc setBuffer:b_qsa_sel_pos offset:0 atIndex:1];
       [enc setBytes:&ip length:sizeof(ip) atIndex:2];
@@ -2400,7 +2521,7 @@ struct Qwen4Engine::Impl {
 
       const uint32_t n_sel = 2048u + (seq_len & 3u);
       const uint32_t split_k = 32u;
-      Q4eAttnParams ap{16u, 2u, 256u, n_sel, max_seq, split_k, 1.0f / 16.0f};
+      Q4eAttnParams ap{16u, 2u, 256u, n_sel, phys_seq, split_k, 1.0f / 16.0f};
       [enc setComputePipelineState:pso_flash_d256_qsa];
       [enc setBuffer:b_q16 offset:0 atIndex:0];
       [enc setBuffer:lw.k_cache offset:0 atIndex:1];
@@ -2447,6 +2568,7 @@ struct Qwen4Engine::Impl {
     if (!dynamic_moe) {
       for (uint32_t l = 0; l < n_layers; ++l) {
         prefix(l);
+        if (tier && !kv_error.empty()) { err = kv_error; return false; }
         enc_moe_mb(enc, layers[l], batch, false);
         enc_hc_combine_mb(enc, batch);
       }
@@ -2462,6 +2584,7 @@ struct Qwen4Engine::Impl {
       for (uint32_t l = start; l < end; ++l) {
         const bool skip = resume && l == start;
         if (!skip) prefix(l);
+        if (tier && !kv_error.empty()) { err = kv_error; return false; }
         enc_moe_mb(enc, layers[l], batch, skip);
         enc_hc_combine_mb(enc, batch);
       }
@@ -2516,6 +2639,7 @@ struct Qwen4Engine::Impl {
                          std::string& err, uint32_t token_id, uint32_t pos,
                          NSUInteger ple_byte_off, bool compute_logits, bool run_argmax = true,
                          bool tap_dflash = false) {
+    if (!begin_trunk(pos, 1u, err)) return false;
     // 1. Token embedding -> b_res_hc[0]
     const uint32_t hidden = 2048u;
     [enc setComputePipelineState:pso_embed_hc];
@@ -2618,6 +2742,8 @@ struct Qwen4Engine::Impl {
   // ---- Native blk.40 MTP Draft Step (1 layer! ~0.06ms KV-only, ~2.2ms with draft token!) ----
   void encode_mtp_step(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> h_trunk_buf, NSUInteger h_trunk_off,
                        uint32_t next_tok_id, uint32_t pos, bool compute_draft) {
+    begin_mtp(pos, 1u, compute_draft);
+    if (tier && !kv_error.empty()) return;
     // 1. Fused e_norm (RMS 2048) + h_norm (global RMS 8192) -> b_mtp_eh[4, 4096]
     [enc setComputePipelineState:pso_mtp_prep];
     [enc setBuffer:tok_embd.buf offset:tok_embd.off atIndex:0];
@@ -2645,7 +2771,7 @@ struct Qwen4Engine::Impl {
       if (lw.has_indexer) {
         enc_mat(enc, lw.idx_k_proj, b_cur, 0, b_idx_k, 0);
       }
-      Q4eRopeParams rp{0u, 2u, 256u, 64u, pos, max_seq, freq_base, eps};
+      Q4eRopeParams rp{0u, 2u, 256u, 64u, pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
       [enc setComputePipelineState:pso_attn_rope_kv];
       [enc setBuffer:b_qfull offset:0 atIndex:0];
       [enc setBuffer:b_k offset:0 atIndex:1];
@@ -2659,7 +2785,7 @@ struct Qwen4Engine::Impl {
       [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       if (lw.has_indexer) {
         const uint32_t seq_len = pos + 1u;
-        Q4eIdxParams ip{pos, seq_len, seq_len >> 2, freq_base, eps};
+        Q4eIdxParams ip{pos, seq_len, seq_len >> 2, freq_base, eps, raw_mask};
         [enc setComputePipelineState:pso_idx_k_store_pool];
         [enc setBuffer:b_idx_k offset:0 atIndex:0];
         [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:1];
@@ -2705,6 +2831,8 @@ struct Qwen4Engine::Impl {
       encode_mtp_step(enc, 0, next_toks[0], start_pos, false);
       return;
     }
+    begin_mtp(start_pos, M_mtp, false);
+    if (tier && !kv_error.empty()) return;
     std::memcpy(b_mtp_toks.contents, next_toks, M_mtp * sizeof(uint32_t));
     [enc setComputePipelineState:pso_mtp_prep_mb];
     [enc setBuffer:tok_embd.buf offset:tok_embd.off atIndex:0];
@@ -2727,7 +2855,7 @@ struct Qwen4Engine::Impl {
     if (lw.has_indexer) {
       enc_mat_mb(enc, lw.idx_k_proj, b_cur, 0, b_idx_k, 0, M_mtp);
     }
-    Q4eRopeParams rp{0u, 2u, 256u, 64u, start_pos, max_seq, freq_base, eps};
+    Q4eRopeParams rp{0u, 2u, 256u, 64u, start_pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
     [enc setComputePipelineState:pso_attn_rope_kv_mb];
     [enc setBuffer:b_qfull offset:0 atIndex:0];
     [enc setBuffer:b_k offset:0 atIndex:1];
@@ -2740,7 +2868,7 @@ struct Qwen4Engine::Impl {
     [enc setBytes:&rp length:sizeof(rp) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(2, M_mtp, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     if (lw.has_indexer) {
-      Q4eIdxMbParams ip_store{start_pos, M_mtp, 0u, 0u, freq_base, eps};
+      Q4eIdxMbParams ip_store{start_pos, M_mtp, 0u, 0u, freq_base, eps, raw_mask};
       [enc setComputePipelineState:pso_idx_k_store_mb];
       [enc setBuffer:b_idx_k offset:0 atIndex:0];
       [enc setBuffer:lw.idx_k_raw offset:0 atIndex:1];
@@ -2750,7 +2878,7 @@ struct Qwen4Engine::Impl {
       const uint32_t first_blk = start_pos >> 2;
       const uint32_t end_excl_blk = (start_pos + M_mtp) >> 2;
       if (end_excl_blk > first_blk) {
-        Q4eIdxMbParams ip_pool{first_blk, end_excl_blk - first_blk, 0u, 0u, freq_base, eps};
+        Q4eIdxMbParams ip_pool{first_blk, end_excl_blk - first_blk, 0u, 0u, freq_base, eps, raw_mask};
         [enc setComputePipelineState:pso_idx_k_pool_mb];
         [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:0];
         [enc setBuffer:lw.idx_k_raw offset:0 atIndex:1];
@@ -2762,13 +2890,115 @@ struct Qwen4Engine::Impl {
   }
 
   // ---- Batched M=B Prefill Step (1 <= B <= 8, 1 weight read for B tokens + SLC MoE!) ----
+  // Synchronize before reusing a working-set slot. A tripped window has not
+  // produced scores for this layer and will replay it after the MoE miss.
+  bool split_exact(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc) {
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      kv_error = "Qwen4 exact prefill command failed";
+      return false;
+    }
+    cb = [queue commandBuffer];
+    enc = [cb computeCommandEncoder];
+    if (!enc) { kv_error = "Cannot resume Qwen4 exact prefill"; return false; }
+    [enc setBuffer:b_trap offset:0 atIndex:30];
+    return !static_cast<const ExpertTrapState*>(b_trap.contents)->tripped;
+  }
+
+  // Preserve the exact GPU tie selection. Split only when the union of cold
+  // blocks exceeds the pool, completing all readers before the next gather.
+  uint32_t gather_exact(const Q4eLayer& lw, uint32_t row, uint32_t rows, uint32_t start) {
+    const auto slot = attn_slot(lw);
+    auto* map = tier->block_to_phys_ptr(slot);
+    const auto* wants = static_cast<const uint32_t*>(b_exact.contents);
+    auto* selected = static_cast<uint32_t*>(b_qsa_sel_pos.contents);
+    std::bitset<65536> seen;
+    std::array<uint32_t, Tier::kWorkBlocks> cold;
+    uint32_t count = 0, end = row;
+    for (; end < rows; ++end) {
+      const uint32_t before = count;
+      bool overflow = false;
+      for (uint32_t j = 0; j < 512u; ++j) {
+        const uint32_t b = wants[end * 512u + j];
+        if (b >= ((start + end + 1u) >> 2)) { kv_error = "Invalid QSA block"; return 0; }
+        if (b >= (write_start >> 2) || map[b] < 528u || seen[b]) continue;
+        if (count == cold.size()) { overflow = true; break; }
+        cold[count++] = b;
+        seen.set(b);
+      }
+      if (overflow) { count = before; break; }
+    }
+    if (count && !tier->ensure_blocks_resident_sync(slot, cold.data(), count,
+                                                     fp16(lw.k_cache), fp16(lw.v_cache), kv_error)) return 0;
+    for (uint32_t m = row; m < end; ++m) {
+      auto* dst = selected + 2056u * m;
+      for (uint32_t j = 0; j < 512u; ++j) {
+        uint32_t b = wants[m * 512u + j];
+        uint32_t phys = b >= (write_start >> 2) ? b & 511u : map[b];
+        if (phys >= Tier::kPhysBlocks) { kv_error = "QSA working set incomplete"; return 0; }
+        for (uint32_t t = 0; t < 4u; ++t) dst[4u * j + t] = phys * 4u + t;
+      }
+      const uint32_t seq = start + m + 1u;
+      for (uint32_t t = 0; t < (seq & 3u); ++t) dst[2048u + t] = ((seq & ~3u) + t) & 2047u;
+    }
+    return end - row;
+  }
+
+  uint32_t prefill_batch_size() {
+    uint32_t max_allowed_batch = scratch_batch;
+    if (dynamic_moe) {
+      uint32_t min_bucket_cap = kMaxExpertsPerLayer;
+      for (const auto& bspec : layout.buckets) {
+        min_bucket_cap = std::min<uint32_t>(
+            min_bucket_cap, expert_cache.bucket_capacity_slots(bspec.bucket_id));
+      }
+      if (min_bucket_cap < kMaxExpertsPerLayer) {
+        max_allowed_batch = std::min<uint32_t>(max_allowed_batch, std::max<uint32_t>(1u, min_bucket_cap / 8u));
+      }
+    }
+    uint32_t max_batch = dynamic_moe ? std::min<uint32_t>(128u, max_allowed_batch) : max_allowed_batch;
+    if (const char* env_b = std::getenv("MD_QWEN4_PREFILL_BATCH"); env_b && *env_b) {
+      int v = std::atoi(env_b);
+      if (v >= 1) max_batch = std::clamp<uint32_t>(static_cast<uint32_t>(v), 1u, max_allowed_batch);
+    }
+    if (dynamic_moe) {
+      if (const char* env_db = std::getenv("MD_QWEN4_DYN_PREFILL_BATCH"); env_db && *env_db) {
+        int v = std::atoi(env_db);
+        if (v >= 1) max_batch = std::clamp<uint32_t>(static_cast<uint32_t>(v), 1u, max_allowed_batch);
+      }
+    }
+    return max_batch;
+  }
+
+  uint32_t prefill_count(uint32_t pos, uint32_t remaining, uint32_t limit) const {
+    uint32_t count = std::min(remaining, limit);
+    if (tier && pos < Tier::kHotTokens) count = std::min(count, Tier::kHotTokens - pos);
+    if (tier && !kv_config.prefill_exact_all && kv_config.tail_exact_tokens > 0u &&
+        pos + remaining > Tier::kHotTokens) {
+      const uint32_t tail_cap = std::min<uint32_t>(kv_config.tail_exact_tokens, 64u);
+      if (remaining > tail_cap && count > remaining - tail_cap) {
+        count = remaining - tail_cap;
+      }
+    }
+    return count;
+  }
+
+  void set_prefill_mode(uint32_t end, uint32_t total) {
+    prefilling = true;
+    const uint32_t tail_cap = std::min<uint32_t>(kv_config.tail_exact_tokens, 64u);
+    exact_batch = tier && end > Tier::kHotTokens &&
+        (kv_config.prefill_exact_all || (tail_cap > 0u && total - end < tail_cap));
+  }
+
   bool encode_batch_step(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
                          std::string& err, const int32_t* toks, uint32_t B,
                          uint32_t start_pos, NSUInteger ple_base_off,
                          bool compute_last_logits, bool run_argmax,
                          const std::vector<int32_t>& full_prompt, uint32_t total_prompt_len,
                          bool inject_dflash) {
-    if (B == 1u) {
+    if (B == 1u && !exact_batch) {
       if (!encode_token_step(cb, enc, err, static_cast<uint32_t>(toks[0]), start_pos, ple_base_off,
                         compute_last_logits, run_argmax, inject_dflash)) return false;
       if (inject_dflash && dflash) {
@@ -2780,6 +3010,7 @@ struct Qwen4Engine::Impl {
       return true;
     }
 
+    if (!begin_trunk(start_pos, B, err)) return false;
     const uint32_t hidden = 2048u;
     [enc setComputePipelineState:pso_embed_hc_mb];
     [enc setBuffer:tok_embd.buf offset:tok_embd.off atIndex:0];
@@ -2913,7 +3144,7 @@ struct Qwen4Engine::Impl {
         }
 
         // Batched Q/K RMSNorm + IMRoPE + FP16 KV Cache Write across all B tokens
-        Q4eRopeParams rp{16u, 2u, 256u, 64u, start_pos, max_seq, freq_base, eps};
+        Q4eRopeParams rp{16u, 2u, 256u, 64u, start_pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
         [enc setComputePipelineState:pso_attn_rope_kv_mb];
         [enc setBuffer:b_qfull offset:0 atIndex:0];
         [enc setBuffer:b_k offset:0 atIndex:1];
@@ -2927,7 +3158,7 @@ struct Qwen4Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(18, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         if (lw.has_indexer) {
-          Q4eIdxMbParams ip_store{start_pos, B, 0u, 0u, freq_base, eps};
+          Q4eIdxMbParams ip_store{start_pos, B, 0u, 0u, freq_base, eps, raw_mask};
           [enc setComputePipelineState:pso_idx_k_store_mb];
           [enc setBuffer:b_idx_k offset:0 atIndex:0];
           [enc setBuffer:lw.idx_k_raw offset:0 atIndex:1];
@@ -2937,7 +3168,7 @@ struct Qwen4Engine::Impl {
           const uint32_t first_blk = start_pos >> 2;
           const uint32_t end_excl_blk = (start_pos + B) >> 2;
           if (end_excl_blk > first_blk) {
-            Q4eIdxMbParams ip_pool{first_blk, end_excl_blk - first_blk, 0u, 0u, freq_base, eps};
+            Q4eIdxMbParams ip_pool{first_blk, end_excl_blk - first_blk, 0u, 0u, freq_base, eps, raw_mask};
             [enc setComputePipelineState:pso_idx_k_pool_mb];
             [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:0];
             [enc setBuffer:lw.idx_k_raw offset:0 atIndex:1];
@@ -2950,7 +3181,7 @@ struct Qwen4Engine::Impl {
         const uint32_t m_dense = (!lw.has_indexer) ? B
                                : ((start_pos < 2048u) ? std::min<uint32_t>(B, 2048u - start_pos) : 0u);
         if (m_dense > 0u) {
-          Q4eAttnParams ap{16u, 2u, 256u, start_pos, max_seq, 1u, 1.0f / 16.0f};
+          Q4eAttnParams ap{16u, 2u, 256u, start_pos, phys_seq, 1u, 1.0f / 16.0f};
           [enc setComputePipelineState:pso_flash_prefill_d256_mb];
           [enc setBuffer:b_q16 offset:0 atIndex:0];
           [enc setBuffer:lw.k_cache offset:0 atIndex:1];
@@ -2969,7 +3200,7 @@ struct Qwen4Engine::Impl {
             const uint32_t sub_B = std::min<uint32_t>(kMaxQsaSubBatch, B - q_off);
             const uint32_t sub_start = start_pos + q_off;
             const uint32_t max_n_pool = (sub_start + sub_B) >> 2;
-            Q4eIdxMbParams ip{sub_start, sub_B, max_n_pool, scores_stride, freq_base, eps};
+            Q4eIdxMbParams ip{sub_start, sub_B, max_n_pool, scores_stride, freq_base, eps, raw_mask};
 
             [enc setComputePipelineState:pso_idx_q_norm_rope_mb];
             [enc setBuffer:b_idx_q offset:q_off * 512u * sizeof(float) atIndex:0];
@@ -2985,22 +3216,32 @@ struct Qwen4Engine::Impl {
             [enc setBytes:&ip length:sizeof(ip) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((max_n_pool + 3u) / 4u, sub_B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            [enc setComputePipelineState:pso_idx_topk_select_mb];
+            [enc setComputePipelineState:(tier ? pso_tier_mb : pso_idx_topk_select_mb)];
+            if (tier) bind_tier(enc, lw, ip, exact_batch);
             [enc setBuffer:b_idx_scores offset:0 atIndex:0];
             [enc setBuffer:b_qsa_sel_pos offset:0 atIndex:1];
             [enc setBytes:&ip length:sizeof(ip) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(sub_B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            Q4eAttnParams ap{16u, 2u, 256u, sub_start, max_seq, 1u, 1.0f / 16.0f};
-            [enc setComputePipelineState:pso_flash_prefill_d256_qsa_mb];
-            [enc setBuffer:b_q16 offset:q_off * 4096u * sizeof(f16) atIndex:0];
-            [enc setBuffer:lw.k_cache offset:0 atIndex:1];
-            [enc setBuffer:lw.v_cache offset:0 atIndex:2];
-            [enc setBuffer:b_qfull offset:q_off * 8192u * sizeof(float) atIndex:3];
-            [enc setBuffer:b_qsa_sel_pos offset:0 atIndex:4];
-            [enc setBuffer:b_attn_out offset:q_off * 4096u * sizeof(float) atIndex:5];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(sub_B, 2, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            for (uint32_t row = 0; row < sub_B;) {
+              uint32_t n = sub_B;
+              if (exact_batch) {
+                if (!split_exact(cb, enc)) return;
+                n = gather_exact(lw, row, sub_B, sub_start);
+                if (!n) return;
+              }
+              Q4eAttnParams ap{16u, 2u, 256u, sub_start + row, phys_seq, 1u, 1.0f / 16.0f};
+              [enc setComputePipelineState:pso_flash_prefill_d256_qsa_mb];
+              [enc setBuffer:b_q16 offset:(q_off + row) * 4096u * sizeof(f16) atIndex:0];
+              [enc setBuffer:lw.k_cache offset:0 atIndex:1];
+              [enc setBuffer:lw.v_cache offset:0 atIndex:2];
+              [enc setBuffer:b_qfull offset:(q_off + row) * 8192u * sizeof(float) atIndex:3];
+              [enc setBuffer:b_qsa_sel_pos offset:row * 2056u * sizeof(uint32_t) atIndex:4];
+              [enc setBuffer:b_attn_out offset:(q_off + row) * 4096u * sizeof(float) atIndex:5];
+              [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+              [enc dispatchThreadgroups:MTLSizeMake(n, 2, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              row += n;
+            }
           }
         }
         enc_mat_mb(enc, lw.attn_output, b_attn_out, 0, b_cur, 0, B);
@@ -3045,6 +3286,7 @@ struct Qwen4Engine::Impl {
   bool encode_verify_step_mb(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
                          std::string& err, const int32_t* toks, uint32_t M,
                              uint32_t start_pos, bool run_argmax, bool tap_dflash) {
+    if (!begin_trunk(start_pos, M, err)) return false;
     const uint32_t hidden = 2048u;
     for (uint32_t m = 0; m < M; ++m) {
       uint32_t tid = static_cast<uint32_t>(toks[m]);
@@ -3175,6 +3417,7 @@ struct Qwen4Engine::Impl {
   //         state[cur_db] = state after tok1, state[1 - cur_db] = state after tok0!
   bool encode_dual_step(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
                         std::string& err, uint32_t tok0, uint32_t tok1, uint32_t pos) {
+    if (!begin_trunk(pos, 2u, err)) return false;
     const uint32_t hidden = 2048u;
     uint32_t toks[2] = {tok0, tok1};
     for (uint32_t m = 0; m < 2u; ++m) {
@@ -3333,8 +3576,18 @@ struct Qwen4Engine::Impl {
   }
 
   // Exact head-major [2][max_seq][256] FP16 slice capture & restore matching md_qwen4_kernels.metal
-  void capture_attn_kv(const Q4eLayer& lw, uint32_t seq_len, AttnKvSlice& out) const {
+  bool capture_attn_kv(const Q4eLayer& lw, uint32_t seq_len, AttnKvSlice& out) const {
     out.seq_len = seq_len;
+    if (tier) {
+      std::string error;
+      if (!tier->export_layer_kv(attn_slot(lw), seq_len, fp16(lw.k_cache), fp16(lw.v_cache),
+                                 out.k_cache, out.v_cache, error)) return false;
+      auto* pool = fp16(lw.idx_k_pool);
+      auto* tail = fp16(lw.idx_k_raw) + ((seq_len & ~3u) & raw_mask) * 128u;
+      out.idx_k_pool.assign(pool, pool + (seq_len >> 2) * 128u);
+      out.idx_k_raw.assign(tail, tail + (seq_len & 3u) * 128u);
+      return true;
+    }
     const size_t head_elems = size_t(seq_len) * 256u;
     const size_t kv_stride_elems = size_t(max_seq) * 256u;
     out.k_cache.resize(2u * head_elems);
@@ -3365,9 +3618,18 @@ struct Qwen4Engine::Impl {
       out.idx_k_raw.clear();
       out.idx_k_pool.clear();
     }
+    return true;
   }
 
-  void restore_attn_kv(Q4eLayer& lw, const AttnKvSlice& in) const {
+  bool restore_attn_kv(Q4eLayer& lw, const AttnKvSlice& in) {
+    if (tier) {
+      if (!tier->import_layer_kv(attn_slot(lw), in.seq_len, in.k_cache.data(), in.v_cache.data(),
+                                 fp16(lw.k_cache), fp16(lw.v_cache), kv_error)) return false;
+      std::copy(in.idx_k_pool.begin(), in.idx_k_pool.end(), fp16(lw.idx_k_pool));
+      auto* tail = fp16(lw.idx_k_raw) + ((in.seq_len & ~3u) & raw_mask) * 128u;
+      std::copy(in.idx_k_raw.begin(), in.idx_k_raw.end(), tail);
+      return true;
+    }
     const size_t head_elems = size_t(in.seq_len) * 256u;
     const size_t kv_stride_elems = size_t(max_seq) * 256u;
     if (lw.k_cache && in.k_cache.size() == 2u * head_elems && head_elems > 0u) {
@@ -3388,9 +3650,10 @@ struct Qwen4Engine::Impl {
         std::memcpy(lw.idx_k_pool.contents, in.idx_k_pool.data(), in.idx_k_pool.size() * sizeof(uint16_t));
       }
     }
+    return true;
   }
 
-  void capture_checkpoint(const std::vector<int32_t>& seq, const float* last_h8192,
+  bool capture_checkpoint(const std::vector<int32_t>& seq, const float* last_h8192,
                           HybridCheckpoint& out) const {
     const uint32_t ckpt_len = static_cast<uint32_t>(seq.size());
     out.tokens = seq;
@@ -3415,14 +3678,67 @@ struct Qwen4Engine::Impl {
         out.gdn_state.emplace_back(ssrc, ssrc + 32u * 128u * 128u);
       } else {
         AttnKvSlice slice;
-        capture_attn_kv(lw, ckpt_len, slice);
+        if (!capture_attn_kv(lw, ckpt_len, slice)) return false;
         out.attn_kv.push_back(std::move(slice));
       }
     }
     if (mtp.loaded) {
-      capture_attn_kv(mtp.block, ckpt_len, out.mtp_kv);
+      // The final prompt hidden state has no known successor yet.
+      if (tier && mtp_end + 1u != ckpt_len) return false;
+      if (!capture_attn_kv(mtp.block, tier ? mtp_end : ckpt_len, out.mtp_kv)) return false;
       out.has_mtp_kv = true;
     }
+    return true;
+  }
+
+  // Swap payloads to avoid a second full logical KV allocation during persistence.
+  static void exchange_snapshot(HybridCheckpoint& ram, HybridDiskSnapshot& file) {
+    ram.tokens.swap(file.tokens);
+    ram.last_res_hc.swap(file.last_res_hc);
+    ram.ple_conv_hist.swap(file.ple_conv_hist);
+    ram.gdn_conv_hist.swap(file.gdn_conv_hist);
+    ram.gdn_state.swap(file.gdn_state);
+    std::swap(ram.has_mtp_kv, file.has_mtp_kv);
+    auto exchange_layer = [](AttnKvSlice& a, HybridDiskLayerKv& b) {
+      a.k_cache.swap(b.k_fp16);
+      a.v_cache.swap(b.v_fp16);
+      a.idx_k_pool.swap(b.idx_k_pool);
+      a.idx_k_raw.swap(b.idx_k_tail_raw);
+      a.seq_len = uint32_t(a.k_cache.size() / 512u);
+    };
+    const size_t layers_count = std::max(ram.attn_kv.size(), file.attn_kv.size());
+    ram.attn_kv.resize(layers_count);
+    file.attn_kv.resize(layers_count);
+    for (size_t i = 0; i < layers_count; ++i) exchange_layer(ram.attn_kv[i], file.attn_kv[i]);
+    exchange_layer(ram.mtp_kv, file.mtp_kv);
+  }
+
+  bool restore_disk(const std::vector<int32_t>& prompt) {
+    HybridDiskSnapshot file;
+    std::string error;
+    if (!disk || prompt.size() <= 64u ||
+        !disk->load_longest_prefix(layout.model_fingerprint, prompt, uint32_t(prompt.size() - 1u),
+                                   mtp.loaded, file, error)) return false;
+    const size_t n = file.tokens.size();
+    if (file.model_fingerprint != layout.model_fingerprint || n < 64u || n >= prompt.size() ||
+        !std::equal(file.tokens.begin(), file.tokens.end(), prompt.begin()) ||
+        file.last_res_hc.size() != 8192u || file.attn_kv.size() != 10u ||
+        file.ple_conv_hist.size() != (layers[1].has_ple ? 9u * 8192u : 0u) ||
+        file.gdn_conv_hist.size() != 30u || file.gdn_state.size() != 30u) return false;
+    for (size_t i = 0; i < 30u; ++i)
+      if (file.gdn_conv_hist[i].size() != 3u * 8192u ||
+          file.gdn_state[i].size() != 32u * 128u * 128u) return false;
+    auto valid_layer = [](const HybridDiskLayerKv& l, size_t len) {
+      return l.k_fp16.size() == len * 512u && l.v_fp16.size() == len * 512u &&
+             l.idx_k_pool.size() == (len >> 2) * 128u && l.idx_k_tail_raw.size() == (len & 3u) * 128u;
+    };
+    for (const auto& l : file.attn_kv) if (!valid_layer(l, n)) return false;
+    if (mtp.loaded && (!file.has_mtp_kv || !valid_layer(file.mtp_kv, n - 1u))) return false;
+    HybridCheckpoint slot;
+    exchange_snapshot(slot, file);
+    if (!restore_checkpoint(slot)) { reset_active_metal_state(); return false; }
+    dflash_kv_synced = false;
+    return true;
   }
 
   void save_prefix_slot(const std::vector<int32_t>& seq, const float* last_h8192,
@@ -3430,7 +3746,8 @@ struct Qwen4Engine::Impl {
     if (seq.empty() || !last_h8192 || seq.size() > max_seq) return;
     const uint64_t cap_bytes = prefix_cache_max_bytes();
     const uint64_t est_bytes = estimate_checkpoint_bytes(static_cast<uint32_t>(seq.size()));
-    if (cap_bytes == 0u || est_bytes > cap_bytes) return;
+    const bool persist = disk && seq.size() >= 64u;
+    if (!persist && (cap_bytes == 0u || est_bytes > cap_bytes)) return;
 
     for (size_t i = 0; i < prefix_slots.size(); ++i) {
       if (prefix_slots[i].tokens == seq) {
@@ -3440,7 +3757,16 @@ struct Qwen4Engine::Impl {
     }
 
     HybridCheckpoint ckpt;
-    capture_checkpoint(seq, last_h8192, ckpt);
+    if (!capture_checkpoint(seq, last_h8192, ckpt)) return;
+    if (persist) {
+      HybridDiskSnapshot file;
+      file.model_fingerprint = layout.model_fingerprint;
+      exchange_snapshot(ckpt, file);
+      std::string error;
+      disk->save_snapshot(file, error); // Cache misses and disk quota failures are non-fatal.
+      if (!cap_bytes || est_bytes > cap_bytes) return;
+      exchange_snapshot(ckpt, file);
+    }
     ckpt.last_used_seq = ++prefix_lru_clock;
     const uint64_t newest_seq = ckpt.last_used_seq;
     if (ckpt.approx_bytes() > cap_bytes) return;
@@ -3495,8 +3821,12 @@ struct Qwen4Engine::Impl {
     }
   }
 
-  void restore_prefix_slot(size_t idx) {
-    auto& slot = prefix_slots[idx];
+  bool restore_checkpoint(HybridCheckpoint& slot) {
+    if (tier) {
+      tier->reset_session();
+      mtp_end = mtp_pending = 0;
+      refresh.fill(false);
+    }
     slot.last_used_seq = ++prefix_lru_clock;
     cur_db = 0;
     const int db = cur_db;
@@ -3513,18 +3843,27 @@ struct Qwen4Engine::Impl {
                     32u * 128u * 128u * sizeof(float));
         ++ri;
       } else if (!lw.is_recr && ai < slot.attn_kv.size()) {
-        restore_attn_kv(lw, slot.attn_kv[ai]);
+        if (!restore_attn_kv(lw, slot.attn_kv[ai])) return false;
         ++ai;
       }
     }
     if (mtp.loaded && slot.has_mtp_kv) {
-      restore_attn_kv(mtp.block, slot.mtp_kv);
+      if (!restore_attn_kv(mtp.block, slot.mtp_kv)) return false;
+      if (tier) mtp_pending = mtp_end = slot.mtp_kv.seq_len;
     }
     active_seq = slot.tokens;
     active_last_res_hc = slot.last_res_hc;
+    return true;
   }
 
   void reset_active_metal_state() {
+    if (tier) {
+      tier->reset_session();
+      mtp_end = mtp_pending = decode_step = 0;
+      refresh.fill(false);
+      kv_error.clear();
+      prefilling = exact_batch = kv_write_pending = false;
+    }
     cur_db = 0;
     dflash_kv_synced = true;
     active_seq.clear();
@@ -3554,6 +3893,7 @@ struct Qwen4Engine::Impl {
 
   bool load_indexer_weights(const std::string& pfx, Q4eLayer& lw, std::string& err) {
     if (!gguf.find_tensor(pfx + "indexer.q_proj.weight")) {
+      if (tier) { err = "Missing QSA indexer for Flash-KV"; return false; }
       lw.has_indexer = false;
       return true;
     }
@@ -3562,7 +3902,7 @@ struct Qwen4Engine::Impl {
     if (!load_f32_vec(pfx + "indexer.q_norm.weight", lw.idx_q_norm, err)) return false;
     if (!load_f32_vec(pfx + "indexer.k_norm.weight", lw.idx_k_norm, err)) return false;
 
-    size_t raw_b = size_t(max_seq) * 128u * sizeof(f16);
+    size_t raw_b = size_t(tier ? Tier::kIdxRawRingTokens : max_seq) * 128u * sizeof(f16);
     size_t pool_b = size_t((max_seq + 3u) / 4u) * 128u * sizeof(f16);
     lw.idx_k_raw = [device newBufferWithLength:std::max<size_t>(raw_b, 16) options:MTLResourceStorageModeShared];
     lw.idx_k_pool = [device newBufferWithLength:std::max<size_t>(pool_b, 16) options:MTLResourceStorageModeShared];
@@ -3652,7 +3992,7 @@ uint32_t recommended_qwen4_max_seq_len(uint64_t memory_budget_bytes) {
     char* end = nullptr;
     unsigned long long parsed = std::strtoull(env_ctx, &end, 10);
     if (end != env_ctx && *end == '\0' && parsed > 0ULL) {
-      return static_cast<uint32_t>(std::clamp<unsigned long long>(parsed, 1024ULL, 65536ULL));
+      return static_cast<uint32_t>(std::clamp<unsigned long long>(parsed, 1024ULL, 262144ULL));
     }
   }
   uint64_t hw_mem = 0u;
@@ -3915,12 +4255,13 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     uint32_t nextn = static_cast<uint32_t>(g.get_u64("qwen4exp.nextn_predict_layers", 1));
     impl_->n_layers = (total_blocks > nextn) ? (total_blocks - nextn) : total_blocks;
     uint32_t model_ctx = static_cast<uint32_t>(
-        std::min<uint64_t>(g.get_u64("qwen4exp.context_length", 65536u), 65536u));
+        std::min<uint64_t>(g.get_u64("qwen4exp.context_length", 65536u), 262144u));
     if (model_ctx < 1024u) model_ctx = 65536u;
     const uint32_t requested_ctx = (opts.max_seq_len > 0u)
                                        ? opts.max_seq_len
                                        : recommended_qwen4_max_seq_len(opts.memory_budget_bytes);
-    impl_->max_seq = std::clamp<uint32_t>(requested_ctx, 16u, std::min<uint32_t>(model_ctx, 65536u));
+    impl_->kv_config = opts.kv_config;
+    impl_->max_seq = std::clamp(requested_ctx, 16u, model_ctx);
     impl_->eps = static_cast<float>(g.get_f64("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
     impl_->freq_base = static_cast<float>(g.get_f64("qwen4exp.rope.freq_base", 1e7));
 
@@ -4040,6 +4381,8 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     };
 
     const bool will_load_mtp = opts.enable_mtp && nextn >= 1u && total_blocks > impl_->n_layers;
+    if (impl_->kv_config.mode == FlashKvMode::FULL)
+      impl_->max_seq = std::min(impl_->max_seq, 65536u);
     const char* force_df_env = std::getenv("MAKO_DFLASH_ALWAYS")
                                    ? std::getenv("MAKO_DFLASH_ALWAYS")
                                    : std::getenv("MODELDOCK_DFLASH_ALWAYS");
@@ -4109,14 +4452,42 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
                                  ? std::min<uint32_t>(kMaxStateSlots, std::max<uint32_t>(2u, impl_->dflash_max_draft + 2u))
                                  : (will_load_mtp ? 2u : 1u);
 
-    // Reserve recurrent state rings, attention KV/indexes, PLE cache and scratch.
-    const uint64_t runtime = impl_->stats.state_kv_bytes
-        + 30ull * impl_->num_state_slots * (3u * 8192u + 32u * 128u * 128u) * 4u
-        + (10ull + will_load_mtp) * impl_->max_seq * (2048u + 320u) + (320ull << 20);
+    // First use the original FULL budget, including eager DFlash2 state. If
+    // tiering is selected, return the saved KV reservation to the expert pool.
+    const uint64_t fixed_runtime = impl_->stats.state_kv_bytes + (320ull << 20)
+        + 30ull * impl_->num_state_slots * (3u * 8192u + 32u * 128u * 128u) * 4u;
     auto budget_layout = layout;
     if (!will_load_mtp) budget_layout.mtp_expert_bytes = 0;
-    uint64_t pool = compute_autopilot_expert_budget(budget_layout, runtime, opts.memory_mode,
-                                                    opts.memory_budget_bytes, impl_->dynamic_moe);
+    auto expert_budget = [&](uint64_t bytes_per_layer) {
+      return compute_autopilot_expert_budget(budget_layout,
+          fixed_runtime + (10ull + will_load_mtp) * bytes_per_layer,
+          opts.memory_mode, opts.memory_budget_bytes, impl_->dynamic_moe);
+    };
+    impl_->phys_seq = std::min(impl_->max_seq, 65536u);
+    uint64_t pool = expert_budget(2368ull * impl_->phys_seq);
+    using Tier = QsaTieredKvManager;
+    if (Tier::should_activate(impl_->kv_config, impl_->max_seq, impl_->dynamic_moe || opts.force_dynamic_moe,
+                              opts.memory_budget_bytes)) {
+      if (impl_->n_layers != 40u) { err = "Flash-KV requires 40 Qwen4 trunk layers"; return false; }
+      impl_->tier = std::make_unique<Tier>();
+      if (!impl_->tier->init(impl_->kv_config, 10u + will_load_mtp, impl_->max_seq,
+                             layout.model_fingerprint, (__bridge void*)impl_->device, err)) return false;
+      impl_->phys_seq = Tier::kPhysTokens;
+      impl_->raw_mask = Tier::kIdxRawRingMask;
+      impl_->pso_tier = impl_->make_pso(@"q4e_idx_topk_select_tiered", err);
+      impl_->pso_tier_mb = impl_->make_pso(@"q4e_idx_topk_select_tiered_mb", err);
+      if (!impl_->pso_tier || !impl_->pso_tier_mb) return false;
+      for (uint32_t i = 0; i < impl_->tier->n_attn_layers(); ++i)
+        impl_->residency_allocs.push_back((__bridge id<MTLBuffer>)impl_->tier->block_to_phys_buf(i));
+      if (impl_->kv_config.persist_prefix_disk) {
+        impl_->disk = std::make_unique<PersistentHybridPrefixStore>();
+        if (!impl_->disk->init(resolve_flash_kv_cache_dir(impl_->kv_config.cache_dir),
+                               impl_->kv_config.disk_cap_bytes, impl_->kv_config.quant, err)) return false;
+      }
+      pool = expert_budget(2048ull * impl_->phys_seq + impl_->index_bytes());
+    } else {
+      impl_->max_seq = impl_->phys_seq;
+    }
     if (opts.force_dynamic_moe) {
       impl_->dynamic_moe = true;
       if (!opts.memory_budget_bytes) pool = std::min<uint64_t>(pool, 1ull << 30);
@@ -4239,7 +4610,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         if (!impl_->load_f32_vec(pfx + "attn_q_norm.weight", lw.attn_q_norm, err)) return false;
         if (!impl_->load_f32_vec(pfx + "attn_k_norm.weight", lw.attn_k_norm, err)) return false;
 
-        size_t kv_b = size_t(2u) * size_t(impl_->max_seq) * 256u * sizeof(f16);
+        size_t kv_b = size_t(2u) * size_t(impl_->phys_seq) * 256u * sizeof(f16);
         lw.k_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
         lw.v_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
         if (!lw.k_cache || !lw.v_cache) {
@@ -4289,7 +4660,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       ok = ok && impl_->load_moe_weights(pfx, lw, err);
       if (!ok) return false;
 
-      size_t kv_b = size_t(2u) * size_t(impl_->max_seq) * 256u * sizeof(f16);
+      size_t kv_b = size_t(2u) * size_t(impl_->phys_seq) * 256u * sizeof(f16);
       lw.k_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
       lw.v_cache = [impl_->device newBufferWithLength:kv_b options:MTLResourceStorageModeShared];
       if (!lw.k_cache || !lw.v_cache) {
@@ -4380,6 +4751,10 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->b_idx_q            = ab(sb * 512u * 4u);
     impl_->b_idx_k            = ab(sb * 128u * 4u);
     impl_->b_idx_q_rot        = ab(qsa_sb * 512u * 4u);
+    if (impl_->tier) {
+      impl_->b_want = ab(11u * 512u * sizeof(uint32_t));
+      impl_->b_exact = ab(qsa_sb * 512u * sizeof(uint32_t));
+    }
     impl_->b_idx_scores       = ab(qsa_sb * size_t((impl_->max_seq + 3u) / 4u) * 4u);
     impl_->b_qsa_sel_pos      = ab(qsa_sb * 2056u * 4u);
     impl_->b_logits           = ab(size_t(8u) * size_t(impl_->vocab_size) * 4u);
@@ -4432,6 +4807,27 @@ void Qwen4Engine::clear_prefix_cache() {
 }
 
 const Tokenizer& Qwen4Engine::tokenizer() const { return impl_->tok; }
+FlashKvStats Qwen4Engine::flash_kv_stats() const {
+  const auto& state = *impl_;
+  const uint64_t count = state.n_layers / 4u + state.mtp.loaded;
+  const uint64_t full = count * state.max_seq * 2368ull;
+  FlashKvStats result;
+  if (state.tier) {
+    result = state.tier->stats(count * state.index_bytes(), full);
+    if (state.disk) {
+      result.disk_prefix_hits = state.disk->hits();
+      result.disk_prefix_saves = state.disk->saves();
+      result.disk_prefix_bytes = state.disk->total_disk_bytes();
+    }
+  } else if (!state.layers.empty()) {
+    result.mode = "full";
+    result.async_prefetch = false;
+    result.phys_gpu_tokens = result.max_seq_len = state.max_seq;
+    result.gpu_kv_bytes = result.full_equiv_kv_bytes = full;
+  }
+  return result;
+}
+
 const Qwen4Stats& Qwen4Engine::stats() const { return impl_->stats; }
 
 bool Qwen4Engine::debug_trace(uint32_t token_id, std::string& err) {
@@ -4592,6 +4988,48 @@ static int32_t sample_logits_f32(const float* logits, uint32_t vocab,
   return sample_from_dist(cand, rng);
 }
 
+bool Qwen4Engine::eval_logprobs(const std::vector<int32_t>& seq, uint32_t eval_offset,
+    const std::function<void(uint32_t, const float*, uint32_t)>& on_step_logits, std::string& err) {
+  auto& e = *impl_;
+  if (!e.b_logits || !on_step_logits || seq.size() < 2u || seq.size() > e.max_seq ||
+      eval_offset >= seq.size() - 1u) {
+    err = "Invalid Qwen4 evaluation range or engine state";
+    return false;
+  }
+  for (int32_t id : seq) {
+    if (id < 0 || uint32_t(id) >= e.vocab_size) { err = "Invalid evaluation token"; return false; }
+  }
+  e.reset_active_metal_state();
+  const auto limit = e.prefill_batch_size();
+  for (uint32_t pos = 0; pos + 1u < seq.size();) @autoreleasepool {
+    const bool prefill = pos < eval_offset;
+    const uint32_t n = prefill ? e.prefill_count(pos, eval_offset - pos, limit) : 1u;
+    if (prefill) e.set_prefill_mode(pos + n, eval_offset);
+    else e.prefilling = e.exact_batch = false;
+    PleTokenKey keys[kMaxPrefillBatch];
+    for (uint32_t j = pos; j < pos + n; ++j)
+      keys[j - pos] = {seq[j], j ? seq[j - 1u] : -1, j > 1u ? seq[j - 2u] : -1};
+    e.fill_ple_batch(keys, n, static_cast<float*>(e.b_ple_emb.contents));
+    id<MTLCommandBuffer> cb = [e.queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setBuffer:e.b_trap offset:0 atIndex:30];
+    if (prefill) {
+      if (!e.encode_batch_step(cb, enc, err, seq.data() + pos, n, pos, 0, false, false,
+                               seq, eval_offset, false)) return false;
+    } else if (!e.encode_token_step(cb, enc, err, uint32_t(seq[pos]), pos, 0, true, false)) {
+      return false;
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) { err = "Qwen4 evaluation failed"; return false; }
+    if (!e.finish_kv(pos, n, n, err)) return false;
+    if (!prefill) on_step_logits(pos - eval_offset, static_cast<const float*>(e.b_logits.contents), e.vocab_size);
+    pos += n;
+  }
+  return true;
+}
+
 bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
                            uint32_t max_tokens,
                            std::function<bool(int32_t, const std::string&)> on_token,
@@ -4608,6 +5046,8 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
                            Qwen4Stats& out_stats,
                            std::string& err) {
   @autoreleasepool {
+    if (impl_->tier && (impl_->kv_write_pending || !impl_->kv_error.empty()))
+      impl_->reset_active_metal_state();
     if (prompt_ids.empty()) { err = "Empty prompt"; return false; }
     if (prompt_ids.size() + 2 >= impl_->max_seq) { err = "Prompt exceeds max_seq"; return false; }
 
@@ -4730,42 +5170,22 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
             impl_->prefix_slots[best_idx].tokens.size() <= impl_->active_seq.size() &&
             std::equal(impl_->prefix_slots[best_idx].tokens.begin(),
                        impl_->prefix_slots[best_idx].tokens.end(), impl_->active_seq.begin());
-        impl_->restore_prefix_slot(best_idx);
+        if (!impl_->restore_checkpoint(impl_->prefix_slots[best_idx])) impl_->reset_active_metal_state();
         if (!was_same_conv_prefix) {
           impl_->dflash_kv_synced = false;
         }
         start_pos = static_cast<uint32_t>(impl_->active_seq.size());
       } else {
         impl_->reset_active_metal_state();
-        start_pos = 0;
+        if (allow_prefix_reuse && !use_dflash_decode && impl_->restore_disk(prompt_ids))
+          start_pos = uint32_t(impl_->active_seq.size());
       }
     }
     out_stats.cached_prefix_tokens = start_pos;
 
     // Prefill batch size: up to 512 in full residency; defaults to 64 in dynamic Flash-MoE
     // (clamped to scratch_batch and bucket slot capacity so a single-layer trap never overflows L1).
-    uint32_t max_allowed_batch = impl_->scratch_batch;
-    if (impl_->dynamic_moe) {
-      uint32_t min_bucket_cap = kMaxExpertsPerLayer;
-      for (const auto& bspec : impl_->layout.buckets) {
-        min_bucket_cap = std::min<uint32_t>(
-            min_bucket_cap, impl_->expert_cache.bucket_capacity_slots(bspec.bucket_id));
-      }
-      if (min_bucket_cap < kMaxExpertsPerLayer) {
-        max_allowed_batch = std::min<uint32_t>(max_allowed_batch, std::max<uint32_t>(1u, min_bucket_cap / 8u));
-      }
-    }
-    uint32_t max_batch = impl_->dynamic_moe ? std::min<uint32_t>(128u, max_allowed_batch) : max_allowed_batch;
-    if (const char* env_b = std::getenv("MD_QWEN4_PREFILL_BATCH"); env_b && *env_b) {
-      int v = std::atoi(env_b);
-      if (v >= 1) max_batch = std::clamp<uint32_t>(static_cast<uint32_t>(v), 1u, max_allowed_batch);
-    }
-    if (impl_->dynamic_moe) {
-      if (const char* env_db = std::getenv("MD_QWEN4_DYN_PREFILL_BATCH"); env_db && *env_db) {
-        int v = std::atoi(env_db);
-        if (v >= 1) max_batch = std::clamp<uint32_t>(static_cast<uint32_t>(v), 1u, max_allowed_batch);
-      }
-    }
+    const uint32_t max_batch = impl_->prefill_batch_size();
     // Runtime MoE prefill ablation toggles (re-read per generate() for zero-recompile ablations):
     //   MD_QWEN4_MOE_HOT_THRESH: [1..5], default 3 (clamped to <=5 so cold_cap=256 never overflows)
     //   MD_QWEN4_MOE_INDIRECT:   0 or 1, default 1 (GPU-driven dispatchThreadgroupsWithIndirectBuffer:)
@@ -4794,7 +5214,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
     uint32_t last_batch_B = 1u;
 
     auto compute_batch_len = [&](uint32_t p0) -> uint32_t {
-      uint32_t B = std::min<uint32_t>(max_batch, n_prompt - p0);
+      uint32_t B = impl_->prefill_count(p0, n_prompt - p0, max_batch);
       if (params.checkpoint_pos > p0 && params.checkpoint_pos < p0 + B) {
         B = params.checkpoint_pos - p0;
       }
@@ -4832,6 +5252,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
 
       const uint32_t B = compute_batch_len(pos);
       const bool is_last_batch = (pos + B == n_prompt);
+      impl_->set_prefill_mode(pos + B, n_prompt);
       const NSUInteger cur_ple_byte_off = static_cast<NSUInteger>(cur_ple_slot) * impl_->scratch_batch * 2048u * sizeof(float);
 
       if (need_mtp_bridge) {
@@ -4873,6 +5294,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         impl_->ple_accel.wait_async();
       }
       if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal prefill error"; return false; }
+      if (!impl_->finish_kv(pos, B, B, err)) return false;
       impl_->record_step(B, B);
 
       const float* last_h = static_cast<const float*>(impl_->b_res_hc.contents) + uint64_t(B - 1u) * 8192u;
@@ -4888,7 +5310,10 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       }
     }
 
-    if (params.reuse_prefix_cache && params.max_tokens && n_prompt >= 16u &&
+    impl_->prefilling = impl_->exact_batch = false;
+    impl_->decode_step = 0;
+    if (params.reuse_prefix_cache && (params.max_tokens || (impl_->disk && n_prompt >= 64u)) &&
+        n_prompt >= 16u &&
         impl_->active_seq.size() == n_prompt && impl_->active_last_res_hc.size() == 8192u) {
       impl_->save_prefix_slot(impl_->active_seq, impl_->active_last_res_hc.data());
     }
@@ -5063,6 +5488,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           [cb commit];
           [cb waitUntilCompleted];
           if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal M=1 decode error"; return false; }
+          if (!impl_->finish_kv(pos, 1u, 1u, err)) return false;
           impl_->record_step(1u, 1u);
 
           const float* h0 = static_cast<const float*>(impl_->b_res_hc.contents);
@@ -5120,6 +5546,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
             err = "Qwen4 Metal MTP draft error";
             return false;
           }
+          if (!impl_->finish_kv(0, 0, 0, err)) return false;
           draft_ids.push_back(static_cast<int32_t>(argmax_ptr[0]));
           draft_source = DraftSource::MTP;
         } else {
@@ -5165,6 +5592,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           [cb commit];
           [cb waitUntilCompleted];
           if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal M=1 fallback error"; return false; }
+          if (!impl_->finish_kv(pos, 1u, 1u, err)) return false;
           impl_->record_step(1u, 1u);
 
           const float* h0 = static_cast<const float*>(impl_->b_res_hc.contents);
@@ -5444,6 +5872,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           }
         }
 
+        if (!impl_->finish_kv(pos, commit_A, M, err)) return false;
         impl_->record_step(commit_A, M);
         // Queue intermediate committed trunk hidden states [pos .. pos + commit_A - 2] for MTP KV sync
         if (impl_->mtp.loaded && impl_->b_mtp_pending_h && commit_A >= 2u) {
@@ -5495,6 +5924,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         [cb commit];
         [cb waitUntilCompleted];
         if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal DFlash2 flush error"; return false; }
+        if (!impl_->finish_kv(0, 0, 0, err)) return false;
       }
     } else if (!use_mtp_decode) {
       impl_->dflash_kv_synced = false;
@@ -5531,6 +5961,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         [cb commit];
         [cb waitUntilCompleted];
         if ([cb status] == MTLCommandBufferStatusError) { err = "Qwen4 Metal decode error"; return false; }
+        if (!impl_->finish_kv(pos, 1u, 1u, err)) return false;
         impl_->record_step(1u, 1u);
 
         const float* h0 = static_cast<const float*>(impl_->b_res_hc.contents);
@@ -5557,6 +5988,8 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { err = "Qwen4 MTP draft failed"; return -1; }
+        if (!impl_->finish_kv(0, 0, 0, err)) return -1;
         return static_cast<int32_t>(argmax_ptr[0]);
       };
       auto sync_mtp_kv_only = [&](NSUInteger h_off, int32_t tok, uint32_t mpos) {
@@ -5567,11 +6000,14 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { err = "Qwen4 MTP sync failed"; return false; }
+        return impl_->finish_kv(0, 0, 0, err);
       };
 
       int32_t d1 = 0;
       if (!impl_->tok.is_eos(t0) && params.max_tokens > 1u && pos + 1u < impl_->max_seq && !is_cancelled()) {
         d1 = run_mtp_draft(0, t0, pos - 1u, false, 0, 0, 0);
+        if (d1 < 0) return false;
       }
 
       while (out_stats.generated_tokens < params.max_tokens) {
@@ -5605,6 +6041,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         out_stats.spec_cycles++;
         out_stats.mtp_drafted++;
 
+        if (!impl_->finish_kv(pos, v0 == d1 ? 2u : 1u, 2u, err)) return false;
         impl_->record_step(v0 == d1 ? 2u : 1u, 2u);
         if (v0 == d1) {
           // ACCEPTED!! Both t0 and d1 are committed in state[cur_db]!
@@ -5615,32 +6052,33 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           impl_->active_last_res_hc.assign(h1, h1 + 8192u);
 
           if (impl_->tok.is_eos(d1)) {
-            sync_mtp_kv_only(0, d1, pos);
+            if (!sync_mtp_kv_only(0, d1, pos)) return false;
             break;
           }
           if (is_cancelled()) {
             out_stats.cancelled = true;
-            sync_mtp_kv_only(0, d1, pos);
+            if (!sync_mtp_kv_only(0, d1, pos)) return false;
             break;
           }
           out_stats.generated_tokens++;
           std::string piece1 = impl_->tok.decode_token(d1, true);
           if (on_token && !on_token(d1, piece1)) {
-            sync_mtp_kv_only(0, d1, pos);
+            if (!sync_mtp_kv_only(0, d1, pos)) return false;
             break;
           }
           if (out_stats.generated_tokens >= params.max_tokens || pos + 2u >= impl_->max_seq) {
-            sync_mtp_kv_only(0, d1, pos);
+            if (!sync_mtp_kv_only(0, d1, pos)) return false;
             break;
           }
           if (is_cancelled()) {
             out_stats.cancelled = true;
-            sync_mtp_kv_only(0, d1, pos);
+            if (!sync_mtp_kv_only(0, d1, pos)) return false;
             break;
           }
 
           // Update MTP KV at pos with (h0, d1) and draft next token at pos+1 with (h1, v1)
           int32_t next_d1 = run_mtp_draft(8192u * sizeof(float), v1, pos + 1u, true, 0, d1, pos);
+          if (next_d1 < 0) return false;
           prev2 = t0;
           prev1 = d1;
           t0 = v1;
@@ -5656,6 +6094,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
           if (impl_->tok.is_eos(v0)) break;
           if (is_cancelled()) { out_stats.cancelled = true; break; }
           int32_t next_d1 = run_mtp_draft(0, v0, pos, false, 0, 0, 0);
+          if (next_d1 < 0) return false;
           prev2 = prev1;
           prev1 = t0;
           t0 = v0;
@@ -5720,6 +6159,130 @@ int main() {
       static_cast<float*>(x.contents)[2048u * b + b] = 1.f;
       for (uint32_t k = 0; k < 8u; ++k)
         static_cast<float*>(partial.contents)[(9u * b + k) * 2048u] = 3.f;
+    }
+    // Synthetic QSA transition. Only 496 of the first 512 blocks are
+    // resident. The other 16 still belong to the unmasked global selection.
+    {
+      using namespace mdock;
+      auto scores = buffer(4u * 513u * sizeof(float)), map = buffer(513u * sizeof(uint16_t));
+      auto sel = buffer(4u * 2056u * sizeof(uint32_t)), want = buffer(4u * 512u * sizeof(uint32_t));
+      auto* phys = static_cast<uint16_t*>(map.contents);
+      auto* positions = static_cast<uint32_t*>(sel.contents);
+      auto* blocks = static_cast<uint32_t*>(want.contents);
+      for (uint32_t b = 0; b < 513; ++b) {
+        phys[b] = b < 16 ? 512u + b : (b < 32 || b == 512 ? 0xFFFFu : b);
+        for (uint32_t m = 0; m < 4; ++m)
+          static_cast<float*>(scores.contents)[m * 513 + b] = float(b);
+      }
+      auto run = [&](NSString* name, uint32_t groups, uint32_t threads, auto bind) {
+        auto cb = [queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pipeline(name)];
+        [enc setBuffer:trap offset:0 atIndex:30];
+        bind(enc);
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+      };
+      for (uint32_t mode : {0u, 1u, 2u}) {
+        const bool mb = mode != 0;
+        run(mb ? @"q4e_idx_topk_select_tiered_mb" : @"q4e_idx_topk_select_tiered",
+            mb ? 4 : 1, 256, [&](id<MTLComputeCommandEncoder> enc) {
+          Q4eIdxParams single{2048, 2049, 512, 0, 0, 1023, 2048, 1};
+          Q4eIdxMbParams batch{2048, 4, 513, 513, 0, 0, 1023, 2048, mode};
+          [enc setBuffer:scores offset:0 atIndex:0];
+          [enc setBuffer:sel offset:0 atIndex:1];
+          if (mb) [enc setBytes:&batch length:sizeof(batch) atIndex:2];
+          else [enc setBytes:&single length:sizeof(single) atIndex:2];
+          [enc setBuffer:map offset:0 atIndex:3];
+          [enc setBuffer:want offset:0 atIndex:4];
+        });
+        for (uint32_t m = 0; m < (mb ? 4u : 1u); ++m) {
+          if (mode != 2u) {
+            std::bitset<4160> actual;
+            auto* row = positions + 2056 * m;
+            for (uint32_t i = 0; i < 2052; ++i) {
+              if (i >= 496 * 4 + m + 1) { assert(row[i] == UINT32_MAX); continue; }
+              assert(row[i] < actual.size() && !actual[row[i]]);
+              actual.set(row[i]);
+            }
+            for (uint32_t i = 0; i < actual.size(); ++i)
+              assert(actual[i] == (i <= m || (i >= 128 && i < 2112)));
+          }
+          if (mode == 1 && m != 3) continue;
+          auto* w = blocks + (mode == 2 ? m * 512 : 0);
+          std::sort(w, w + 512);
+          for (uint32_t i = 0; i < 512; ++i) assert(w[i] == i + (m == 3));
+        }
+      }
+      auto k = buffer(2 * 4160 * 256 * sizeof(f16)), v = buffer(k.length);
+      auto q = buffer(4096 * sizeof(f16)), qfull = buffer(8192 * sizeof(float));
+      auto out = buffer(4096 * sizeof(float));
+      std::fill_n(static_cast<f16*>(v.contents), v.length / 2, f16(2));
+      run(@"q4e_flash_prefill_d256_qsa_mb", 1, 256, [&](id<MTLComputeCommandEncoder> enc) {
+        Q4eAttnParams p{16, 2, 256, 2048, 4160, 1, 1.f / 16};
+        [enc setBuffer:q offset:0 atIndex:0];
+        [enc setBuffer:k offset:0 atIndex:1];
+        [enc setBuffer:v offset:0 atIndex:2];
+        [enc setBuffer:qfull offset:0 atIndex:3];
+        [enc setBuffer:sel offset:0 atIndex:4];
+        [enc setBuffer:out offset:0 atIndex:5];
+        [enc setBytes:&p length:sizeof(p) atIndex:6];
+      });
+      for (uint32_t i = 0; i < 2048; ++i)
+        assert(std::abs(static_cast<float*>(out.contents)[i] - 1.f) < 1e-5f);
+      auto ml = buffer(16 * 2 * sizeof(float));
+      run(@"q4e_flash_decode_d256_qsa", 1, 256, [&](id<MTLComputeCommandEncoder> enc) {
+        Q4eAttnParams p{16, 2, 256, 2049, 4160, 1, 1.f / 16};
+        [enc setBuffer:q offset:0 atIndex:0];
+        [enc setBuffer:k offset:0 atIndex:1];
+        [enc setBuffer:v offset:0 atIndex:2];
+        [enc setBuffer:out offset:0 atIndex:3];
+        [enc setBuffer:ml offset:0 atIndex:4];
+        [enc setBuffer:sel offset:0 atIndex:5];
+        [enc setBytes:&p length:sizeof(p) atIndex:6];
+      });
+      for (uint32_t h = 0; h < 8; ++h) {
+        assert(static_cast<float*>(ml.contents)[2 * h + 1] == 1985.f);
+        assert(static_cast<float*>(out.contents)[256 * h] == 3970.f);
+      }
+      auto input = buffer(512 * sizeof(float)), norm = buffer(256 * sizeof(float));
+      std::fill_n(static_cast<float*>(norm.contents), 256, 1.f);
+      for (uint32_t pos : {0u, 2048u}) {
+        std::fill_n(static_cast<float*>(input.contents), 512, pos ? 5.f : 3.f);
+        run(pos ? @"q4e_attn_qknorm_rope_kv_mb" : @"q4e_attn_qknorm_rope_kv", 2, 32,
+            [&](id<MTLComputeCommandEncoder> enc) {
+          Q4eRopeParams p{0, 2, 256, 64, pos, 4160, 1e7f, 1e-6f, 1};
+          [enc setBuffer:qfull offset:0 atIndex:0];
+          [enc setBuffer:input offset:0 atIndex:1];
+          [enc setBuffer:input offset:0 atIndex:2];
+          [enc setBuffer:norm offset:0 atIndex:3];
+          [enc setBuffer:norm offset:0 atIndex:4];
+          [enc setBuffer:q offset:0 atIndex:5];
+          [enc setBuffer:k offset:0 atIndex:6];
+          [enc setBuffer:v offset:0 atIndex:7];
+          [enc setBytes:&p length:sizeof(p) atIndex:8];
+        });
+        for (uint32_t h = 0; h < 2; ++h) {
+          auto* values = static_cast<f16*>(v.contents) + h * 4160u * 256u;
+          auto* keys = static_cast<f16*>(k.contents) + h * 4160u * 256u;
+          for (uint32_t d = 0; d < 256; ++d) {
+            assert(values[d] == (pos ? 5.f : 3.f) && values[2048 * 256 + d] == 3.f);
+            assert(std::abs(float(keys[2048 * 256 + d]) - 1.f) < 0.002f);
+          }
+        }
+      }
+      auto raw = buffer(1024 * 128 * sizeof(f16));
+      run(@"q4e_idx_k_store_mb", 1, 128, [&](id<MTLComputeCommandEncoder> enc) {
+        Q4eIdxMbParams p{1024, 1, 0, 0, 0, 0, 1023};
+        [enc setBuffer:input offset:0 atIndex:0];
+        [enc setBuffer:raw offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+      });
+      for (uint32_t i = 0; i < 128; ++i) assert(static_cast<f16*>(raw.contents)[i] == 5.f);
+      std::puts("Qwen4 tiered QSA selection, sentinel attention and ring writes passed");
     }
     auto saliency = pipeline(@"q4e_moe_saliency");
     uint32_t cases = 0u;
@@ -5865,7 +6428,7 @@ int main() {
     setenv("MAKO_MAX_SEQ_LEN", "49152", 1);
     assert(mdock::recommended_qwen4_max_seq_len(8ULL << 30) == 49152u);
     setenv("MAKO_MAX_SEQ_LEN", "999999", 1);
-    assert(mdock::recommended_qwen4_max_seq_len() == 65536u);
+    assert(mdock::recommended_qwen4_max_seq_len() == 262144u);
     setenv("MAKO_MAX_SEQ_LEN", "256", 1);
     assert(mdock::recommended_qwen4_max_seq_len() == 1024u);
     unsetenv("MAKO_MAX_SEQ_LEN");

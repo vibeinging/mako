@@ -1048,6 +1048,32 @@ struct EngineClient {
   }
 };
 
+void test_kv_environment_defaults() {
+  // Run before starting any HTTP workers and restore the process environment.
+  const std::vector<std::string> names = {
+      "MAKO_KV_MODE", "MAKO_KV_QUANT", "MAKO_KV_REFRESH_INTERVAL", "MAKO_KV_PERSIST_DISK"};
+  std::vector<std::pair<bool, std::string>> saved;
+  for (const auto& name : names) {
+    const char* value = std::getenv(name.c_str());
+    saved.emplace_back(value != nullptr, value ? value : "");
+  }
+  auto defaults = [&](const std::vector<std::string>& values) {
+    for (size_t i = 0; i < names.size(); ++i) ::setenv(names[i].c_str(), values[i].c_str(), 1);
+    mdock::ServeServer server(mdock::ServeConfig{});
+    return server.status();
+  };
+  const auto valid = defaults({"Flash-KV", "Q8", "1", "off"});
+  const auto invalid = defaults({"unknown", "unknown", "12x", "unknown"});
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (saved[i].first) ::setenv(names[i].c_str(), saved[i].second.c_str(), 1);
+    else ::unsetenv(names[i].c_str());
+  }
+  CHECK(valid.kv_mode == "flash_kv" && valid.kv_quant == "q8_0" && valid.kv_refresh_interval == 1 &&
+        !valid.persist_prefix_disk, "environment defaults");
+  CHECK(invalid.kv_mode == "auto" && invalid.kv_quant == "fp16" && invalid.kv_refresh_interval == 16 &&
+        invalid.persist_prefix_disk, "invalid environment values ignored");
+}
+
 void test_autopilot_defaults_and_reload() {
   mdock::ServeConfig cfg;
   cfg.port = 0;
@@ -1066,6 +1092,27 @@ void test_autopilot_defaults_and_reload() {
     CHECK(c.request("GET", path) && c.status == 200, "status endpoint");
     CHECK(c.json.get("memory_mode") && c.json.get("memory_mode")->as_string() == "auto", "auto default");
     CHECK(c.json.get("memory_budget_bytes") && c.json.get("memory_budget_bytes")->as_int(-1) == 0, "auto budget");
+    const auto* kv = c.json.get("flash_kv");
+    CHECK(kv && kv->is_object() && kv->obj.size() == 19, "complete KV stats");
+    CHECK(kv->get("active") && kv->get("active")->is_bool(), "active");
+    CHECK(kv->get("mode") && kv->get("mode")->is_string(), "mode");
+    CHECK(kv->get("quant") && kv->get("quant")->is_string(), "quant");
+    CHECK(kv->get("encrypted") && kv->get("encrypted")->is_bool(), "encrypted");
+    CHECK(kv->get("async_prefetch") && kv->get("async_prefetch")->is_bool(), "async_prefetch");
+    CHECK(kv->get("max_seq_len") && kv->get("max_seq_len")->is_number(), "max_seq_len");
+    CHECK(kv->get("phys_gpu_tokens") && kv->get("phys_gpu_tokens")->is_number(), "phys_gpu_tokens");
+    CHECK(kv->get("refresh_interval") && kv->get("refresh_interval")->is_number(), "refresh_interval");
+    CHECK(kv->get("gpu_kv_bytes") && kv->get("gpu_kv_bytes")->is_number(), "gpu_kv_bytes");
+    CHECK(kv->get("full_equiv_kv_bytes") && kv->get("full_equiv_kv_bytes")->is_number(), "full_equiv_kv_bytes");
+    CHECK(kv->get("nvme_kv_bytes") && kv->get("nvme_kv_bytes")->is_number(), "nvme_kv_bytes");
+    CHECK(kv->get("nvme_write_bytes") && kv->get("nvme_write_bytes")->is_number(), "nvme_write_bytes");
+    CHECK(kv->get("nvme_read_bytes") && kv->get("nvme_read_bytes")->is_number(), "nvme_read_bytes");
+    CHECK(kv->get("refreshes") && kv->get("refreshes")->is_number(), "refreshes");
+    CHECK(kv->get("async_prefetch_hits") && kv->get("async_prefetch_hits")->is_number(), "async_prefetch_hits");
+    CHECK(kv->get("io_wait_ms") && kv->get("io_wait_ms")->is_number(), "io_wait_ms");
+    CHECK(kv->get("disk_prefix_hits") && kv->get("disk_prefix_hits")->is_number(), "disk_prefix_hits");
+    CHECK(kv->get("disk_prefix_saves") && kv->get("disk_prefix_saves")->is_number(), "disk_prefix_saves");
+    CHECK(kv->get("disk_prefix_bytes") && kv->get("disk_prefix_bytes")->is_number(), "disk_prefix_bytes");
     const auto* cache = c.json.get("expert_cache");
     const auto* slim = c.json.get("slim");
     CHECK(cache && cache->get("active") && !cache->get("active")->as_bool(true), "inactive cache");
@@ -1083,6 +1130,20 @@ void test_autopilot_defaults_and_reload() {
     }
   }
   const std::string path = "/v1/engine/autopilot";
+  for (auto bad : {R"("kv_mode":"invalid")", R"("kv_quant":"bad")", R"("kv_refresh_interval":0)",
+                   R"("kv_refresh_interval":129)", R"("kv_refresh_interval":1.5)", R"("persist_prefix_disk":0)",
+                   R"("max_seq_len":-1)", R"("max_seq_len":262145)", R"("max_seq_len":"256")"}) {
+    const std::string body = std::string(R"({"model":"test",)") + bad + "}";
+    CHECK(c.request("POST", path, body) && c.status == 400, "invalid KV defaults");
+    CHECK(c.request("POST", "/v1/engine/load", body) && c.status == 400, "invalid KV load");
+  }
+  CHECK(c.request("POST", path, R"({"kv_mode":"flash_kv","kv_quant":"q8_0","kv_refresh_interval":128,"persist_prefix_disk":false,"max_seq_len":262144})")
+        && c.status == 200 && c.json.get("kv_mode")->as_string() == "flash_kv" &&
+        c.json.get("kv_quant")->as_string() == "q8_0" && c.json.get("kv_refresh_interval")->as_int() == 128 &&
+        !c.json.get("persist_prefix_disk")->as_bool(true), "apply KV defaults");
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"absent","kv_mode":"full","persist_prefix_disk":true})")
+        && c.status == 404 && server.status().kv_mode == "flash_kv" && !server.status().persist_prefix_disk,
+        "restore KV defaults after failure");
   CHECK(c.request("POST", path, R"({"memory_mode":"budget","memory_budget_bytes":12884901888,"enable_expert_profile":false,"reload_if_loaded":true})")
         && c.status == 200, "configure without resident model");
   CHECK(c.json.get("memory_budget_bytes")->as_int() == 12884901888LL && !server.status().enable_expert_profile,
@@ -1091,8 +1152,10 @@ void test_autopilot_defaults_and_reload() {
                    R"({"memory_budget_bytes":1.5})", R"({"enable_expert_profile":1})", R"({"reload_if_loaded":"yes"})"}) {
     CHECK(c.request("POST", path, bad) && c.status == 400, "reject invalid autopilot option");
   }
-  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"test","enable_mtp":false})") && c.status == 200,
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"test","enable_mtp":false,"kv_refresh_interval":1,"max_seq_len":256})") && c.status == 200,
         "mock explicit load");
+  CHECK(server.status().kv_refresh_interval == 1 && server.status().kv_quant == "q8_0" &&
+        !server.status().persist_prefix_disk, "partial KV load inherits defaults");
   CHECK(c.json.get("external_volume") && c.json.get("external_volume")->is_bool(), "status has external_volume");
   CHECK(c.json.get("loading_model") && c.json.get("loading_model")->as_string("x").empty(), "loading_model cleared after load");
   CHECK(c.json.get("warm_done_bytes") && c.json.get("warm_done_bytes")->is_number(), "status has warm_done_bytes");
@@ -1248,6 +1311,9 @@ int main() {
   char home[] = "/tmp/md_serve_test.XXXXXX";
   if (!::mkdtemp(home) || ::setenv("HOME", home, 1) != 0 ||
       ::setenv("MAKO_DATA_DIR", home, 1) != 0 || ::setenv("MAKO_MODELS_DIR", home, 1) != 0) return 1;
+#ifdef MD_SERVE_MOCK_ONLY
+  RUN_TEST(test_kv_environment_defaults);
+#endif
   RUN_TEST(test_json_parser_and_writer);
   RUN_TEST(test_think_splitter_starts_in_think_byte_by_byte);
   RUN_TEST(test_think_splitter_pre_think_random_chunks);

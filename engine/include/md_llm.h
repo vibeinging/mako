@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "md_expert.h"
+#include "md_flash_kv.h"
 #include "md_tokenizer.h"
 
 namespace mdock {
@@ -48,6 +49,7 @@ struct LlmLoadOptions {
   std::function<void(const char* subphase, uint32_t done_layers, uint32_t total_layers)> stage_cb;
   std::string memory_mode;            // "" / "auto" / "full" / "budget"
   uint64_t memory_budget_bytes = 0;   // Explicit total budget when memory_mode == "budget"
+  FlashKvConfig kv_config;            // Tiered Quest B=16 NVMe Flash-KV settings
 };
 
 struct LlmGenerateParams {
@@ -75,6 +77,7 @@ struct LlmStats {
   uint64_t zerocopy_bytes = 0;
   uint64_t repacked_bytes = 0;
   uint64_t kv_cache_bytes = 0;
+  FlashKvStats flash_kv;
   uint32_t prompt_tokens = 0;
   uint32_t cached_prefix_tokens = 0;
   uint32_t generated_tokens = 0;
@@ -118,6 +121,7 @@ class NativeLlmEngine {
 
   // Dynamic Flash-MoE expert cache management (for qwen3moe / qwen2moe)
   ExpertCacheStats expert_cache_stats() const;
+  FlashKvStats flash_kv_stats() const;
   uint32_t trim_expert_cache(double target_fraction = 0.60); // Returns total L1 expert slots freed
   bool is_flash_moe_active() const;
 

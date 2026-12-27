@@ -116,7 +116,7 @@ struct LlmPrefillAttnParams {
   uint32_t B;
   uint32_t max_seq;
   float scale;
-  uint32_t _pad;
+  uint32_t n_prefix_active;
 };
 
 struct LlmMoeTrapCheckParams {
@@ -341,7 +341,15 @@ struct NativeLlmEngine::Impl {
   id<MTLComputePipelineState> pso_moe_down_mb = nil;
   id<MTLComputePipelineState> pso_sigmoid_gate_add_mb = nil;
 
-  // Dynamic Flash-MoE expert cache state (active for qwen3moe / qwen2moe in dynamic/budget mode)
+  using Quest = QuestTieredKvManager;
+  std::unique_ptr<Quest> quest;
+  id<MTLBuffer> b_quest_phys_pos = nil;
+  id<MTLBuffer> b_quest_q_snap = nil;
+  std::vector<uint32_t> quest_counts;
+  uint32_t quest_len = 0;
+  uint32_t decode_step = 0;
+
+  // Dynamic Flash-MoE expert cache state
   bool flash_moe_active = false;
   ExpertModelLayout expert_layout;
   ExpertCacheManager expert_cache;
@@ -504,9 +512,12 @@ struct NativeLlmEngine::Impl {
     LOAD_PSO(pso_gemv_bf16, "llm_gemv_bf16");
     LOAD_PSO(pso_gemv_f32, "llm_gemv_f32");
     LOAD_PSO(pso_rope_kv, "llm_qk_norm_rope_kv_write");
-    LOAD_PSO(pso_flash_d64, "llm_flash_decode_f16_d64");
-    LOAD_PSO(pso_flash_d128, "llm_flash_decode_f16_d128");
-    LOAD_PSO(pso_flash_d256, "llm_flash_decode_f16_d256");
+    if (quest) LOAD_PSO(pso_flash_d64, "llm_flash_decode_f16_paged_d64");
+    else LOAD_PSO(pso_flash_d64, "llm_flash_decode_f16_d64");
+    if (quest) LOAD_PSO(pso_flash_d128, "llm_flash_decode_f16_paged_d128");
+    else LOAD_PSO(pso_flash_d128, "llm_flash_decode_f16_d128");
+    if (quest) LOAD_PSO(pso_flash_d256, "llm_flash_decode_f16_paged_d256");
+    else LOAD_PSO(pso_flash_d256, "llm_flash_decode_f16_d256");
     LOAD_PSO(pso_flash_reduce, "llm_flash_decode_f16_reduce");
     LOAD_PSO(pso_argmax1, "llm_argmax_stage1");
     LOAD_PSO(pso_argmax2, "llm_argmax_stage2");
@@ -528,9 +539,12 @@ struct NativeLlmEngine::Impl {
     LOAD_PSO(pso_gemm_bf16, "llm_gemm_bf16_mma32_mb");
     LOAD_PSO(pso_gemm_f32, "llm_gemm_f32_mma32_mb");
     LOAD_PSO(pso_rope_kv_mb, "llm_qk_norm_rope_kv_write_mb");
-    LOAD_PSO(pso_prefill_d64, "llm_flash_prefill_f16_d64");
-    LOAD_PSO(pso_prefill_d128, "llm_flash_prefill_f16_d128");
-    LOAD_PSO(pso_prefill_d256, "llm_flash_prefill_f16_d256");
+    if (quest) LOAD_PSO(pso_prefill_d64, "llm_flash_prefill_f16_paged_d64");
+    else LOAD_PSO(pso_prefill_d64, "llm_flash_prefill_f16_d64");
+    if (quest) LOAD_PSO(pso_prefill_d128, "llm_flash_prefill_f16_paged_d128");
+    else LOAD_PSO(pso_prefill_d128, "llm_flash_prefill_f16_d128");
+    if (quest) LOAD_PSO(pso_prefill_d256, "llm_flash_prefill_f16_paged_d256");
+    else LOAD_PSO(pso_prefill_d256, "llm_flash_prefill_f16_d256");
     LOAD_PSO(pso_moe_route_mb, "llm_moe_route_topk_mb");
     LOAD_PSO(pso_moe_check_trap, "llm_moe_check_trap");
     LOAD_PSO(pso_moe_gate_up_mb, "llm_moe_gate_up_swiglu_mb");
@@ -835,7 +849,7 @@ struct NativeLlmEngine::Impl {
     return victim;
   }
 
-  void copy_live_kv_to_slot(PrefixCacheSlot& dst, uint64_t total_bytes,
+  bool copy_live_kv_to_slot(PrefixCacheSlot& dst, uint64_t total_bytes,
                             uint64_t head_bytes, uint64_t layer_kv_bytes) {
     dst.tokens = cached_tokens;
     dst.kv_data.resize(static_cast<size_t>(total_bytes));
@@ -847,6 +861,12 @@ struct NativeLlmEngine::Impl {
       const uint8_t* v_src = static_cast<const uint8_t*>(layers[l].v_cache.contents);
       uint8_t* k_dst_layer = out_base + (uint64_t(l) * 2ULL + 0ULL) * layer_kv_bytes;
       uint8_t* v_dst_layer = out_base + (uint64_t(l) * 2ULL + 1ULL) * layer_kv_bytes;
+      if (quest) {
+        std::string err;
+        if (!quest->export_layer_kv(l, uint32_t(dst.tokens.size()), gpu_k(l), gpu_v(l),
+                                    k_dst_layer, v_dst_layer, head_bytes, err)) return false;
+        continue;
+      }
       for (uint32_t kh = 0; kh < cfg.n_kv_heads; ++kh) {
         std::memcpy(k_dst_layer + uint64_t(kh) * head_bytes,
                     k_src + uint64_t(kh) * gpu_head_stride,
@@ -856,6 +876,7 @@ struct NativeLlmEngine::Impl {
                     static_cast<size_t>(head_bytes));
       }
     }
+    return true;
   }
 
   void snapshot_live_to_slot(uint64_t protected_slot_id) {
@@ -900,7 +921,10 @@ struct NativeLlmEngine::Impl {
       }
       PrefixCacheSlot& dst = prefix_slots[upgrade_idx];
       prefix_cache_used_bytes -= dst.kv_data.size();
-      copy_live_kv_to_slot(dst, total_bytes, head_bytes, layer_kv_bytes);
+      if (!copy_live_kv_to_slot(dst, total_bytes, head_bytes, layer_kv_bytes)) {
+        prefix_slots.erase(prefix_slots.begin() + upgrade_idx);
+        return;
+      }
       prefix_cache_used_bytes += dst.kv_data.size();
       return;
     }
@@ -916,7 +940,7 @@ struct NativeLlmEngine::Impl {
 
     PrefixCacheSlot slot;
     slot.id = next_slot_id++;
-    copy_live_kv_to_slot(slot, total_bytes, head_bytes, layer_kv_bytes);
+    if (!copy_live_kv_to_slot(slot, total_bytes, head_bytes, layer_kv_bytes)) return;
     prefix_cache_used_bytes += slot.kv_data.size();
     prefix_slots.push_back(std::move(slot));
   }
@@ -931,12 +955,22 @@ struct NativeLlmEngine::Impl {
       const uint64_t copy_bytes = uint64_t(restore_len) * cfg.head_dim * sizeof(f16);
       const uint64_t gpu_head_stride = uint64_t(cfg.max_seq_len) * cfg.head_dim * sizeof(f16);
       const uint8_t* src_base = s.kv_data.data();
+      if (quest) reset_quest();
 
       for (uint32_t l = 0; l < cfg.n_layers; ++l) {
         uint8_t* k_dst = static_cast<uint8_t*>(layers[l].k_cache.contents);
         uint8_t* v_dst = static_cast<uint8_t*>(layers[l].v_cache.contents);
         const uint8_t* k_src_layer = src_base + (uint64_t(l) * 2ULL + 0ULL) * slot_layer_kv;
         const uint8_t* v_src_layer = src_base + (uint64_t(l) * 2ULL + 1ULL) * slot_layer_kv;
+        if (quest) {
+          std::string err;
+          if (!quest->import_layer_kv(l, restore_len, k_src_layer, v_src_layer, slot_head_stride,
+                                      gpu_k(l), gpu_v(l), err)) {
+            reset_quest();
+            return false;
+          }
+          continue;
+        }
         for (uint32_t kh = 0; kh < cfg.n_kv_heads; ++kh) {
           std::memcpy(k_dst + uint64_t(kh) * gpu_head_stride,
                       k_src_layer + uint64_t(kh) * slot_head_stride,
@@ -946,6 +980,7 @@ struct NativeLlmEngine::Impl {
                       static_cast<size_t>(copy_bytes));
         }
       }
+      if (quest) quest_len = restore_len;
       s.lru_tick = ++lru_clock;
       return true;
     }
@@ -1089,9 +1124,117 @@ struct NativeLlmEngine::Impl {
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   }
 
-  void encode_token_step_range(id<MTLComputeCommandEncoder> enc, uint32_t token_id, uint32_t pos,
+  static constexpr size_t pos_stride() { return Quest::kMaxSelectedTokens * sizeof(uint32_t); }
+  size_t query_stride() const { return size_t(cfg.n_heads) * cfg.head_dim * sizeof(f16); }
+  uint16_t* gpu_k(uint32_t l) { return static_cast<uint16_t*>(layers[l].k_cache.contents); }
+  uint16_t* gpu_v(uint32_t l) { return static_cast<uint16_t*>(layers[l].v_cache.contents); }
+
+  void reset_quest() {
+    quest->reset_session();
+    quest_len = decode_step = 0;
+  }
+
+  void build_positions(uint32_t l, uint32_t pos, bool single) {
+    auto* positions = static_cast<uint32_t*>(b_quest_phys_pos.contents) +
+                      size_t(l) * Quest::kMaxSelectedTokens;
+    uint32_t count = quest->build_active_positions(l, pos, positions);
+    // The new token is not committed yet. Its hot slot was reserved by prepare_write_range.
+    if (single) positions[count++] = pos & (Quest::kHotTokens - 1u);
+    quest_counts[l] = count;
+  }
+
+  // Prepare once before the first CB. A trap resumes at the expert dispatch, so
+  // both completed layers and the tripped layer retain their original mappings.
+  bool prepare_quest(uint32_t pos, uint32_t batch, uint32_t prompt_end,
+                     bool& exact, std::string& err) {
+    if (!quest) return true;
+    if (pos == 0) {
+      reset_quest();
+      cached_tokens.clear();
+    }
+    if (pos != quest_len) {
+      err = "Quest requires a contiguous KV prefix";
+      return false;
+    }
+    const auto& config = quest->config();
+    const uint32_t end = pos + batch;
+    // The first evictions are pinned sinks and require no cold lookup.
+    exact = prompt_end && end > Quest::kHotTokens + Quest::kSinkTokens &&
+            (config.prefill_exact_all || prompt_end - end < config.tail_exact_tokens);
+    // On failure the next request must restore or replay, never reuse partial layers.
+    quest_len = UINT32_MAX;
+    for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+      if (!quest->apply_completed_prefetch(l, gpu_k(l), gpu_v(l), true, err) ||
+          !quest->prepare_write_range(l, pos, pos, batch, gpu_k(l), gpu_v(l), err)) return false;
+      if (!exact) build_positions(l, pos, batch == 1);
+    }
+    return true;
+  }
+
+  // Only exact prefill needs current queries before attention. Normal prefill and
+  // decode keep all layers in the same CB and use disjoint position/snapshot rows.
+  struct ExactPrefill {
+    id<MTLCommandBuffer> __strong& cb;
+    std::string& err;
+    bool failed = false;
+    bool trapped = false;
+  };
+
+  bool gather_quest(ExactPrefill& step, id<MTLComputeCommandEncoder> __strong& enc,
+                    uint32_t l, uint32_t pos, uint32_t batch, id<MTLBuffer> queries) {
+    [enc endEncoding];
+    [step.cb commit];
+    [step.cb waitUntilCompleted];
+    if (step.cb.status == MTLCommandBufferStatusError) {
+      step.err = "Metal Quest query execution error";
+      step.failed = true;
+      return false;
+    }
+    if (static_cast<ExpertTrapState*>(b_trap.contents)->tripped) {
+      step.trapped = true;
+      return false;
+    }
+    std::vector<uint32_t> wanted;
+    quest->score_top_blocks(l, static_cast<const uint16_t*>(queries.contents), batch,
+                            pos / Quest::kBlockTokens, wanted);
+    if (!wanted.empty() && !quest->ensure_blocks_resident_sync(
+            l, wanted.data(), uint32_t(wanted.size()), gpu_k(l), gpu_v(l), step.err)) {
+      step.failed = true;
+      return false;
+    }
+    build_positions(l, pos, batch == 1);
+    step.cb = [queue commandBuffer];
+    enc = [step.cb computeCommandEncoder];
+    [enc setBuffer:b_trap offset:0 atIndex:30];
+    return true;
+  }
+
+  bool finish_quest(uint32_t end, uint32_t prompt_end, std::string& err) {
+    if (!quest) return true;
+    const bool last_batch = prompt_end == end;
+    std::vector<uint32_t> wanted;
+    for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+      quest->commit_tokens(l, end, gpu_k(l));
+      if (end <= Quest::kHotTokens + Quest::kSinkTokens) continue;
+      const bool refresh = prompt_end ? last_batch : quest->should_trigger_refresh(l, decode_step, end);
+      if (!refresh) continue;
+      auto* q = static_cast<const uint16_t*>(b_quest_q_snap.contents) + l * (query_stride() / sizeof(f16));
+      wanted.clear();
+      quest->score_top_blocks(l, q, 1, end / Quest::kBlockTokens, wanted);
+      if (wanted.empty()) continue;
+      if (quest->config().async_prefetch) {
+        quest->enqueue_async_prefetch(l, wanted.data(), uint32_t(wanted.size()));
+      } else if (!quest->ensure_blocks_resident_sync(l, wanted.data(), uint32_t(wanted.size()),
+                                                     gpu_k(l), gpu_v(l), err)) return false;
+    }
+    quest_len = end;
+    decode_step = prompt_end ? 0 : decode_step + 1;
+    return true;
+  }
+
+  void encode_token_step_range(id<MTLComputeCommandEncoder> __strong& enc, uint32_t token_id, uint32_t pos,
                                uint32_t start_layer, bool resume_from_moe,
-                               bool compute_final_norm, bool compute_logits, bool run_argmax) {
+                               bool compute_final_norm, bool compute_logits, bool run_argmax, ExactPrefill* exact = nullptr) {
     // 1. Token embedding -> b_hidden (only on fresh start at layer 0)
     if (start_layer == 0u && !resume_from_moe) {
       id<MTLComputePipelineState> epso = nil;
@@ -1147,7 +1290,8 @@ struct NativeLlmEngine::Impl {
         {
           uint32_t rflags = ((lw.q_norm.buf && lw.k_norm.buf) ? 1u : 0u) | (cfg.neox_rope ? 2u : 0u);
           LlmRopeKvParams rp{cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rope_dim,
-                             pos, cfg.max_seq_len, rflags, cfg.rope_freq_base, cfg.rms_norm_eps};
+                             pos, quest ? Quest::kPhysTokens : cfg.max_seq_len,
+                             rflags | (quest ? 4u : 0u), cfg.rope_freq_base, cfg.rms_norm_eps};
           [enc setComputePipelineState:pso_rope_kv];
           [enc setBuffer:b_q offset:0 atIndex:0];
           [enc setBuffer:b_k offset:0 atIndex:1];
@@ -1161,10 +1305,13 @@ struct NativeLlmEngine::Impl {
               threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
 
+        if (exact && !gather_quest(*exact, enc, l, pos, 1u, b_q)) return;
+
         // 2d. Split-K GQA Flash Decoding
         {
-          LlmAttnParams ap{cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, seq_len,
-                           cfg.max_seq_len, split_k, 1.0f / std::sqrt(float(cfg.head_dim))};
+          LlmAttnParams ap{cfg.n_heads, cfg.n_kv_heads, cfg.head_dim,
+                           quest ? quest_counts[l] : seq_len,
+                           quest ? Quest::kPhysTokens : cfg.max_seq_len, split_k, 1.0f / std::sqrt(float(cfg.head_dim))};
           [enc setComputePipelineState:pso_flash];
           [enc setBuffer:b_q offset:0 atIndex:0];
           [enc setBuffer:lw.k_cache offset:0 atIndex:1];
@@ -1172,6 +1319,10 @@ struct NativeLlmEngine::Impl {
           [enc setBuffer:b_partial_o offset:0 atIndex:3];
           [enc setBuffer:b_partial_ml offset:0 atIndex:4];
           [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+          if (quest) {
+            [enc setBuffer:b_quest_phys_pos offset:l * pos_stride() atIndex:6];
+            [enc setBuffer:b_quest_q_snap offset:l * query_stride() atIndex:7];
+          }
           [enc dispatchThreadgroups:MTLSizeMake(split_k, cfg.n_kv_heads, gqa_groups)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1357,7 +1508,9 @@ struct NativeLlmEngine::Impl {
 
   bool run_token_step(uint32_t token_id, uint32_t pos,
                       bool compute_final_norm, bool compute_logits, bool run_argmax,
-                      std::string& err) {
+                      std::string& err, uint32_t prompt_end = 0) {
+    bool exact = false;
+    if (!prepare_quest(pos, 1u, prompt_end, exact, err)) return false;
     auto* trap = static_cast<ExpertTrapState*>(b_trap.contents);
     uint32_t start_layer = 0u;
     bool resume_from_moe = false;
@@ -1366,23 +1519,28 @@ struct NativeLlmEngine::Impl {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
       [enc setBuffer:b_trap offset:0 atIndex:30];
+      ExactPrefill step{cb, err};
       encode_token_step_range(enc, token_id, pos, start_layer, resume_from_moe,
-                              compute_final_norm, compute_logits, run_argmax);
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
+                              compute_final_norm, compute_logits, run_argmax, exact ? &step : nullptr);
+      if (step.failed) return false;
+      // A previous layer may have trapped before the query fence.
+      if (!step.trapped) {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
       if ([cb status] == MTLCommandBufferStatusError) {
         err = "Metal token step execution error";
         return false;
       }
-      if (!flash_moe_active) return true;
+      if (!flash_moe_active) break;
       if (trap->tripped == 0u) {
         uint32_t clean_layers = cfg.n_layers - start_layer;
         if (resume_from_moe && clean_layers > 0u) --clean_layers;  // resume layer already counted as trap
         if (clean_layers > 0u) {
           expert_cache.record_hit_layers(clean_layers, clean_layers * cfg.expert_used_count);
         }
-        return true;
+        break;
       }
       const uint32_t ml = trap->miss_layer;
       if (ml > start_layer) {
@@ -1396,11 +1554,12 @@ struct NativeLlmEngine::Impl {
       start_layer = ml;
       resume_from_moe = true;
     }
+    return finish_quest(pos + 1u, prompt_end, err);
   }
 
-  void encode_prefill_batch_range(id<MTLComputeCommandEncoder> enc, uint32_t B, uint32_t start_pos,
+  void encode_prefill_batch_range(id<MTLComputeCommandEncoder> __strong& enc, uint32_t B, uint32_t start_pos,
                                   uint32_t start_layer, bool resume_from_moe,
-                                  bool compute_final_norm, bool compute_logits, bool run_argmax) {
+                                  bool compute_final_norm, bool compute_logits, bool run_argmax, ExactPrefill* exact = nullptr) {
     // 1. Batched Embedding Lookup -> mb_hidden [B, hidden]
     if (start_layer == 0u && !resume_from_moe) {
       LlmEmbedMbParams ep{cfg.hidden_size, B, moe_fmt_id(tok_embd.fmt), 0u};
@@ -1439,7 +1598,8 @@ struct NativeLlmEngine::Impl {
         {
           uint32_t rflags = ((lw.q_norm.buf && lw.k_norm.buf) ? 1u : 0u) | (cfg.neox_rope ? 2u : 0u);
           LlmRopeKvParams rp{cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rope_dim,
-                             start_pos, cfg.max_seq_len, rflags, cfg.rope_freq_base, cfg.rms_norm_eps};
+                             start_pos, quest ? Quest::kPhysTokens : cfg.max_seq_len,
+                             rflags | (quest ? 4u : 0u), cfg.rope_freq_base, cfg.rms_norm_eps};
           [enc setComputePipelineState:pso_rope_kv_mb];
           [enc setBuffer:mb_q offset:0 atIndex:0];
           [enc setBuffer:mb_k offset:0 atIndex:1];
@@ -1453,16 +1613,23 @@ struct NativeLlmEngine::Impl {
               threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
 
+        if (exact && !gather_quest(*exact, enc, l, start_pos, B, mb_q)) return;
+
         // 2d. Batched Causal GQA Flash Prefill Attention
         {
           LlmPrefillAttnParams ap{cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, start_pos,
-                                  B, cfg.max_seq_len, 1.0f / std::sqrt(float(cfg.head_dim)), 0u};
+                                  B, quest ? Quest::kPhysTokens : cfg.max_seq_len,
+                                  1.0f / std::sqrt(float(cfg.head_dim)), quest ? quest_counts[l] : 0u};
           [enc setComputePipelineState:pso_prefill];
           [enc setBuffer:mb_q offset:0 atIndex:0];
           [enc setBuffer:lw.k_cache offset:0 atIndex:1];
           [enc setBuffer:lw.v_cache offset:0 atIndex:2];
           [enc setBuffer:mb_attn_out offset:0 atIndex:3];
           [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+          if (quest) {
+            [enc setBuffer:b_quest_phys_pos offset:l * pos_stride() atIndex:5];
+            [enc setBuffer:b_quest_q_snap offset:l * query_stride() atIndex:6];
+          }
           [enc dispatchThreadgroups:MTLSizeMake((B + 3u) / 4u, cfg.n_heads, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
@@ -1619,11 +1786,11 @@ struct NativeLlmEngine::Impl {
 
   bool run_prefill_batch(const int32_t* tok_ids, uint32_t B, uint32_t start_pos,
                          bool compute_final_norm, bool compute_logits, bool run_argmax,
-                         std::string& err) {
+                         std::string& err, uint32_t prompt_end = 0) {
     if (B == 0u) return true;
     if (B == 1u) {
       return run_token_step(static_cast<uint32_t>(tok_ids[0]), start_pos,
-                            compute_final_norm, compute_logits, run_argmax, err);
+                            compute_final_norm, compute_logits, run_argmax, err, prompt_end);
     }
     if (!ensure_mb_scratch(B)) {
       err = "OOM allocating batched prefill Metal scratch buffers";
@@ -1632,6 +1799,8 @@ struct NativeLlmEngine::Impl {
     uint32_t* dst_toks = static_cast<uint32_t*>(mb_toks.contents);
     for (uint32_t i = 0; i < B; ++i) dst_toks[i] = static_cast<uint32_t>(tok_ids[i]);
 
+    bool exact = false;
+    if (!prepare_quest(start_pos, B, prompt_end, exact, err)) return false;
     auto* trap = static_cast<ExpertTrapState*>(b_trap.contents);
     uint32_t start_layer = 0u;
     bool resume_from_moe = false;
@@ -1640,23 +1809,28 @@ struct NativeLlmEngine::Impl {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
       [enc setBuffer:b_trap offset:0 atIndex:30];
+      ExactPrefill step{cb, err};
       encode_prefill_batch_range(enc, B, start_pos, start_layer, resume_from_moe,
-                                 compute_final_norm, compute_logits, run_argmax);
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
+                                 compute_final_norm, compute_logits, run_argmax, exact ? &step : nullptr);
+      if (step.failed) return false;
+      // A previous layer may have trapped before the query fence.
+      if (!step.trapped) {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
       if ([cb status] == MTLCommandBufferStatusError) {
         err = "Metal batched prefill execution error";
         return false;
       }
-      if (!flash_moe_active) return true;
+      if (!flash_moe_active) break;
       if (trap->tripped == 0u) {
         uint32_t clean_layers = cfg.n_layers - start_layer;
         if (resume_from_moe && clean_layers > 0u) --clean_layers;
         if (clean_layers > 0u) {
           expert_cache.record_hit_layers(clean_layers, clean_layers * cfg.expert_used_count * B);
         }
-        return true;
+        break;
       }
       const uint32_t ml = trap->miss_layer;
       if (ml > start_layer) {
@@ -1670,6 +1844,7 @@ struct NativeLlmEngine::Impl {
       start_layer = ml;
       resume_from_moe = true;
     }
+    return finish_quest(start_pos + B, prompt_end, err);
   }
 };
 
@@ -1679,6 +1854,10 @@ NativeLlmEngine::~NativeLlmEngine() { delete impl_; }
 bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOptions& opts, std::string& err) {
   @autoreleasepool {
     auto t_start = std::chrono::steady_clock::now();
+    impl_->quest.reset();
+    impl_->b_quest_phys_pos = nil;
+    impl_->b_quest_q_snap = nil;
+    impl_->quest_len = impl_->decode_step = 0;
     impl_->stats = {};
     impl_->cfg = {};
     impl_->residency_allocs.clear();
@@ -1827,9 +2006,7 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
     impl_->expert_layout = {};
     impl_->mb_cap = 0u;
 
-    if (!impl_->init_metal(opts, err)) return false;
-
-    const uint64_t kv_layer_bytes = uint64_t(c.n_kv_heads) * c.max_seq_len * c.head_dim * sizeof(f16);
+    uint64_t kv_layer_bytes = uint64_t(c.n_kv_heads) * c.max_seq_len * c.head_dim * sizeof(f16);
     const uint64_t kv_total_bytes = uint64_t(c.n_layers) * 2u * kv_layer_bytes;
 
     // Decide whether to activate Dynamic Flash-MoE expert paging for qwen3moe / qwen2moe
@@ -1851,6 +2028,39 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
           return false;
         }
       }
+    }
+
+    FlashKvConfig kv = opts.kv_config;
+    using Quest = QuestTieredKvManager;
+    if (Quest::should_activate(kv, c.max_seq_len, use_flash_moe, opts.memory_budget_bytes)) {
+      impl_->quest = std::make_unique<Quest>();
+    }
+    if (!impl_->init_metal(opts, err)) return false;
+    if (impl_->quest) {
+      if (!impl_->quest->init(kv, c.n_layers, c.n_heads, c.n_kv_heads, c.head_dim,
+                              c.max_seq_len, (__bridge void*)impl_->device, err)) return false;
+      kv_layer_bytes = uint64_t(c.n_kv_heads) * Quest::kPhysTokens * c.head_dim * sizeof(f16);
+      impl_->quest_counts.resize(c.n_layers);
+      impl_->b_quest_phys_pos = [impl_->device
+          newBufferWithLength:c.n_layers * impl_->pos_stride() options:MTLResourceStorageModeShared];
+      impl_->b_quest_q_snap = [impl_->device
+          newBufferWithLength:c.n_layers * impl_->query_stride() options:MTLResourceStorageModeShared];
+      if (!impl_->b_quest_phys_pos || !impl_->b_quest_q_snap) {
+        err = "OOM allocating Quest position and query buffers";
+        return false;
+      }
+      impl_->residency_allocs.push_back(impl_->b_quest_phys_pos);
+      impl_->residency_allocs.push_back(impl_->b_quest_q_snap);
+      if (use_flash_moe) {
+        bool enabled = true;
+        const auto mode = opts.memory_mode.empty() ? ExpertMemoryMode::AUTO
+                                                  : parse_expert_memory_mode(opts.memory_mode);
+        const uint64_t reserved = c.n_layers * (2 * kv_layer_bytes + impl_->pos_stride() + impl_->query_stride());
+        const auto budget = compute_autopilot_expert_budget(impl_->expert_layout, reserved, mode,
+                                                           opts.memory_budget_bytes, enabled);
+        if (enabled || mode == ExpertMemoryMode::BUDGET) flash_moe_pool_bytes = budget;
+      }
+      impl_->stats.flash_kv = flash_kv_stats();
     }
 
     const bool is_ext = is_external_volume_path(blobs[0]);
@@ -2080,7 +2290,15 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
   }
 }
 
+FlashKvStats NativeLlmEngine::flash_kv_stats() const {
+  if (!impl_ || !impl_->quest) return {};
+  const auto& c = impl_->cfg;
+  return impl_->quest->stats(uint64_t(c.n_layers) * 2 * c.n_kv_heads * c.max_seq_len *
+                             c.head_dim * sizeof(f16));
+}
+
 void NativeLlmEngine::reset_kv_cache() {
+  if (impl_->quest) impl_->reset_quest();
   impl_->cached_tokens.clear();
   impl_->prefix_slots.clear();
   impl_->prefix_cache_used_bytes = 0;
@@ -2228,7 +2446,10 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
     // ---- 1. Prefill Phase with 4-Slot Longest-Prefix-Match LRU KV Cache ----
     // Always recompute at least the final prompt token so b_logits / b_argmax_out are freshly populated.
     const uint32_t max_reuse = (prompt_ids.size() > 1) ? static_cast<uint32_t>(prompt_ids.size() - 1) : 0u;
-    const uint32_t live_common = common_prefix_len(impl_->cached_tokens, prompt_ids, max_reuse);
+    uint32_t live_common = common_prefix_len(impl_->cached_tokens, prompt_ids, max_reuse);
+    // A shortened logical prefix may already have lost its hot ring to newer writes.
+    // Restore from a canonical slot or replay it instead of truncating the mapping.
+    if (impl_->quest && live_common != impl_->quest_len) live_common = 0;
 
     uint64_t best_slot_id = 0u;
     uint32_t best_slot_common = 0u;
@@ -2249,6 +2470,7 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
                                   prompt_ids.begin() + static_cast<ptrdiff_t>(best_slot_common));
       common = best_slot_common;
     } else {
+      if (impl_->quest && impl_->quest_len != live_common) live_common = 0;
       impl_->cached_tokens.resize(live_common);
       common = live_common;
     }
@@ -2272,7 +2494,7 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
           return true;
         }
         uint32_t end = std::min(start + chunk_sz, n_prompt);
-        if (!impl_->flash_moe_active) {
+        if (!impl_->flash_moe_active && !impl_->quest) {
           id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
           id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
           [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
@@ -2292,7 +2514,7 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
           for (uint32_t p = start; p < end; ++p) {
             bool is_last = (p + 1u == n_prompt);
             if (!impl_->run_token_step(static_cast<uint32_t>(prompt_ids[p]), p, is_last, is_last,
-                                       is_last && fast_gpu_greedy, err)) {
+                                       is_last && fast_gpu_greedy, err, n_prompt)) {
               return false;
             }
           }
@@ -2319,7 +2541,7 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
         const uint32_t B = end - start;
         const bool is_last_chunk = (end == n_prompt);
         if (!impl_->run_prefill_batch(prompt_ids.data() + start, B, start,
-                                      is_last_chunk, is_last_chunk, is_last_chunk && fast_gpu_greedy, err)) {
+                                      is_last_chunk, is_last_chunk, is_last_chunk && fast_gpu_greedy, err, n_prompt)) {
           return false;
         }
         impl_->cached_tokens.insert(impl_->cached_tokens.end(),
@@ -2385,6 +2607,7 @@ bool NativeLlmEngine::generate(const std::vector<int32_t>& prompt_ids,
                                          sample_work, sample_cand, rng);
     }
     auto t_dec1 = std::chrono::steady_clock::now();
+    if (impl_->quest) out_stats.flash_kv = flash_kv_stats();
     out_stats.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     return true;
   }
@@ -2440,7 +2663,7 @@ bool NativeLlmEngine::embed(const std::string& text,
       const uint32_t end = std::min(start + batch_sz, n_toks);
       const uint32_t B = end - start;
       const bool is_last = (end == n_toks);
-      if (!impl_->run_prefill_batch(tokens.data() + start, B, start, is_last, false, false, run_err)) {
+      if (!impl_->run_prefill_batch(tokens.data() + start, B, start, is_last, false, false, run_err, n_toks)) {
         return fail_emb(run_err);
       }
       impl_->cached_tokens.insert(impl_->cached_tokens.end(),

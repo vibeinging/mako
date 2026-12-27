@@ -415,7 +415,56 @@ enum MakoSlimEstimator {
     }
 }
 
+struct NativeFlashKVItem: Codable, Equatable {
+    var active: Bool?
+    var mode: String?
+    var quant: String?
+    var encrypted: Bool?
+    var asyncPrefetch: Bool?
+    var maxSeqLen: Int?
+    var physGPUTokens: Int?
+    var refreshInterval: Int?
+    var gpuKVBytes: UInt64?
+    var fullEquivKVBytes: UInt64?
+    var nvmeKVBytes: UInt64?
+    var nvmeWriteBytes: UInt64?
+    var nvmeReadBytes: UInt64?
+    var refreshes: UInt64?
+    var asyncPrefetchHits: UInt64?
+    var ioWaitMS: Double?
+    var diskPrefixHits: UInt64?
+    var diskPrefixSaves: UInt64?
+    var diskPrefixBytes: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case active = "active"
+        case mode = "mode"
+        case quant = "quant"
+        case encrypted = "encrypted"
+        case asyncPrefetch = "async_prefetch"
+        case maxSeqLen = "max_seq_len"
+        case physGPUTokens = "phys_gpu_tokens"
+        case refreshInterval = "refresh_interval"
+        case gpuKVBytes = "gpu_kv_bytes"
+        case fullEquivKVBytes = "full_equiv_kv_bytes"
+        case nvmeKVBytes = "nvme_kv_bytes"
+        case nvmeWriteBytes = "nvme_write_bytes"
+        case nvmeReadBytes = "nvme_read_bytes"
+        case refreshes = "refreshes"
+        case asyncPrefetchHits = "async_prefetch_hits"
+        case ioWaitMS = "io_wait_ms"
+        case diskPrefixHits = "disk_prefix_hits"
+        case diskPrefixSaves = "disk_prefix_saves"
+        case diskPrefixBytes = "disk_prefix_bytes"
+    }
+}
+
 struct NativeEngineStatusItem: Codable, Equatable {
+    var kvMode: String?
+    var kvQuant: String?
+    var kvRefreshInterval: Int?
+    var persistPrefixDisk: Bool?
+    var flashKV: NativeFlashKVItem?
     var memoryMode: String?
     var memoryBudgetBytes: UInt64?
     var expertCache: NativeExpertCacheItem?
@@ -446,6 +495,11 @@ struct NativeEngineStatusItem: Codable, Equatable {
     var lastStats: NativeStatsItem?
 
     enum CodingKeys: String, CodingKey {
+        case kvMode = "kv_mode"
+        case kvQuant = "kv_quant"
+        case kvRefreshInterval = "kv_refresh_interval"
+        case persistPrefixDisk = "persist_prefix_disk"
+        case flashKV = "flash_kv"
         case ok, engine, arch, busy, warming, slim
         case memoryMode = "memory_mode"
         case memoryBudgetBytes = "memory_budget_bytes"

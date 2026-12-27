@@ -6,17 +6,19 @@
 #include <vector>
 
 #include "md_expert.h"
+#include "md_flash_kv.h"
 #include "md_tokenizer.h"
 
 namespace mdock {
 
 // Hardware-aware lossless context recommendation (checks MAKO_MAX_SEQ_LEN first,
-// else hw.memsize bounded by optional memory_budget_bytes: >=24 GiB -> 32768,
-// >=16 GiB -> 16384, <16 GiB -> 8192).
+// clamped to 262144 for Flash-KV; else hw.memsize bounded by optional memory_budget_bytes:
+// >=24 GiB -> 32768, >=16 GiB -> 16384, <16 GiB -> 8192).
 uint32_t recommended_qwen4_max_seq_len(uint64_t memory_budget_bytes = 0);
 
 struct Qwen4LoadOptions {
-  uint32_t max_seq_len = 0; // 0 = auto via recommended_qwen4_max_seq_len(), clamped to model ctx & 65536
+  uint32_t max_seq_len = 0; // 0 = auto via recommended_qwen4_max_seq_len(), clamped to model ctx & 262144 (65536 in full KV)
+  FlashKvConfig kv_config;  // Tiered NVMe Flash-KV & encrypted persistent hybrid prefix cache settings
   bool repack_q4k_dense = true; // Lossless Q4_K -> Swizzled Q4_32 on hot dense matrices
   bool enable_mtp = true;       // Native blk.40 MTP speculative decoding fallback (100% lossless greedy!)
   bool enable_dflash = true;    // Auto-attach DFlash2 block-diffusion drafter if available
@@ -92,6 +94,7 @@ struct Qwen4Stats {
   uint64_t memory_budget_bytes = 0;
   uint64_t model_fingerprint = 0;
   ExpertCacheStats expert_cache;
+  FlashKvStats flash_kv;
   SlimReadiness slim_readiness;
   std::vector<std::pair<uint64_t, uint64_t>> non_dynamic_warm_ranges;
 
@@ -122,6 +125,7 @@ class Qwen4Engine {
   uint64_t trim_expert_cache(double keep_fraction = 0.60);
   void flush_expert_profile(bool force = false);
   ExpertCacheStats expert_cache_stats() const;
+  FlashKvStats flash_kv_stats() const;
   SlimReadiness slim_readiness() const;
   uint64_t model_fingerprint() const;
   const ExpertModelLayout& expert_layout() const;
@@ -150,6 +154,14 @@ class Qwen4Engine {
                 std::function<bool(int32_t token_id, const std::string& text)> on_token,
                 Qwen4Stats& out_stats,
                 std::string& err);
+
+  // Teacher-forced full-vocabulary logits evaluation for truncation-free PPL and KL divergence.
+  // Prefills seq[0..eval_offset) normally, then steps token-by-token over [eval_offset .. seq.size()-1)
+  // invoking on_step_logits(step_idx, logits_f32, vocab_size) after each forward pass (predicting seq[pos + 1]).
+  bool eval_logprobs(const std::vector<int32_t>& seq,
+                     uint32_t eval_offset,
+                     const std::function<void(uint32_t step_idx, const float* logits_f32, uint32_t vocab_size)>& on_step_logits,
+                     std::string& err);
 
  private:
   struct Impl;

@@ -96,7 +96,7 @@ struct LlmPrefillAttnParams {
     uint32_t B;
     uint32_t max_seq;
     float    scale;
-    uint32_t _pad;
+    uint32_t n_prefix_active;
 };
 
 struct LlmMoeTrapCheckParams {
@@ -1252,7 +1252,10 @@ kernel void llm_qk_norm_rope_kv_write(
         if (kv_h >= p.n_kv_heads) return;
         device half* kh = K + uint64_t(kv_h) * head_dim;
         device const half* vh = V + uint64_t(kv_h) * head_dim;
-        const uint64_t cache_off = (uint64_t(kv_h) * p.max_seq + p.pos) * head_dim;
+        const bool tiered = (p.flags & 4u) != 0u;
+        const uint32_t slot = tiered ? (p.pos & 2047u) : p.pos;
+        const bool mirror = tiered && p.pos < 64u;
+        const uint64_t cache_off = (uint64_t(kv_h) * p.max_seq + slot) * head_dim;
         device half* kc = K_cache + cache_off;
         device half* vc = V_cache + cache_off;
 
@@ -1280,17 +1283,23 @@ kernel void llm_qk_norm_rope_kv_write(
             float c = cos(theta), s = sin(theta);
             kc[i0] = half(v0 * c - v1 * s);
             kc[i1] = half(v0 * s + v1 * c);
+            if (mirror) {
+                kc[2048u * head_dim + i0] = kc[i0];
+                kc[2048u * head_dim + i1] = kc[i1];
+            }
         }
         if (rope_dim < head_dim) {
             for (uint32_t d = rope_dim + lane; d < head_dim; d += 32u) {
                 float v = float(kh[d]);
                 if (do_qknorm) v = v * inv_rms * k_norm_w[d];
                 kc[d] = half(v);
+                if (mirror) kc[2048u * head_dim + d] = half(v);
             }
         }
         // Copy V head straight into V_cache
         for (uint32_t d = lane; d < head_dim; d += 32u) {
             vc[d] = vh[d];
+            if (mirror) vc[2048u * head_dim + d] = vh[d];
         }
     }
 }
@@ -1313,7 +1322,9 @@ inline void llm_flash_decode_f16_impl(
     uint3 tg_id,
     uint tid,
     uint sg_id,
-    uint lane
+    uint lane,
+    device const uint32_t* phys_pos,
+    device half* q_snap
 ) {
     constexpr uint32_t ELEMS_PER_LANE = HEAD_DIM / 32u; // 2 for D=64, 4 for D=128, 8 for D=256
     const uint32_t split_id = tg_id.x;
@@ -1334,6 +1345,10 @@ inline void llm_flash_decode_f16_impl(
     #pragma unroll
     for (uint32_t e = 0; e < ELEMS_PER_LANE; ++e) {
         qv[e] = active_sg ? (float(Q[uint64_t(head_id) * HEAD_DIM + d_off + e]) * scale_log2e) : 0.0f;
+        if (q_snap && active_sg && split_id == 0u) {
+            const uint64_t idx = uint64_t(head_id) * HEAD_DIM + d_off + e;
+            q_snap[idx] = Q[idx];
+        }
         oi[e] = 0.0f;
     }
     float m_i = -1e30f;
@@ -1350,7 +1365,7 @@ inline void llm_flash_decode_f16_impl(
             uint32_t lt = idx / HEAD_DIM;
             uint32_t ld = idx % HEAD_DIM;
             if (lt < cur_t) {
-                uint64_t g_off = kv_base + uint64_t(t0 + lt) * HEAD_DIM + ld;
+                uint64_t g_off = kv_base + uint64_t(phys_pos ? phys_pos[t0 + lt] : t0 + lt) * HEAD_DIM + ld;
                 *(threadgroup half4*)(k_smem + idx) = *(device const half4*)(K_cache + g_off);
                 *(threadgroup half4*)(v_smem + idx) = *(device const half4*)(V_cache + g_off);
             }
@@ -1406,7 +1421,7 @@ kernel void llm_flash_decode_f16_d64(
     if (trap && trap->tripped != 0u) return;
     threadgroup half k_smem[16 * 64];
     threadgroup half v_smem[16 * 64];
-    llm_flash_decode_f16_impl<64u, 16u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane);
+    llm_flash_decode_f16_impl<64u, 16u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane, nullptr, nullptr);
 }
 
 kernel void llm_flash_decode_f16_d128(
@@ -1420,7 +1435,7 @@ kernel void llm_flash_decode_f16_d128(
     if (trap && trap->tripped != 0u) return;
     threadgroup half k_smem[16 * 128];
     threadgroup half v_smem[16 * 128];
-    llm_flash_decode_f16_impl<128u, 16u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane);
+    llm_flash_decode_f16_impl<128u, 16u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane, nullptr, nullptr);
 }
 
 kernel void llm_flash_decode_f16_d256(
@@ -1434,7 +1449,52 @@ kernel void llm_flash_decode_f16_d256(
     if (trap && trap->tripped != 0u) return;
     threadgroup half k_smem[8 * 256];
     threadgroup half v_smem[8 * 256];
-    llm_flash_decode_f16_impl<256u, 8u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane);
+    llm_flash_decode_f16_impl<256u, 8u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane, nullptr, nullptr);
+}
+
+kernel void llm_flash_decode_f16_paged_d64(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const half* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* partial_o [[buffer(3)]],
+    device float2* partial_ml [[buffer(4)]], constant LlmAttnParams& p [[buffer(5)]],
+    device const uint32_t* phys_pos [[buffer(6)]], device half* q_snap [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup half k_smem[16 * 64];
+    threadgroup half v_smem[16 * 64];
+    llm_flash_decode_f16_impl<64u, 16u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane, phys_pos, q_snap);
+}
+
+kernel void llm_flash_decode_f16_paged_d128(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const half* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* partial_o [[buffer(3)]],
+    device float2* partial_ml [[buffer(4)]], constant LlmAttnParams& p [[buffer(5)]],
+    device const uint32_t* phys_pos [[buffer(6)]], device half* q_snap [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup half k_smem[16 * 128];
+    threadgroup half v_smem[16 * 128];
+    llm_flash_decode_f16_impl<128u, 16u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane, phys_pos, q_snap);
+}
+
+kernel void llm_flash_decode_f16_paged_d256(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const half* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device float* partial_o [[buffer(3)]],
+    device float2* partial_ml [[buffer(4)]], constant LlmAttnParams& p [[buffer(5)]],
+    device const uint32_t* phys_pos [[buffer(6)]], device half* q_snap [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup half k_smem[8 * 256];
+    threadgroup half v_smem[8 * 256];
+    llm_flash_decode_f16_impl<256u, 8u>(Q, K_cache, V_cache, partial_o, partial_ml, p, k_smem, v_smem, tg_id, tid, sg_id, lane, phys_pos, q_snap);
 }
 
 kernel void llm_flash_decode_f16_reduce(
@@ -3193,7 +3253,10 @@ kernel void llm_qk_norm_rope_kv_write_mb(
         if (kv_h >= p.n_kv_heads) return;
         device half* kh = K + (uint64_t(b_idx) * p.n_kv_heads + kv_h) * head_dim;
         device const half* vh = V + (uint64_t(b_idx) * p.n_kv_heads + kv_h) * head_dim;
-        const uint64_t cache_off = (uint64_t(kv_h) * p.max_seq + pos) * head_dim;
+        const bool tiered = (p.flags & 4u) != 0u;
+        const uint32_t slot = tiered ? (pos & 2047u) : pos;
+        const bool mirror = tiered && pos < 64u;
+        const uint64_t cache_off = (uint64_t(kv_h) * p.max_seq + slot) * head_dim;
         device half* kc = K_cache + cache_off;
         device half* vc = V_cache + cache_off;
 
@@ -3221,16 +3284,22 @@ kernel void llm_qk_norm_rope_kv_write_mb(
             float c = cos(theta), s = sin(theta);
             kc[i0] = half(v0 * c - v1 * s);
             kc[i1] = half(v0 * s + v1 * c);
+            if (mirror) {
+                kc[2048u * head_dim + i0] = kc[i0];
+                kc[2048u * head_dim + i1] = kc[i1];
+            }
         }
         if (rope_dim < head_dim) {
             for (uint32_t d = rope_dim + lane; d < head_dim; d += 32u) {
                 float v = float(kh[d]);
                 if (do_qknorm) v = v * inv_rms * k_norm_w[d];
                 kc[d] = half(v);
+                if (mirror) kc[2048u * head_dim + d] = half(v);
             }
         }
         for (uint32_t d = lane; d < head_dim; d += 32u) {
             vc[d] = vh[d];
+            if (mirror) vc[2048u * head_dim + d] = vh[d];
         }
     }
 }
@@ -3249,7 +3318,9 @@ inline void llm_flash_prefill_f16_impl(
     uint2 tg_id,
     uint  tid,
     uint  sg_id,
-    uint  lane
+    uint  lane,
+    device const uint32_t* phys_pos,
+    device half* q_snap
 ) {
     constexpr uint32_t ELEMS_PER_LANE = HEAD_DIM / 32u;
     const uint32_t b_idx  = tg_id.x * 4u + sg_id;
@@ -3265,14 +3336,19 @@ inline void llm_flash_prefill_f16_impl(
     #pragma unroll
     for (uint32_t e = 0u; e < ELEMS_PER_LANE; ++e) {
         qv[e] = active_q ? (float(Q[(uint64_t(b_idx) * p.n_heads + head) * HEAD_DIM + d_off + e]) * scale_log2e) : 0.0f;
+        if (q_snap && active_q && b_idx + 1u == p.B) {
+            const uint64_t idx = uint64_t(head) * HEAD_DIM + d_off + e;
+            q_snap[idx] = Q[uint64_t(b_idx) * p.n_heads * HEAD_DIM + idx];
+        }
         oi[e] = 0.0f;
     }
     float m_i = -1e30f;
     float l_i = 0.0f;
 
     const uint32_t tg_b_end = min(tg_id.x * 4u + 4u, p.B);
-    const uint32_t tg_k_end = p.start_pos + tg_b_end;
-    const uint32_t my_k_end = p.start_pos + b_idx + 1u;
+    const uint32_t prefix = phys_pos ? p.n_prefix_active : p.start_pos;
+    const uint32_t tg_k_end = prefix + tg_b_end;
+    const uint32_t my_k_end = prefix + b_idx + 1u;
     const uint64_t kv_base  = uint64_t(kv_h) * p.max_seq * HEAD_DIM;
     const uint32_t tile_elems = TILE_T * HEAD_DIM;
 
@@ -3282,7 +3358,10 @@ inline void llm_flash_prefill_f16_impl(
             const uint32_t lt = idx / HEAD_DIM;
             const uint32_t ld = idx % HEAD_DIM;
             if (lt < cur_t) {
-                const uint64_t go = kv_base + uint64_t(t0 + lt) * HEAD_DIM + ld;
+                const uint32_t t = t0 + lt;
+                const uint32_t slot = !phys_pos ? t : (t < prefix ? phys_pos[t]
+                    : ((p.start_pos + (t - prefix)) & 2047u));
+                const uint64_t go = kv_base + uint64_t(slot) * HEAD_DIM + ld;
                 *(threadgroup half4*)(k_smem + idx) = *(device const half4*)(K_cache + go);
                 *(threadgroup half4*)(v_smem + idx) = *(device const half4*)(V_cache + go);
             }
@@ -3336,7 +3415,7 @@ kernel void llm_flash_prefill_f16_d64(
     if (trap && trap->tripped != 0u) return;
     threadgroup half k_smem[16 * 64];
     threadgroup half v_smem[16 * 64];
-    llm_flash_prefill_f16_impl<64u, 16u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane);
+    llm_flash_prefill_f16_impl<64u, 16u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane, nullptr, nullptr);
 }
 
 kernel void llm_flash_prefill_f16_d128(
@@ -3350,7 +3429,7 @@ kernel void llm_flash_prefill_f16_d128(
     if (trap && trap->tripped != 0u) return;
     threadgroup half k_smem[16 * 128];
     threadgroup half v_smem[16 * 128];
-    llm_flash_prefill_f16_impl<128u, 16u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane);
+    llm_flash_prefill_f16_impl<128u, 16u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane, nullptr, nullptr);
 }
 
 kernel void llm_flash_prefill_f16_d256(
@@ -3364,7 +3443,52 @@ kernel void llm_flash_prefill_f16_d256(
     if (trap && trap->tripped != 0u) return;
     threadgroup half k_smem[8 * 256];
     threadgroup half v_smem[8 * 256];
-    llm_flash_prefill_f16_impl<256u, 8u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane);
+    llm_flash_prefill_f16_impl<256u, 8u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane, nullptr, nullptr);
+}
+
+kernel void llm_flash_prefill_f16_paged_d64(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const half* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device half* O_out [[buffer(3)]],
+    constant LlmPrefillAttnParams& p [[buffer(4)]],
+    device const uint32_t* phys_pos [[buffer(5)]], device half* q_snap [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup half k_smem[16 * 64];
+    threadgroup half v_smem[16 * 64];
+    llm_flash_prefill_f16_impl<64u, 16u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane, phys_pos, q_snap);
+}
+
+kernel void llm_flash_prefill_f16_paged_d128(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const half* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device half* O_out [[buffer(3)]],
+    constant LlmPrefillAttnParams& p [[buffer(4)]],
+    device const uint32_t* phys_pos [[buffer(5)]], device half* q_snap [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup half k_smem[16 * 128];
+    threadgroup half v_smem[16 * 128];
+    llm_flash_prefill_f16_impl<128u, 16u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane, phys_pos, q_snap);
+}
+
+kernel void llm_flash_prefill_f16_paged_d256(
+    device const ExpertTrapState* trap [[buffer(30)]],
+    device const half* Q [[buffer(0)]], device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]], device half* O_out [[buffer(3)]],
+    constant LlmPrefillAttnParams& p [[buffer(4)]],
+    device const uint32_t* phys_pos [[buffer(5)]], device half* q_snap [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    if (trap && trap->tripped != 0u) return;
+    threadgroup half k_smem[8 * 256];
+    threadgroup half v_smem[8 * 256];
+    llm_flash_prefill_f16_impl<256u, 8u>(Q, K_cache, V_cache, O_out, p, k_smem, v_smem, tg_id, tid, sg_id, lane, phys_pos, q_snap);
 }
 
 // 8F. Batched MoE Router + Softmax + Top-K (Grid: (B, 1, 1), TG: (256, 1, 1))

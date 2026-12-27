@@ -135,6 +135,22 @@
     return Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : '—';
   }
 
+  function kvBadge(status) {
+    const kv = status?.flash_kv;
+    if (kv?.active !== true) return '';
+    const size = bytes => bytes === 0 ? '0 B' : formatBytesGiB(bytes);
+    const encryption = kv.encrypted === true ? ' · AES-256-GCM' : '';
+    return `Flash-KV · GPU ${size(kv.gpu_kv_bytes)} / NVMe ${size(kv.nvme_kv_bytes)}${encryption}`;
+  }
+
+  function kvSettings(mode, quant = 'fp16') {
+    return {
+      kv_mode: mode === 'full' || mode === 'flash_kv' ? mode : 'auto',
+      kv_quant: quant === 'q8_0' ? 'q8_0' : 'fp16',
+      reload_if_loaded: true,
+    };
+  }
+
   function memorySettings(value) {
     const parsed = Number(value);
     const budget = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * GiB) : 0;
@@ -246,6 +262,8 @@
       estimateSlimPreset,
       formatFraction,
       memorySettings,
+      kvBadge,
+      kvSettings,
     };
     return;
   }
@@ -307,6 +325,9 @@
     if (st?.memory_mode === 'budget' && !options.some(([key]) => key === selected)) {
       options.push([selected, formatBytesGiB(st.memory_budget_bytes)]);
     }
+    const kvSelected = st?.kv_mode === 'flash_kv' ? `flash_kv:${st.kv_quant || 'fp16'}` : st?.kv_mode || 'auto';
+    const kvOptions = [['auto', '自动'], ['full', '全驻留'], ['flash_kv:fp16', 'Flash-KV (FP16)'], ['flash_kv:q8_0', 'Flash-KV (Q8)']];
+    const badge = kvBadge(st);
     const cache = info?.expertCache;
     const model = profiles.has(info?.model) ? info.model :
       data?.imported_models?.find(route => profiles.has(route.model))?.model;
@@ -314,21 +335,29 @@
       <select aria-label="内存模式" data-native-memory ${busyAction || st?.busy ? 'disabled' : ''}>
         ${options.map(([key, label]) => `<option value="${escapeHtml(key)}" ${selected === key ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
       </select>
-      ${busyAction === 'memory' ? '<small>应用中…</small>' : cache?.dynamic && cache.hitRateLabel !== '—' ? `<small>命中 ${cache.hitRateLabel}</small>` : ''}
+      <label>KV 缓存
+        <select data-native-kv title="更改策略会重新加载当前模型" ${busyAction || st?.busy ? 'disabled' : ''}>
+          ${kvOptions.map(([key, label]) => `<option value="${key}" ${kvSelected === key ? 'selected' : ''}>${label}</option>`).join('')}
+        </select>
+      </label>
+      ${badge ? `<span>${escapeHtml(badge)}</span>` : ''}
+      ${busyAction === 'memory' || busyAction === 'kv' ? '<small>应用中…</small>' : cache?.dynamic && cache.hitRateLabel !== '—' ? `<small>命中 ${cache.hitRateLabel}</small>` : ''}
       ${accountCard ? slimButtonHtml(model, true) : ''}
     </div>`;
   }
 
   document.addEventListener('change', async event => {
-    const el = event.target.closest('[data-native-memory]');
-    if (!el || busyAction) return;
-    busyAction = 'memory';
-    const settings = memorySettings(el.value);
+    const el = event.target.closest('[data-native-memory], [data-native-kv]');
+    if (!el || busyAction || data?.status?.busy) return;
+    const isKV = el.hasAttribute('data-native-kv');
+    busyAction = isKV ? 'kv' : 'memory';
+    const settings = isKV ? kvSettings(...el.value.split(':')) : memorySettings(el.value);
     rerenderActiveViews();
     try {
       const status = await api('native/autopilot', 'POST', settings);
       acceptStatus({ ...data, running: true, status });
-      toast('内存模式已更新');
+      const confirmed = status?.kv_mode === settings.kv_mode && status?.kv_quant === settings.kv_quant;
+      toast(isKV ? (confirmed ? 'KV 缓存策略已更新' : '引擎未确认 KV 缓存策略') : '内存模式已更新');
     } catch (err) {
       toast(err.message);
       await fetchStatusLite().catch(() => null);

@@ -603,6 +603,7 @@ struct MakoRootView: View {
                         }
                         Spacer()
                     }
+                    NativeKVPolicyRow(store: store, status: st)
                 }
                 .padding(10)
                 .background(MakoPalette.panel)

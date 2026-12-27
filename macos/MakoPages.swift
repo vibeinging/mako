@@ -1206,54 +1206,104 @@ struct AccountsPageView: View {
 
     private func nativeMemoryPolicyRow(_ st: NativeEngineStatusItem?) -> some View {
         let mode = st?.memoryMode ?? "auto"
-        return HStack(spacing: 8) {
-            Text("内存策略")
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
-            Menu {
-                Button("自动（按系统内存决定）") {
-                    Task { await store.setMemoryPolicy(mode: "auto") }
-                }
-                Button("全驻留（最高速度）") {
-                    Task { await store.setMemoryPolicy(mode: "full") }
-                }
-                Divider()
-                ForEach([8, 12, 16, 24, 32], id: \.self) { gib in
-                    Button("动态卸载 · \(gib) GiB 上限") {
-                        Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: Double(gib)) }
-                    }
-                }
-            } label: {
-                let label: String = {
-                    if mode == "full" { return "全驻留" }
-                    if mode == "budget", let b = st?.memoryBudgetBytes, b > 0 {
-                        return "上限 \(MakoFormat.bytes(Double(b)))"
-                    }
-                    return "自动"
-                }()
-                Text(label)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("内存策略")
                     .font(.system(size: 11.5))
-            }
-            .menuStyle(.borderedButton)
-            .controlSize(.small)
-            .disabled(st?.busy == true || store.nativeBusyAction != nil)
-
-            if let ec = st?.expertCache, ec.active == true, let hit = ec.expertHitRate {
-                Text("专家命中 \(MakoFormat.percent(hit))")
-                    .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.secondary)
-            }
-            if let slimModel = store.residentModelID.flatMap({ store.slimProfiles[$0] != nil ? $0 : nil })
-                ?? store.routes.first(where: { store.slimProfiles[$0.model] != nil })?.model {
-                Button(store.slimProfiles[slimModel]?.ready == true ? "已学习习惯 · 生成精简版" : "生成精简版") {
-                    store.activeSheet = .slimMoE(modelID: slimModel)
+                Menu {
+                    Button("自动（按系统内存决定）") {
+                        Task { await store.setMemoryPolicy(mode: "auto") }
+                    }
+                    Button("全驻留（最高速度）") {
+                        Task { await store.setMemoryPolicy(mode: "full") }
+                    }
+                    Divider()
+                    ForEach([8, 12, 16, 24, 32], id: \.self) { gib in
+                        Button("动态卸载 · \(gib) GiB 上限") {
+                            Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: Double(gib)) }
+                        }
+                    }
+                } label: {
+                    let label: String = {
+                        if mode == "full" { return "全驻留" }
+                        if mode == "budget", let b = st?.memoryBudgetBytes, b > 0 {
+                            return "上限 \(MakoFormat.bytes(Double(b)))"
+                        }
+                        return "自动"
+                    }()
+                    Text(label)
+                        .font(.system(size: 11.5))
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
                 .controlSize(.small)
-                .disabled(store.nativeBusyAction != nil)
+                .disabled(st?.busy == true || store.nativeBusyAction != nil)
+
+                if let ec = st?.expertCache, ec.active == true, let hit = ec.expertHitRate {
+                    Text("专家命中 \(MakoFormat.percent(hit))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+                if let slimModel = store.residentModelID.flatMap({ store.slimProfiles[$0] != nil ? $0 : nil })
+                    ?? store.routes.first(where: { store.slimProfiles[$0.model] != nil })?.model {
+                    Button(store.slimProfiles[slimModel]?.ready == true ? "已学习习惯 · 生成精简版" : "生成精简版") {
+                        store.activeSheet = .slimMoE(modelID: slimModel)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.nativeBusyAction != nil)
+                }
+                Spacer()
             }
-            Spacer()
+            NativeKVPolicyRow(store: store, status: st)
         }
+    }
+}
+
+struct NativeKVPolicyRow: View {
+    @ObservedObject var store: MakoStore
+    let status: NativeEngineStatusItem?
+
+    private var selection: String {
+        switch status?.kvMode {
+        case "full": return "全驻留"
+        case "flash_kv": return status?.kvQuant == "q8_0" ? "Flash-KV (Q8)" : "Flash-KV (FP16)"
+        default: return "自动"
+        }
+    }
+
+    private func apply(_ mode: String, _ quant: String = "fp16") {
+        Task { await store.setKvPolicy(kvMode: mode, kvQuant: quant) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("KV 缓存")
+                Menu(selection) {
+                    Button("自动") { apply("auto") }
+                    Button("全驻留") { apply("full") }
+                    Button("Flash-KV (FP16)") { apply("flash_kv") }
+                    Button("Flash-KV (Q8)") { apply("flash_kv", "q8_0") }
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .accessibilityLabel("KV 缓存策略，\(selection)")
+                .help("更改策略会重新加载当前模型")
+                .disabled(status?.busy == true || store.nativeBusyAction != nil)
+                if store.nativeBusyAction == "kv" { ProgressView().controlSize(.mini) }
+            }
+            if let kv = status?.flashKV, kv.active == true {
+                let gpu = MakoFormat.bytes(kv.gpuKVBytes.map { Double($0) })
+                let disk = MakoFormat.bytes(kv.nvmeKVBytes.map { Double($0) })
+                let encryption = kv.encrypted == true ? " · AES-256-GCM" : ""
+                Text("Flash-KV · GPU \(gpu) / NVMe \(disk)\(encryption)")
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundColor(.secondary)
     }
 }
 

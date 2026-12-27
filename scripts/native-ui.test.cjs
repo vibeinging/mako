@@ -440,6 +440,19 @@ test('native memory settings use binary GiB and clear the cap for auto and full'
   });
 });
 
+test('KV settings leave memory policy untouched and badges reflect live telemetry only', () => {
+  for (const [mode, quant] of [['auto', 'fp16'], ['full', 'fp16'], ['flash_kv', 'fp16'], ['flash_kv', 'q8_0']]) {
+    assert.deepEqual(nativeUI.kvSettings(mode, quant), { kv_mode: mode, kv_quant: quant, reload_if_loaded: true });
+  }
+  assert.equal(nativeUI.kvBadge(), '');
+  assert.equal(nativeUI.kvBadge({ kv_mode: 'flash_kv', flash_kv: { active: false, encrypted: true } }), '');
+  const kv = { active: true, gpu_kv_bytes: 89 * 1024 ** 2, nvme_kv_bytes: 0, encrypted: false };
+  assert.equal(nativeUI.kvBadge({ flash_kv: kv }), 'Flash-KV · GPU 89 MiB / NVMe 0 B');
+  kv.encrypted = true;
+  kv.nvme_kv_bytes = 2 * 1024 ** 3;
+  assert.equal(nativeUI.kvBadge({ flash_kv: kv }), 'Flash-KV · GPU 89 MiB / NVMe 2.0 GiB · AES-256-GCM');
+});
+
 test('native controls scope suggestions to the profiled model and keep early access on the card', () => {
   const vm = require('node:vm');
   const fs = require('node:fs');
@@ -461,6 +474,16 @@ test('native controls scope suggestions to the profiled model and keep early acc
   assert.equal(controls.slimButtonHtml(model), '');
   assert.match(controls.memoryControlsHtml(true), /生成精简版/);
   assert.doesNotMatch(controls.memoryControlsHtml(true), /已学习日常习惯/);
+  status.kv_mode = 'flash_kv';
+  status.kv_quant = 'q8_0';
+  status.flash_kv = { active: true, encrypted: true, gpu_kv_bytes: 1024 ** 2, nvme_kv_bytes: 0 };
+  status.busy = true;
+  controls.accept({ running: true, status });
+  const busyCard = controls.sidebarCardHtml();
+  assert.match(busyCard, /data-native-kv[^>]*disabled/);
+  assert.match(busyCard, /value="flash_kv:q8_0" selected/);
+  assert.match(busyCard, /Flash-KV · GPU 1 MiB \/ NVMe 0 B · AES-256-GCM/);
+  status.busy = false;
   status.slim.ready = true;
   controls.accept({ running: true, status });
   assert.match(controls.slimButtonHtml(model), /已学习日常习惯 · 生成精简版/);
@@ -558,4 +581,39 @@ test('external-drive sequential pre-warm UI formats progress, throughput, slow-U
     },
   });
   assert.match(controls.sidebarCardHtml(), /qwen4:35b-a3b-q4_K_M · 外置卷/);
+});
+
+test('KV selector posts a partial policy once while a model reload is pending', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const calls = [];
+  let change, finish;
+  const context = {
+    window: {},
+    document: { addEventListener(type, fn) { if (type === 'change') change = fn; } },
+    api(path, method, body) {
+      calls.push([path, method, { ...body }]);
+      return new Promise(resolve => { finish = resolve; });
+    },
+    toast() {},
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../ui/app/native.js'), 'utf8'), context);
+  const controls = context.window.MakoNative;
+  const status = { loaded_model: 'test', memory_mode: 'budget', memory_budget_bytes: 8 * 1024 ** 3 };
+  controls.accept({ running: true, status });
+  const event = { target: {
+    closest: selector => selector.includes('[data-native-kv]') ? event.target : null,
+    hasAttribute: key => key === 'data-native-kv',
+    value: 'flash_kv:q8_0',
+  } };
+  const pending = change(event);
+  await change(event);
+  assert.deepEqual(calls, [['native/autopilot', 'POST', {
+    kv_mode: 'flash_kv', kv_quant: 'q8_0', reload_if_loaded: true,
+  }]]);
+  assert.match(controls.sidebarCardHtml(), /data-native-kv[^>]*disabled/);
+  finish({ ...status, kv_mode: 'flash_kv', kv_quant: 'q8_0' });
+  await pending;
+  assert.match(controls.sidebarCardHtml(), /value="flash_kv:q8_0" selected/);
+  assert.doesNotMatch(controls.sidebarCardHtml(), /data-native-kv[^>]*disabled/);
 });

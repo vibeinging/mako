@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "md_expert.h"
+#include "md_flash_kv.h"
 #include "md_gguf.h"
 #include "md_tokenizer.h"
 
@@ -194,7 +195,12 @@ struct EngineStatus {
   uint64_t memory_budget_bytes = 0;
   bool enable_expert_profile = true;
   uint32_t idle_unload_sec = 0;
+  std::string kv_mode = "auto";
+  std::string kv_quant = "fp16";
+  uint32_t kv_refresh_interval = 16;
+  bool persist_prefix_disk = true;
   ExpertCacheStats expert_cache;
+  FlashKvStats flash_kv;
   SlimReadiness slim;
   uint64_t model_fingerprint = 0;
 };
@@ -283,6 +289,10 @@ struct ServeConfig {
   uint64_t memory_budget_bytes = 0;
   bool enable_expert_profile = true;
   uint32_t idle_unload_sec = 0;
+  std::string kv_mode = "auto";
+  std::string kv_quant = "fp16";
+  uint32_t kv_refresh_interval = 16;
+  bool persist_prefix_disk = true;
 
   // Test-only hooks (leave empty in production).
   ChatHandler chat_handler;
