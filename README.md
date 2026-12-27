@@ -149,20 +149,21 @@ Or link the built-in agent skill [`skills/mako/SKILL.md`](skills/mako/SKILL.md):
 
 ### A. `Qwen4-35B-A3B-Q4_K_M` (`33.60 GiB`) — Long-Horizon Decode & Prefill vs Ollama
 
-| Workload (`temp=0`, `think=off`) | Output Length | Local Ollama `v0.40.22` | Mako `M=1` | Mako Fused `M=2` MTP (Default) | vs Ollama |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Math Proofs (`D1`) | `1,024 tok` × `N=3` | `50.9 ± 2.0 tok/s` | `45.8 tok/s` | **`56.7 ± 1.9 tok/s`** (`acc=1.93`) | **`+11.4%`** |
-| C++20 Lock-Free Code (`D2`) | `1,024 tok` × `N=3` | `44.2 ± 2.0 tok/s` | `46.9 tok/s` | **`53.1 ± 1.7 tok/s`** (`acc=1.83`) | **`+20.1%`** |
-| Go Streaming Gateway (`D3`) | `1,024 tok` × `N=3` | `50.2 ± 2.6 tok/s` | `46.4 tok/s` | **`56.7 ± 1.6 tok/s`** (`acc=1.94`) | **`+12.9%`** |
-| Python Graph & Tests (`D4`) | `1,024 tok` × `N=3` | `47.2 ± 2.5 tok/s` | `46.3 tok/s` | **`55.3 ± 1.6 tok/s`** (`acc=1.90`) | **`+17.2%`** |
-| PostgreSQL & JSON (`D5`) | `1,024 tok` × `N=3` | `46.0 ± 2.1 tok/s` | `45.8 tok/s` | **`55.7 ± 1.2 tok/s`** (`acc=1.92`) | **`+21.0%`** |
-| Systems Architecture Essay (`D6`) | `1,024 tok` × `N=3` | `43.2 ± 1.8 tok/s` | `44.2 tok/s` | **`52.2 ± 1.5 tok/s`** (`acc=1.79`) | **`+20.8%`** |
-| **6-Domain Macro Average** | `18,432 tok` / engine | **`47.0 tok/s`** | **`45.9 tok/s`** | **`55.0 tok/s`** | **`+17.0%`** |
-| Extended Code (`D2`) / Essay (`D6`) | `2,048 tok` | `44.8` / `41.5 tok/s` | `44.4` / `42.7` | **`52.5` / `49.9 tok/s`** | **`+17.1%` / `+20.1%`** |
-| Sampling (`temp=0.7`, `DFlash2`) | `96 tok` | — | — | `40.4 tok/s` (Leviathan-Chen) | — |
-| Cold `B=256` Prefill (`192` / `1,338` / `6,849` tok) | `N=3` | `376.9` / `474.3` / `397.4 tok/s` | `100.9–103.8` (`B=8`) | **`350.4` / `361.2` / `344.9 tok/s`** | `93.0%` / `76.2%` / `86.8%` |
-| Warm Reload & Default `State+KV` (`temp=0`) | — | — | `887.6 MiB` (old) | Load `440–684 ms` · **`329.7 MiB`** (`-62.9%`) | Lazy `DFlash2` |
+| Workload (`temp=0`, `think=off`) | Output Length | Local Ollama `v0.40.22` | Mako (Default, Lossless) | vs Ollama |
+| --- | ---: | ---: | ---: | ---: |
+| Math Proofs (`D1`) | `1,024 tok` × `N=3` | `50.9 ± 2.0 tok/s` | **`56.7 ± 1.9 tok/s`** (`acc=1.93`) | **`+11.4%`** |
+| C++20 Lock-Free Code (`D2`) | `1,024 tok` × `N=3` | `44.2 ± 2.0 tok/s` | **`53.1 ± 1.7 tok/s`** (`acc=1.83`) | **`+20.1%`** |
+| Go Streaming Gateway (`D3`) | `1,024 tok` × `N=3` | `50.2 ± 2.6 tok/s` | **`56.7 ± 1.6 tok/s`** (`acc=1.94`) | **`+12.9%`** |
+| Python Graph & Tests (`D4`) | `1,024 tok` × `N=3` | `47.2 ± 2.5 tok/s` | **`55.3 ± 1.6 tok/s`** (`acc=1.90`) | **`+17.2%`** |
+| PostgreSQL & JSON (`D5`) | `1,024 tok` × `N=3` | `46.0 ± 2.1 tok/s` | **`55.7 ± 1.2 tok/s`** (`acc=1.92`) | **`+21.0%`** |
+| Systems Architecture Essay (`D6`) | `1,024 tok` × `N=3` | `43.2 ± 1.8 tok/s` | **`52.2 ± 1.5 tok/s`** (`acc=1.79`) | **`+20.8%`** |
+| **6-Domain Macro Average** | `18,432 tok` / engine | **`47.0 tok/s`** | **`55.0 tok/s`** | **`+17.0%`** |
+| Extended Code (`D2`) / Essay (`D6`) | `2,048 tok` | `44.8` / `41.5 tok/s` | **`52.5` / `49.9 tok/s`** | **`+17.1%` / `+20.1%`** |
+| Sampling (`temp=0.7`, `DFlash2`) | `96 tok` | — | `40.4 tok/s` (Leviathan-Chen) | — |
+| Cold `B=256` Prefill (`192` / `1,338` / `6,849` tok) | `N=3` | `376.9` / `474.3` / `397.4 tok/s` | **`350.4` / `361.2` / `344.9 tok/s`** | `93.0%` / `76.2%` / `86.8%` |
+| Warm Reload & Default `State+KV` (`temp=0`) | — | — | Load `440–684 ms` · **`329.7 MiB`** (`-62.9%` vs prior default) | Lazy `DFlash2` |
 
+> **Ablation note**: Default greedy decoding uses the model's built-in fused `M=2 MTP` multi-token prediction (lossless verification); without MTP, the single-step `M=1` baseline averages `45.9 tok/s` across the 6 domains, prior `B=8` prefill measured `100.9–103.8 tok/s`, and pre-lazy `State+KV` was `887.6 MiB` (see linked ablation reports).  
 > Mixed-precision `Qwen4-35B-A3B-Uncensored` (`35.93 GiB`, `Q8_0`/`Q5_K`/`Q4_K`/`BF16`): `22.80 GiB` GPU weights, `0.00 GiB` GPU PLE, `54.4 tok/s` CLI (`46.1–50.0 tok/s` UI).
 
 ### B. Constrained Memory & External SSD: Flash-MoE Exclusive L2 & REAP Pruning (`Qwen4-35B-A3B-Q4_K_M`)
