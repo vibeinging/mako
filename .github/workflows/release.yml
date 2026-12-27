@@ -110,7 +110,7 @@ jobs:
           if [ "${{ steps.signing.outputs.skip_notarize }}" = "true" ]; then
             RELEASE_ARGS+=(--skip-notarize)
           fi
-          bash scripts/release-macos.sh "${RELEASE_ARGS[@]}"
+          bash scripts/release-macos.sh ${RELEASE_ARGS[@]+"${RELEASE_ARGS[@]}"}
           ls -lh dist/
 
       - name: Publish GitHub Release (tag push)
