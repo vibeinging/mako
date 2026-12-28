@@ -784,3 +784,89 @@ func TestChatStageConcurrentIsolationAndCancelCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestChatVisionStageAcrossChunks(t *testing.T) {
+	s := &Server{}
+	track := newChatStageTracker(chatStageSnapshot{LocalEngine: true, Provider: "local"})
+	s.chatStages.Store("vision", track)
+	c := chatCollector{stage: track, sse: true}
+	c.feed([]byte("data: {\"x_mako_stage\":{\"phase\":\"vision_"))
+	c.feed([]byte("encode\"},\"choices\":[]}\r\n\r\n"))
+	w := httptest.NewRecorder()
+	s.chatStageGet(w, httptest.NewRequest("GET", "/api/chat/stage?id=vision", nil))
+	var st chatStageSnapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil || st.Phase != "vision_encode" || !st.LocalEngine || st.Provider != "local" {
+		t.Fatalf("stage: %+v, %v", st, err)
+	}
+	c.feed([]byte("data: {\"x_mako_stage\":{\"phase\":\"prefill\",\"prompt_tokens\":42}}\n"))
+	if next := track.snapshot(); next.Phase != "prefill" || next.PromptTokens != 42 {
+		t.Fatalf("stale stage: %+v", next)
+	}
+}
+
+func TestChatVisionLimits(t *testing.T) {
+	const prefix = `[{"type":"image_url","image_url":{"url":"data:image/png;base64,`
+	const suffix = `"}}]`
+	mid := json.RawMessage(prefix + strings.Repeat("A", (36<<20)-len(prefix)-len(suffix)) + suffix)
+	if !validChatContent(mid) {
+		t.Fatal("expected 36 MiB multimodal content to be accepted")
+	}
+	raw := json.RawMessage(prefix + strings.Repeat("A", (64<<20)-len(prefix)-len(suffix)) + suffix)
+	if !validChatContent(raw) || validChatContent(append(raw, ' ')) {
+		t.Fatal("expected 64 MiB message limit")
+	}
+	for _, tc := range []struct{ size, code int }{{64 << 20, 400}, {(64 << 20) + 1, 413}} {
+		// A valid empty object reaches conversation validation only within the limit.
+		r := httptest.NewRequest("POST", "/api/chat", strings.NewReader("{}"+strings.Repeat(" ", tc.size-2)))
+		w := httptest.NewRecorder()
+		(&Server{}).chatSend(w, r)
+		if w.Code != tc.code || (tc.code == 400 && !strings.Contains(w.Body.String(), "请指定会话")) {
+			t.Fatalf("size %d: %d", tc.size, w.Code)
+		}
+	}
+}
+
+func TestChatVisionStageWhileStreaming(t *testing.T) {
+	const chunk = "data: {\"x_mako_stage\":{\"phase\":\"vision_encode\"},\"choices\":[]}\n\n"
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, chunk)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer up.Close()
+	s, ts, chats, alias := chatServer(t, up.URL, "openai")
+	defer close(release)
+	conv, err := chats.CreateChat(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]}]}`, conv.ID, alias)
+	req, err := http.NewRequestWithContext(ctx, "POST", ts.URL+"/api/chat", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set("X-Mako-Request-Id", "vision-stream")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, len(chunk))
+	if _, err = io.ReadFull(resp.Body, buf); err != nil || string(buf) != chunk {
+		t.Fatalf("stage chunk not relayed: %v", err)
+	}
+	poll := apiRequest(t, ts, "GET", "/api/chat/stage?id=vision-stream", s.Token, "")
+	defer poll.Body.Close()
+	var snap chatStageSnapshot
+	if err = json.NewDecoder(poll.Body).Decode(&snap); err != nil || snap.Phase != "vision_encode" {
+		t.Fatalf("live phase %q, error %v", snap.Phase, err)
+	}
+}

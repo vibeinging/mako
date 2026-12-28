@@ -412,6 +412,19 @@ kernel void q4e_embed_hc_init_q4k(
     res_hc[3u * hidden + tid] = v;
 }
 
+kernel void q4e_vis_override_hc_mb(
+    device const float* vis_emb [[buffer(0)]],
+    device const int32_t* slot_map [[buffer(1)]],
+    device float* res_hc [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const int slot = slot_map[gid.y];
+    if (slot < 0) return;
+    const float v = vis_emb[uint(slot) * 2048u + gid.x];
+    for (uint stream = 0; stream < 4u; ++stream)
+        res_hc[(gid.y * 4u + stream) * 2048u + gid.x] = v;
+}
+
 kernel void q4e_embed_hc_init_mb(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const uint8_t* W         [[buffer(0)]],
@@ -1092,6 +1105,11 @@ kernel void q4e_gdn_step_norm(
 //    6A. Extract Q from interleaved [Q(256), gate(256)], Q/K RMSNorm, IMRoPE, write FP16 KV Cache
 //        Grid: (16 + 2 = 18, 1, 1), TG: (32, 1, 1)
 // ----------------------------------------------------------------------------
+// 32 rotary pairs interleaved across time, height and width (11, 11, 10).
+inline float q4e_imrope_theta(uint lane, int4 p3, float freq_base) {
+    return float(p3[lane % 3u]) * pow(freq_base, -2.0f * float(lane) / 64.0f);
+}
+
 kernel void q4e_attn_qknorm_rope_kv(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float* Qfull    [[buffer(0)]], // [16, 512] interleaved [Q(256) | gate(256)]
@@ -1103,6 +1121,7 @@ kernel void q4e_attn_qknorm_rope_kv(
     device half*        K_cache  [[buffer(6)]], // [2, max_seq, 256] FP16
     device half*        V_cache  [[buffer(7)]], // [2, max_seq, 256] FP16
     constant Q4eRopeParams& p    [[buffer(8)]],
+    device const int4* pos_3d [[buffer(9)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
@@ -1122,7 +1141,8 @@ kernel void q4e_attn_qknorm_rope_kv(
         if (lane < half_r) {
             float v0 = qsrc[lane]          * inv * q_norm_w[lane];
             float v1 = qsrc[lane + half_r] * inv * q_norm_w[lane + half_r];
-            float theta = float(p.pos) * pow(p.freq_base, -2.0f * float(lane) / float(R));
+            const int4 p3 = pos_3d ? pos_3d[p.pos] : int4(int(p.pos));
+            float theta = q4e_imrope_theta(lane, p3, p.freq_base);
             float c = cos(theta), s = sin(theta);
             qdst[lane]          = half(v0 * c - v1 * s);
             qdst[lane + half_r] = half(v0 * s + v1 * c);
@@ -1147,7 +1167,8 @@ kernel void q4e_attn_qknorm_rope_kv(
         if (lane < half_r) {
             float v0 = ksrc[lane]          * inv * k_norm_w[lane];
             float v1 = ksrc[lane + half_r] * inv * k_norm_w[lane + half_r];
-            float theta = float(p.pos) * pow(p.freq_base, -2.0f * float(lane) / float(R));
+            const int4 p3 = pos_3d ? pos_3d[p.pos] : int4(int(p.pos));
+            float theta = q4e_imrope_theta(lane, p3, p.freq_base);
             float c = cos(theta), s = sin(theta);
             kc[lane]          = half(v0 * c - v1 * s);
             kc[lane + half_r] = half(v0 * s + v1 * c);
@@ -1982,7 +2003,9 @@ kernel void q4e_mtp_prep(
     device float*         eh_in    [[buffer(4)]], // [4, 4096]
     constant uint32_t&    token_id [[buffer(5)]],
     constant float&       eps      [[buffer(6)]],
-    constant uint32_t&    emb_fmt  [[buffer(7)]],
+    constant uint32_t&    emb_fmt  [[buffer(9)]],
+    device const float* vis_emb [[buffer(7)]],
+    device const int32_t* vis_slot_map [[buffer(8)]],
     uint tid   [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
@@ -1992,9 +2015,11 @@ kernel void q4e_mtp_prep(
     threadgroup float sg_h[8];
 
     // 1. Dequantize token_embd[token_id] -> e_buf[2048] + compute e RMS
+    const int slot = (vis_emb && vis_slot_map) ? vis_slot_map[0] : -1;
     float sse = 0.0f;
     for (uint32_t d = tid; d < 2048u; d += 256u) {
-        float v = q4e_embed_elem(tok_embd, emb_fmt, token_id, 2048u, d);
+        float v = slot >= 0 ? vis_emb[uint(slot) * 2048u + d]
+                            : q4e_embed_elem(tok_embd, emb_fmt, token_id, 2048u, d);
         e_buf[d] = v;
         sse = fma(v, v, sse);
     }
@@ -2041,7 +2066,9 @@ kernel void q4e_mtp_prep_mb(
     device float*          eh_in        [[buffer(4)]], // [M_mtp, 4, 4096]
     device const uint32_t* next_tok_ids [[buffer(5)]], // [M_mtp]
     constant float&        eps          [[buffer(6)]],
-    constant uint32_t&     emb_fmt      [[buffer(7)]],
+    constant uint32_t&     emb_fmt      [[buffer(9)]],
+    device const float* vis_emb [[buffer(7)]],
+    device const int32_t* vis_slot_map [[buffer(8)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint tid    [[thread_index_in_threadgroup]],
     uint sg_id  [[simdgroup_index_in_threadgroup]],
@@ -2056,9 +2083,11 @@ kernel void q4e_mtp_prep_mb(
     device const float* h_m = h_trunk + uint64_t(m) * 8192u;
     device float* eh_m = eh_in + uint64_t(m) * 16384u;
 
+    const int slot = (vis_emb && vis_slot_map) ? vis_slot_map[m] : -1;
     float sse = 0.0f;
     for (uint32_t d = tid; d < 2048u; d += 256u) {
-        float v = q4e_embed_elem(tok_embd, emb_fmt, token_id, 2048u, d);
+        float v = slot >= 0 ? vis_emb[uint(slot) * 2048u + d]
+                            : q4e_embed_elem(tok_embd, emb_fmt, token_id, 2048u, d);
         e_buf[d] = v;
         sse = fma(v, v, sse);
     }
@@ -8006,6 +8035,7 @@ kernel void q4e_idx_k_store_pool(
     device half*          idx_k_raw  [[buffer(2)]], // [max_seq, 128]
     device half*          idx_k_pool [[buffer(3)]], // [max_seq / 4, 128]
     constant Q4eIdxParams& p         [[buffer(4)]],
+    device const int4* pos_3d [[buffer(5)]],
     uint d     [[thread_index_in_threadgroup]], // 0..127
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
@@ -8043,7 +8073,8 @@ kernel void q4e_idx_k_store_pool(
     if (d < 32u) {
         float r0 = tmp[d];
         float r1 = tmp[d + 32u];
-        float theta = float(base_pos) * pow(p.freq_base, -2.0f * float(d) / 64.0f);
+        const int4 p3 = pos_3d ? pos_3d[base_pos] : int4(int(base_pos));
+        float theta = q4e_imrope_theta(d, p3, p.freq_base);
         float c = cos(theta), s = sin(theta);
         dst[d]       = half(r0 * c - r1 * s);
         dst[d + 32u] = half(r0 * s + r1 * c);
@@ -8060,6 +8091,7 @@ kernel void q4e_idx_q_norm_rope(
     device const float*    q_norm_w [[buffer(1)]], // [128]
     device float*          q_rot    [[buffer(2)]], // [4, 128]
     constant Q4eIdxParams& p        [[buffer(3)]],
+    device const int4* pos_3d [[buffer(4)]],
     uint h     [[threadgroup_position_in_grid]], // 0..3
     uint d     [[thread_index_in_threadgroup]],  // 0..127
     uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -8086,7 +8118,8 @@ kernel void q4e_idx_q_norm_rope(
     if (d < 32u) {
         float r0 = tmp[d];
         float r1 = tmp[d + 32u];
-        float theta = float(p.pos) * pow(p.freq_base, -2.0f * float(d) / 64.0f);
+        const int4 p3 = pos_3d ? pos_3d[p.pos] : int4(int(p.pos));
+        float theta = q4e_imrope_theta(d, p3, p.freq_base);
         float c = cos(theta), s = sin(theta);
         dst[d]       = r0 * c - r1 * s;
         dst[d + 32u] = r0 * s + r1 * c;
@@ -8501,6 +8534,7 @@ kernel void q4e_attn_qknorm_rope_kv_mb(
     device half*           K_cache  [[buffer(6)]], // [2, max_seq, 256] FP16
     device half*           V_cache  [[buffer(7)]], // [2, max_seq, 256] FP16
     constant Q4eRopeParams& p       [[buffer(8)]], // p.pos = start_pos
+    device const int4* pos_3d [[buffer(9)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint  lane  [[thread_index_in_simdgroup]]
 ) {
@@ -8522,7 +8556,8 @@ kernel void q4e_attn_qknorm_rope_kv_mb(
         if (lane < half_r) {
             float v0 = qsrc[lane]          * inv * q_norm_w[lane];
             float v1 = qsrc[lane + half_r] * inv * q_norm_w[lane + half_r];
-            float theta = float(cur_pos) * pow(p.freq_base, -2.0f * float(lane) / float(R));
+            const int4 p3 = pos_3d ? pos_3d[cur_pos] : int4(int(cur_pos));
+            float theta = q4e_imrope_theta(lane, p3, p.freq_base);
             float c = cos(theta), s = sin(theta);
             qdst[lane]          = half(v0 * c - v1 * s);
             qdst[lane + half_r] = half(v0 * s + v1 * c);
@@ -8547,7 +8582,8 @@ kernel void q4e_attn_qknorm_rope_kv_mb(
         if (lane < half_r) {
             float v0 = ksrc[lane]          * inv * k_norm_w[lane];
             float v1 = ksrc[lane + half_r] * inv * k_norm_w[lane + half_r];
-            float theta = float(cur_pos) * pow(p.freq_base, -2.0f * float(lane) / float(R));
+            const int4 p3 = pos_3d ? pos_3d[cur_pos] : int4(int(cur_pos));
+            float theta = q4e_imrope_theta(lane, p3, p.freq_base);
             float c = cos(theta), s = sin(theta);
             kc[lane]          = half(v0 * c - v1 * s);
             kc[lane + half_r] = half(v0 * s + v1 * c);
@@ -8598,6 +8634,7 @@ kernel void q4e_idx_k_pool_mb(
     device const half*       idx_k_raw  [[buffer(1)]], // [max_seq, 128]
     device half*             idx_k_pool [[buffer(2)]], // [max_seq / 4, 128]
     constant Q4eIdxMbParams& p          [[buffer(3)]],
+    device const int4* pos_3d [[buffer(4)]],
     uint tgid  [[threadgroup_position_in_grid]],
     uint d     [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -8631,7 +8668,8 @@ kernel void q4e_idx_k_pool_mb(
     if (d < 32u) {
         float r0 = tmp[d];
         float r1 = tmp[d + 32u];
-        float theta = float(base_pos) * pow(p.freq_base, -2.0f * float(d) / 64.0f);
+        const int4 p3 = pos_3d ? pos_3d[base_pos] : int4(int(base_pos));
+        float theta = q4e_imrope_theta(d, p3, p.freq_base);
         float c = cos(theta), s = sin(theta);
         dst[d]       = half(r0 * c - r1 * s);
         dst[d + 32u] = half(r0 * s + r1 * c);
@@ -8721,6 +8759,7 @@ kernel void q4e_idx_q_norm_rope_mb(
     device const float*      q_norm_w [[buffer(1)]], // [128]
     device float*            q_rot    [[buffer(2)]], // [sub_B, 4, 128]
     constant Q4eIdxMbParams& p        [[buffer(3)]],
+    device const int4* pos_3d [[buffer(4)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint  d     [[thread_index_in_threadgroup]],
     uint  sg_id [[simdgroup_index_in_threadgroup]],
@@ -8752,7 +8791,8 @@ kernel void q4e_idx_q_norm_rope_mb(
     if (d < 32u) {
         float r0 = tmp[d];
         float r1 = tmp[d + 32u];
-        float theta = float(cur_pos) * pow(p.freq_base, -2.0f * float(d) / 64.0f);
+        const int4 p3 = pos_3d ? pos_3d[cur_pos] : int4(int(cur_pos));
+        float theta = q4e_imrope_theta(d, p3, p.freq_base);
         float c = cos(theta), s = sin(theta);
         dst[d]       = r0 * c - r1 * s;
         dst[d + 32u] = r0 * s + r1 * c;

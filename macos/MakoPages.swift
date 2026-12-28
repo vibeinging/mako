@@ -783,6 +783,9 @@ struct ModelsPageView: View {
                         Text(route.name.isEmpty ? route.model : route.name)
                             .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
+                        if nativeInfo?.vision == true {
+                            MakoTag(text: "视觉", tone: .neutral)
+                        }
                         if isBertEmbedding {
                             MakoTag(text: "向量 · bert", tone: .info)
                         }
@@ -963,6 +966,9 @@ struct NativeEnginePageView: View {
                         MakoTag(text: "不支持生成 · \(arch.isEmpty ? "unknown" : arch)", tone: .neutral)
                     }
 
+                    if model.vision == true {
+                        MakoTag(text: "视觉", tone: .neutral)
+                    }
                     MakoTag(text: sizeText)
 
                     if model.externalVolume == true {

@@ -715,3 +715,110 @@ test('Soft-MoE loading uses layer progress even after byte warmup and while relo
     }
   }
 });
+
+test('vision badges distinguish model support, readiness and loaded state', async () => {
+  assert.equal(nativeUI.visionBadge({ vision: true }), '视觉');
+  assert.equal(nativeUI.visionBadge({ vision: false }), '');
+  const { controls } = nativeTestControls(async () => ({
+    account_id: 'local', models: [{ id: 'vl', vision: true }, { id: 'text' }],
+  }));
+  const data = {
+    running: true, account_id: 'local', imported_models: [{ model: 'vl' }, { model: 'text' }],
+    status: { loaded_model: 'vl', vision_capable: true },
+  };
+  controls.accept(data);
+  await Promise.resolve();
+  controls.accept({ ...data, models: [] });
+  assert.match(controls.chatPillHtml(), /视觉就绪/);
+  assert.match(controls.slimButtonHtml('vl'), />视觉</);
+  assert.equal(controls.slimButtonHtml('text'), '');
+  assert.equal(controls.routeVision({ account_id: 'local', model: 'text' }), false);
+  assert.equal(controls.routeVision({ account_id: 'other', model: 'text' }), undefined);
+  assert.equal(controls.routeVision({ account_id: 'local', model: 'unknown' }), undefined);
+  controls.accept({ ...data, status: { ...data.status, vision_loaded: true } });
+  assert.match(controls.sidebarCardHtml(), /视觉已加载/);
+  assert.equal(formatWaitingStage('vision_encode', 0, 500), '正在解析图片…');
+  const card = describeWaitingStage('vision_encode', 0, 5000, { coldLoad: true });
+  assert.equal(card.title, '正在解析图片…');
+  assert.match(card.detail, /Metal 视觉编码器/);
+  assert.match(card.hint, /缓存/);
+  assert.equal(card.steps[2].label, '解析图片');
+});
+
+function chatImageFixture(postMessage) {
+  const listeners = {};
+  const attachments = {};
+  const notices = [];
+  const input = { focus() { this.focused = true; } };
+  const window = { MakoEmbed: {}, MakoNative: { routeVision: route => route?.vision } };
+  if (postMessage) window.webkit = { messageHandlers: { native: { postMessage } } };
+  const context = {
+    window, document: { addEventListener(name, fn) { listeners[name] = fn; }, querySelector() { return null; } },
+    $: id => ({ 'chat-attachments': attachments, 'chat-input': input })[id],
+    routes: () => [{ alias: '', vision: false }, { alias: 'local', vision: true }],
+    activeRoutes: () => [{ alias: 'local' }], account: () => ({ protocol: 'openai' }),
+    toast: text => notices.push(text), h: value => value, icon: () => '',
+    TextEncoder, queueMicrotask() {},
+    URL: { createObjectURL: () => 'blob:local', revokeObjectURL() {} },
+    Image: class { width = 10; height = 10; set src(value) { this.onload(); } },
+    FileReader: class { readAsDataURL(file) { this.result = file.data; this.onload(); } },
+  };
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(require.resolve('../ui/app/chat.js'), 'utf8'), context);
+  window.MakoChat.isMounted = () => true;
+  return { window, input, attachments, notices, paste: listeners.paste, keydown: listeners.keydown };
+}
+
+test('MakoEmbed.addImages filters unsafe and oversized URLs, focuses input and caps at four', () => {
+  const { window, input, attachments } = chatImageFixture();
+  const url = 'data:image/png;base64,AAAA';
+  window.MakoEmbed.addImages(['file:///image', url + '"', url + 'A'.repeat(28 * 1024 * 1024)]);
+  assert.equal(attachments.innerHTML, undefined);
+  window.MakoEmbed.addImages([url, url, url, url, url]);
+  assert.equal(attachments.hidden, false);
+  assert.equal(input.focused, true);
+  assert.equal(attachments.innerHTML.match(/<img /g).length, 4);
+  assert.match(attachments.innerHTML, /仅支持文本/);
+});
+
+test('global paste prefers Finder originals, falls back to screenshot once and respects other inputs', async () => {
+  const calls = [];
+  const original = 'data:image/png;base64,AQID';
+  const thumbnail = 'data:image/png;base64,AAAA';
+  const { window, paste, attachments } = chatImageFixture(async message => {
+    calls.push(message);
+    return { images: calls.length === 2 ? [] : [original] };
+  });
+  const event = {
+    target: {}, preventDefault() { this.prevented = true; },
+    clipboardData: { items: [{ type: 'image/png', getAsFile: () => ({ type: 'image/png', size: 3, data: thumbnail }) }] },
+  };
+  await paste(event);
+  assert.ok(event.prevented);
+  assert.equal(calls[0].action, 'read-pasteboard-images');
+  assert.equal(calls[0].only_file_urls, true);
+  assert.ok(attachments.innerHTML.includes(original));
+  assert.ok(!attachments.innerHTML.includes(thumbnail));
+  await paste(event);
+  assert.equal(attachments.innerHTML.match(/<img /g).length, 2);
+  assert.ok(attachments.innerHTML.includes(thumbnail));
+  await paste({ target: {}, clipboardData: { items: [] } });
+  assert.equal(calls[2].only_file_urls, false);
+  assert.equal(attachments.innerHTML.match(/<img /g).length, 3);
+  await paste({ ...event, target: { id: 'chat-search', closest: () => true } });
+  await paste({ ...event, target: { isContentEditable: true } });
+  await paste({ ...event, target: { id: 'chat-rename-input' } });
+  window.MakoChat.isMounted = () => false;
+  await paste(event);
+  assert.equal(calls.length, 3);
+});
+
+test('combined image content over 32 MiB keeps the draft and warns before sending', () => {
+  const { window, attachments, notices, keydown } = chatImageFixture();
+  window.MakoChat.startWithModel('local');
+  const url = 'data:image/png;base64,' + 'A'.repeat(16 * 1024 * 1024);
+  window.MakoEmbed.addImages([url, url]);
+  const before = attachments.innerHTML;
+  keydown({ target: { id: 'chat-input' }, key: 'Enter', preventDefault() {} });
+  assert.match(notices.at(-1), /32 MiB/);
+  assert.equal(attachments.innerHTML, before);
+});

@@ -247,21 +247,21 @@ struct MakoRootView: View {
             .background(MakoPalette.canvas)
         }
         .ignoresSafeArea(.container, edges: .top)
-        .onDrop(of: [.fileURL], isTargeted: $isDroppingFiles) { providers in
-            guard store.section != .chat else { return false }
+        .onDrop(of: [.fileURL, .image], isTargeted: $isDroppingFiles) { providers in
+            guard store.section == .chat || providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return false }
             handleDroppedProviders(providers)
             return true
         }
         .overlay {
-            if isDroppingFiles && store.section != .chat {
+            if isDroppingFiles {
                 ZStack {
                     Color.black.opacity(0.24)
                     VStack(spacing: 10) {
                         Image(systemName: "arrow.down.doc")
                             .font(.system(size: 28, weight: .medium))
-                        Text("松开以零拷贝导入本地 .gguf 模型")
+                        Text(store.section == .chat ? "松开以添加图片，或导入 .gguf 模型" : "松开以零拷贝导入本地 .gguf 模型")
                             .font(.system(size: 14.5, weight: .semibold))
-                        Text("不复制大文件，直接注册所在目录并加入模型库")
+                        Text(store.section == .chat ? "图片最多 4 张（每张 ≤ 20 MiB）；.gguf 模型将直接零拷贝注册" : "不复制大文件，直接注册所在目录并加入模型库")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                     }
@@ -394,7 +394,7 @@ struct MakoRootView: View {
                 }
                 serviceStatusCard
                 HStack {
-                    Text("Mako v\(store.appState?.version ?? "0.9.0")")
+                    Text("Mako v\(store.appState?.version ?? "1.0.0")")
                     Spacer()
                     Text("LOCAL ONLY")
                         .font(.system(size: 9.5, design: .monospaced))
@@ -596,6 +596,9 @@ struct MakoRootView: View {
                         }
                         Spacer()
                     }
+                    if st.visionCapable == true {
+                        MakoTag(text: st.visionLoaded == true ? "视觉已加载" : "视觉就绪", tone: .neutral)
+                    }
                     NativeSoftMoEBadge(status: st)
                     NativeKVPolicyRow(store: store, status: st)
                 }
@@ -696,16 +699,45 @@ struct MakoRootView: View {
     }
 
     private func handleDroppedProviders(_ providers: [NSItemProvider]) {
+        let chat = store.section == .chat
         Task {
-            var urls: [URL] = []
-            for p in providers where p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                if let url = await loadDroppedURL(p) {
-                    urls.append(url)
+            var models: [URL] = []
+            var images: [String] = []
+            var skipped = false
+            for provider in providers {
+                var file: URL?
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    file = await loadDroppedURL(provider)
                 }
+                if let file, !chat || file.pathExtension.lowercased() == "gguf" {
+                    models.append(file)
+                    continue
+                }
+                guard chat, images.count < ChatImageAttachment.maxCount else {
+                    skipped = true
+                    continue
+                }
+                let image: String?
+                if let file {
+                    image = await Task.detached(priority: .userInitiated) {
+                        ChatImageAttachment.fromFile(file)
+                    }.value
+                } else if let identifier = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) {
+                    image = await withCheckedContinuation { continuation in
+                        provider.loadDataRepresentation(forTypeIdentifier: identifier) { bytes, _ in
+                            continuation.resume(returning: bytes.flatMap(ChatImageAttachment.dataURL))
+                        }
+                    }
+                } else {
+                    image = nil
+                }
+                if let image { images.append(image) } else { skipped = true }
             }
-            if !urls.isEmpty {
-                await store.importDroppedGGUFFiles(urls)
+            if chat && store.section == .chat {
+                store.chatController.attachImageDataURLs(images)
+                if skipped { store.showToast("部分文件未添加，请选择最多 4 张、每张不超过 20 MiB 的图片") }
             }
+            if !models.isEmpty { await store.importDroppedGGUFFiles(models) }
         }
     }
 
@@ -790,7 +822,7 @@ struct MenuBarPopoverView: View {
                         .frame(width: 7, height: 7)
                     Text("Mako")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("v\(store.appState?.version ?? "0.9.0")")
+                    Text("v\(store.appState?.version ?? "1.0.0")")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -923,6 +955,9 @@ struct MenuBarPopoverView: View {
                         }
                         HStack(spacing: 8) {
                             NativeResidentMenu(store: store, status: st)
+                            if st.visionCapable == true {
+                                MakoTag(text: st.visionLoaded == true ? "视觉已加载" : "视觉就绪", tone: .neutral)
+                            }
                             NativeSoftMoEBadge(status: st)
                         }
                         if let tps = st.lastStats?.decodeTPS, tps > 0 {

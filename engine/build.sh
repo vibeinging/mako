@@ -102,10 +102,21 @@ clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
   "$ROOT/engine/src/md_llm.mm" \
   "$ROOT/engine/src/md_dflash2.mm" \
   "$ROOT/engine/src/md_qwen4.mm" \
+  "$ROOT/engine/src/md_vision.mm" \
   "$ROOT/engine/src/md_serve.mm" \
   "$ROOT/engine/src/md_serve_main.cpp" \
   -framework Metal -framework Foundation -framework Security \
+  -framework CoreGraphics -framework ImageIO -framework Accelerate \
   -o "$ROOT/build/engine/md_serve"
+
+clang++ -std=c++20 -O3 -arch arm64 -march=armv8-a+crypto \
+  -fobjc-arc -Wall -Wextra \
+  -I"$ROOT/engine/include" \
+  "$ROOT/engine/src/md_gguf.cpp" \
+  "$ROOT/engine/src/md_vision.mm" \
+  "$ROOT/engine/src/md_vision_test.cpp" \
+  -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO -framework Accelerate \
+  -o "$ROOT/build/engine/md_vision_test"
 
 clang++ -std=c++20 -O3 -arch arm64 \
   -fobjc-arc -Wall -Wextra \
@@ -116,4 +127,4 @@ clang++ -std=c++20 -O3 -arch arm64 \
   -framework Foundation \
   -o "$ROOT/build/engine/md_serve_test"
 
-echo "Built: $ROOT/build/engine/{md_bench,md_inspect,md_flash_kv_test,md_run,md_llm_test,md_dflash2_test,md_prune,md_expert_test,md_qwen4_run,md_serve,md_serve_test}"
+echo "Built: $ROOT/build/engine/{md_bench,md_inspect,md_flash_kv_test,md_run,md_llm_test,md_dflash2_test,md_prune,md_expert_test,md_qwen4_run,md_serve,md_vision_test,md_serve_test}"

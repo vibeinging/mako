@@ -160,6 +160,10 @@ func (o nativeMemoryOptions) validMemory() bool {
 
 // NativeEngineStatus mirrors GET /health & GET /v1/engine/status from md_serve.
 type NativeEngineStatus struct {
+	VisionCapable     bool                    `json:"vision_capable,omitempty"`
+	VisionLoaded      bool                    `json:"vision_loaded,omitempty"`
+	VisionGPUBytes    uint64                  `json:"vision_gpu_bytes,omitempty"`
+	MmprojName        string                  `json:"mmproj_name,omitempty"`
 	KVMode            string                  `json:"kv_mode"`
 	KVQuant           string                  `json:"kv_quant"`
 	KVRefreshInterval uint32                  `json:"kv_refresh_interval"`
@@ -199,6 +203,7 @@ type NativeEngineStatus struct {
 
 // NativeModelInfo mirrors entries returned by md_serve GET /v1/models.
 type NativeModelInfo struct {
+	Vision         bool   `json:"vision,omitempty"`
 	ID             string `json:"id"`
 	Object         string `json:"object,omitempty"`
 	OwnedBy        string `json:"owned_by,omitempty"`

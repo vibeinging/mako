@@ -1285,6 +1285,79 @@ static bool has_gguf_extension(const std::filesystem::path& p) {
   return ext == ".gguf";
 }
 
+bool is_mmproj_gguf(const GgufFile& g) {
+  return g.get_string("general.type") == "mmproj" ||
+         (g.get_string("general.architecture") == "clip" && g.get_bool("clip.has_vision_encoder"));
+}
+
+std::string resolve_mmproj_path(const std::string& model_or_path,
+                                const std::string& primary_blob_path,
+                                uint32_t expected_proj_dim) {
+  namespace fs = std::filesystem;
+  std::string err;
+  auto compatible = [&](const fs::path& path, GgufFile& g) {
+    std::error_code ec;
+    return fs::is_regular_file(path, ec) && g.open(path.string(), err) && is_mmproj_gguf(g) &&
+           (!expected_proj_dim || g.get_u64("clip.vision.projection_dim") == expected_proj_dim);
+  };
+  if (const char* path = std::getenv("MAKO_MMPROJ_PATH"); path && *path) {
+    GgufFile g;
+    if (compatible(path, g)) return path;
+  }
+  std::vector<std::string> blobs;
+  if (resolve_ollama_model_blobs(model_or_path, blobs, err)) {
+    for (size_t i = 1; i < blobs.size(); ++i) {
+      GgufFile g;
+      if (compatible(blobs[i], g)) return blobs[i];
+    }
+  }
+  if (primary_blob_path.empty()) return {};
+
+  // Count each shared name component once, regardless of separators or case.
+  auto components = [](const std::string& name) {
+    std::unordered_set<std::string> words;
+    std::string word;
+    for (unsigned char c : name) {
+      if (std::isalnum(c) || c >= 128) word.push_back(static_cast<char>(std::tolower(c)));
+      else if (!word.empty()) {
+        words.insert(word);
+        word.clear();
+      }
+    }
+    if (!word.empty()) words.insert(word);
+    return words;
+  };
+  const fs::path primary(primary_blob_path);
+  const auto dir = primary.has_parent_path() ? primary.parent_path() : fs::path(".");
+  std::vector<std::pair<std::string, std::string>> matches;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto& path = it->path();
+    if (!has_gguf_extension(path) || path.filename().string().starts_with('.') ||
+        path.filename() == primary.filename()) continue;
+    GgufFile g;
+    if (compatible(path, g)) matches.emplace_back(path.string(), g.get_string("general.name"));
+  }
+  if (matches.empty()) return {};
+  if (matches.size() == 1) return matches.front().first;
+  GgufFile model;
+  std::string name = primary.stem().string();
+  if (model.open(primary_blob_path, err)) name += " " + model.get_string("general.name");
+  const auto words = components(name);
+  std::string best;
+  size_t best_score = 0;
+  for (const auto& [path, label] : matches) {
+    size_t score = 0;
+    for (const auto& word : components(label + " " + fs::path(path).stem().string()))
+      if (words.contains(word)) score += word.size();
+    if (best.empty() || score > best_score || (score == best_score && path < best)) {
+      best = path;
+      best_score = score;
+    }
+  }
+  return best;
+}
+
 namespace {
 constexpr size_t split_suffix_length = sizeof("-00001-of-00002.gguf") - 1;
 bool split_suffix(const std::string& path, unsigned& index, unsigned& count) {
@@ -1359,7 +1432,7 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
       if (stat(shard.c_str(), &st) || !S_ISREG(st.st_mode) || uint64_t(st.st_size) > UINT64_MAX - total) return;
       total += st.st_size;
     }
-    if (!g.open(blob_path, err)) return;
+    if (!g.open(blob_path, err) || is_mmproj_gguf(g)) return;
 
     LocalModelInfo info;
     info.id = id;
@@ -1371,6 +1444,13 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
     info.source = source;
     info.size_bytes = total;
     info.supported = is_supported_arch(info.arch);
+    if (info.supported && info.arch == "qwen4exp") {
+      const auto emb = uint32_t(g.get_u64(info.arch + ".embedding_length"));
+      if (emb == 2048u) {
+        info.mmproj_path = resolve_mmproj_path(id, blob_path, emb);
+        info.vision = !info.mmproj_path.empty();
+      }
+    }
     info.external_volume = is_external_volume_path(blob_path);
 
     seen_ids.insert(id);
@@ -1490,3 +1570,69 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
 }
 
 }  // namespace mdock
+
+#ifdef MD_GGUF_MMPROJ_TEST
+#include <cassert>
+#include <fstream>
+
+int main() {
+  namespace fs = std::filesystem;
+  using namespace mdock;
+  char tmp[] = "/tmp/mako-v10-s2-gguf-XXXXXX";
+  if (!mkdtemp(tmp)) return 1;
+  const fs::path root(tmp), models = root / "models", blobs = root / "blobs";
+  fs::create_directories(models);
+  fs::create_directories(blobs);
+  setenv("HOME", tmp, 1);
+  setenv("MAKO_DATA_DIR", tmp, 1);
+  setenv("MAKO_MODELS_DIR", models.c_str(), 1);
+  setenv("OLLAMA_MODELS", tmp, 1);
+  setenv("OLLAMA_HOST", "127.0.0.1:1", 1);
+  unsetenv("MAKO_MMPROJ_PATH");
+
+  // Header-only GGUF v3 with no tensors.
+  auto write = [](const fs::path& path, std::string name, std::string arch, uint32_t dim) {
+    std::ofstream file(path, std::ios::binary);
+    auto number = [&](auto v) { file.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    auto str = [&](const std::string& s) { number(uint64_t(s.size())); file << s; };
+    file << "GGUF";
+    number(3u);
+    number(uint64_t(0));
+    number(uint64_t(arch == "clip" ? 4 : 3));
+    str("general.name"); number(8u); str(name);
+    str(arch == "mmproj" ? "general.type" : "general.architecture"); number(8u); str(arch);
+    if (arch == "clip") {
+      str("clip.has_vision_encoder"); number(7u); number(uint8_t(1));
+    }
+    str(arch == "qwen4exp" ? "qwen4exp.embedding_length" : "clip.vision.projection_dim");
+    number(4u); number(dim);
+    while (file.tellp() % 32) file.put(0);
+    assert(file.good());
+  };
+  const auto model = models / "base.gguf", good = models / "z.GGUF", other = models / "a.gguf";
+  const auto wrong = models / "wrong.gguf";
+  write(model, "Alpha 35B", "qwen4exp", 2048);
+  write(wrong, "Alpha", "clip", 4096);
+  write(models / ".hidden.gguf", "Alpha", "clip", 2048);
+  assert(resolve_mmproj_path(model, model, 2048).empty());
+  assert(resolve_mmproj_path(model, model) == wrong);
+  write(good, "ALPHA-35b", "clip", 2048);
+  write(other, "Beta", "mmproj", 2048);
+  setenv("MAKO_MMPROJ_PATH", wrong.c_str(), 1);
+  assert(resolve_mmproj_path(model, model, 2048) == good);
+  const auto local = list_local_gguf_models();
+  assert(local.size() == 1 && local.front().vision && local.front().mmproj_path == good);
+
+  const auto manifest = root / "manifests/registry.ollama.ai/library/fixture/latest";
+  fs::create_directories(manifest.parent_path());
+  fs::copy_file(model, blobs / "sha256-base");
+  fs::copy_file(other, blobs / "sha256-projector");
+  fs::copy_file(good, blobs / "sibling.gguf");
+  std::ofstream(manifest) << R"({"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:base"},{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:projector"}]})";
+  assert(resolve_mmproj_path("fixture", blobs / "sha256-base", 2048) == blobs / "sha256-projector");
+  setenv("MAKO_MMPROJ_PATH", good.c_str(), 1);
+  assert(resolve_mmproj_path("fixture", blobs / "sha256-base", 2048) == good);
+  fs::remove_all(root);
+  std::puts("GGUF projector filtering, dimensions, name scoring and precedence passed");
+}
+#endif

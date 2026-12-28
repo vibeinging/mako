@@ -177,6 +177,7 @@
       if (ext) return `正在从外置盘顺序预热模型权重${suffix}…`;
       return `正在从磁盘载入模型权重至统一内存${suffix}…`;
     }
+    if (stage === 'vision_encode') return '正在解析图片…';
     if (stage === 'prefill') return `正在预填充上下文${tokText}${suffix}…`;
     if (stage === 'queued') return `正在等待上一条本地推理完成${suffix}…`;
     return `正在等待模型响应${suffix}…`;
@@ -287,6 +288,11 @@
       title = '正在等待上一条本机推理完成';
       detail = '本机 GPU 按序执行推理请求，完成后自动开始';
       progress = { mode: 'indeterminate', percent: 0 };
+    } else if (phase === 'vision_encode') {
+      pillLabel = '解析图片';
+      title = '正在解析图片…';
+      detail = '正在使用本机 Metal 视觉编码器提取图像特征';
+      hint = '首次解析图片会自动按需装载视觉投影器，后续同图直接命中特征缓存';
     } else if (phase === 'prefill') {
       pillLabel = (isColdStage || elapsedNum >= 1800) ? '预填充' : '生成中';
       title = '正在预填充上下文';
@@ -324,12 +330,12 @@
       const s1 = (phase === 'waking' || phase === 'connecting' || phase === 'queued') ? 'active' : 'done';
       const s2 = phase === 'loading'
         ? 'active'
-        : (phase === 'prefill' || sub === 'stream_open' ? 'done' : 'pending');
-      const s3 = (phase === 'prefill' || sub === 'stream_open') ? 'active' : 'pending';
+        : (phase === 'prefill' || phase === 'vision_encode' || sub === 'stream_open' ? 'done' : 'pending');
+      const s3 = (phase === 'prefill' || phase === 'vision_encode' || sub === 'stream_open') ? 'active' : 'pending';
       steps = [
         { label: '连接引擎', state: s1 },
         { label: '加载模型', state: s2 },
-        { label: '预填充上下文', state: s3 },
+        { label: phase === 'vision_encode' ? '解析图片' : '预填充上下文', state: s3 },
       ];
     }
 
@@ -387,7 +393,7 @@
     }
     return Array.from(groups, ([group, items]) =>
       `<optgroup label="${h(group)}">${items.map(m =>
-        `<option value="${h(m.alias)}" ${m.alias === Chat.selectedAlias ? 'selected' : ''}>${h(m.name || m.model)}</option>`
+        `<option value="${h(m.alias)}" ${m.alias === Chat.selectedAlias ? 'selected' : ''}>${h(m.name || m.model)}${window.MakoNative?.routeVision?.(m) ? ' · 视觉' : ''}</option>`
       ).join('')}</optgroup>`
     ).join('');
   }
@@ -697,7 +703,10 @@
   }
 
   function attachmentsHtml() {
-    return Chat.images.map((d, i) =>
+    if (!Chat.images.length) return '';
+    const warning = window.MakoNative?.routeVision?.(routeByAlias(Chat.selectedAlias)) === false
+      ? '<span class="chat-native-pill" role="status">当前模型仅支持文本，请切换到视觉模型</span>' : '';
+    return warning + Chat.images.map((d, i) =>
       `<div class="chat-thumb">
         <button type="button" class="chat-thumb-preview" data-chat-action="preview-image" data-src="${h(d)}" aria-label="预览图片 ${i + 1}">
           <img src="${d}" alt="待发送图片 ${i + 1}">
@@ -864,7 +873,7 @@
       Chat.chats = data.chats || [];
       Chat.loadingList = false;
       updateChatListDOM();
-      if (openFirst && !Chat.currentId && Chat.chats.length) {
+      if (openFirst && !Chat.currentId && !Chat.images.length && Chat.chats.length) {
         await chatOpen(Chat.chats[0].id);
       } else {
         updateChatHeaderDOM();
@@ -1017,6 +1026,7 @@
 
   async function handleModelChange(alias) {
     Chat.selectedAlias = alias;
+    if (Chat.images.length) updateAttachmentsDOM();
     if (Chat.currentId) {
       const conv = Chat.chats.find(c => c.id === Chat.currentId);
       if (conv) conv.model_alias = alias;
@@ -1041,8 +1051,8 @@
         i.onerror = reject;
         i.src = url;
       });
-      const max = 1600;
-      if (img.width <= max && img.height <= max && file.size <= 600 * 1024) {
+      const max = 2048;
+      if (img.width <= max && img.height <= max && file.size <= 2500 * 1024) {
         return await new Promise((resolve, reject) => {
           const r = new FileReader();
           r.onload = () => resolve(r.result);
@@ -1055,37 +1065,63 @@
       canvas.width = Math.round(img.width * scale);
       canvas.height = Math.round(img.height * scale);
       const ctx = canvas.getContext('2d');
+      const preferLossless = file.type === 'image/png' || file.type === 'image/webp' || file.type === 'image/gif';
+      if (preferLossless) {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const pngUrl = canvas.toDataURL('image/png');
+        if (pngUrl.length <= Math.floor(4 * 1024 * 1024 * 4 / 3) + 64) return pngUrl;
+      }
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL('image/jpeg', 0.85);
+      return canvas.toDataURL('image/jpeg', 0.90);
     } finally {
       URL.revokeObjectURL(url);
     }
   }
 
-  async function chatAddImages(files) {
-    const list = [...files];
-    const imageFiles = list.filter(f => f.type && f.type.startsWith('image/'));
-    if (!imageFiles.length) {
-      if (list.length) toast('目前仅支持图片文件');
-      return;
+  const maxImageBytes = 20 * 1024 * 1024;
+
+  function validImageURL(url) {
+    if (typeof url !== 'string' || !/^data:image\/[a-z0-9.+-]+;base64,/i.test(url)) return false;
+    const start = url.indexOf(',') + 1;
+    const length = url.length - start;
+    const padding = url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0;
+    return length > 0 && length % 4 === 0 && length * 3 / 4 - padding <= maxImageBytes
+      && !/[^A-Za-z0-9+/]/.test(url.slice(start, url.length - padding));
+  }
+
+  function addImageDataURLs(urls) {
+    if (!Array.isArray(urls)) return;
+    const before = Chat.images.length;
+    for (const url of urls) {
+      if (Chat.images.length >= 4) { toast('单条消息最多发送 4 张图片'); break; }
+      if (!validImageURL(url)) { toast('图片格式不正确或超过 20 MiB'); continue; }
+      Chat.images.push(url);
     }
-    const room = 4 - Chat.images.length;
-    if (room <= 0) {
-      toast('单条消息最多发送 4 张图片');
-      return;
-    }
-    if (imageFiles.length > room) {
-      toast(`单条消息最多 4 张图片，已添加前 ${room} 张`);
-    }
-    const chosen = imageFiles.slice(0, room);
-    try {
-      for (const f of chosen) Chat.images.push(await shrinkImage(f));
+    if (Chat.images.length > before) {
       updateAttachmentsDOM();
-    } catch {
-      toast('图片读取失败');
+      $('chat-input')?.focus();
     }
+  }
+
+  window.MakoEmbed ??= {};
+  window.MakoEmbed.addImages = addImageDataURLs;
+
+  async function chatAddImages(files) {
+    const draft = Chat.images;
+    const list = [...files];
+    const images = list.filter(f => f.type?.startsWith('image/'));
+    if (!images.length && list.length) toast('目前仅支持图片文件');
+    const room = 4 - draft.length;
+    if (images.length > room) toast('单条消息最多发送 4 张图片');
+    const urls = [];
+    for (const file of images.slice(0, room)) {
+      if (file.size > maxImageBytes) { toast('每张图片不能超过 20 MiB'); continue; }
+      try { urls.push(await shrinkImage(file)); }
+      catch { toast('图片读取失败'); }
+    }
+    if (draft === Chat.images) addImageDataURLs(urls);
   }
 
   // ---- Streaming Paint Pipeline (surgical, never touches #chat-input) ----
@@ -1424,6 +1460,18 @@
     const text = Chat.draft.trim();
     if (!text && !Chat.images.length) return;
     if (!Chat.selectedAlias) { toast('请先选择模型'); return; }
+    if (Chat.images.length) {
+      // Base64 is ASCII. Measure only the JSON envelope and text to avoid
+      // encoding another copy of every full-resolution image on the UI thread.
+      const envelope = Chat.images.map(() => ({ type: 'image_url', image_url: { url: '' } }));
+      if (text) envelope.unshift({ type: 'text', text });
+      const bytes = new TextEncoder().encode(JSON.stringify(envelope)).length
+        + Chat.images.reduce((sum, url) => sum + url.length, 0);
+      if (bytes > 32 * 1024 * 1024) {
+        toast('单条消息编码后不能超过 32 MiB，请减少图片或缩小尺寸');
+        return;
+      }
+    }
 
     try {
       if (!Chat.currentId) {
@@ -1595,7 +1643,8 @@
     onStateUpdate() {
       if (!this.isMounted()) return;
       updateChatHeaderDOM();
-      updateComposerActionDOM();
+      if (Chat.images.length) updateAttachmentsDOM();
+      else updateComposerActionDOM();
       if (!Chat.messages.length && !Chat.loadingMessages) {
         updateThreadDOM(false);
       }
@@ -1757,16 +1806,33 @@
     }
   });
 
-  document.addEventListener('paste', e => {
-    if (e.target.id !== 'chat-input') return;
-    const files = [...(e.clipboardData?.items || [])]
-      .filter(i => i.type.startsWith('image/'))
-      .map(i => i.getAsFile())
-      .filter(Boolean);
-    if (files.length) {
-      e.preventDefault();
-      chatAddImages(files);
+  document.addEventListener('paste', async e => {
+    if (!window.MakoChat.isMounted() || e.defaultPrevented || e.isTrusted === false) return;
+    const target = e.target;
+    if (target.id !== 'chat-input' && (target.isContentEditable || target.id === 'chat-rename-input' ||
+        target.id === 'chat-search' ||
+        target.closest?.('input,textarea,select,[contenteditable="true"]'))) return;
+    const clipboard = e.clipboardData;
+    const files = [...(clipboard?.items || [])]
+      .filter(item => item.type?.startsWith('image/'))
+      .map(item => item.getAsFile()).filter(Boolean);
+    if (!files.length) files.push(...[...(clipboard?.files || [])].filter(f => f.type?.startsWith('image/')));
+    const hasClipboardImages = files.length > 0;
+    if (hasClipboardImages) e.preventDefault();
+    const bridge = window.webkit?.messageHandlers?.native;
+    if (bridge) {
+      const draft = Chat.images;
+      let result;
+      try {
+        result = await bridge.postMessage({ action: 'read-pasteboard-images', only_file_urls: hasClipboardImages });
+      } catch { /* Older hosts still support WebKit's image files. */ }
+      if (draft !== Chat.images || !window.MakoChat.isMounted()) return;
+      if (result?.images?.length) {
+        addImageDataURLs(result.images);
+        return;
+      }
     }
+    if (hasClipboardImages) await chatAddImages(files);
   });
 
   // Drag-and-drop images with crisp visual drop overlay

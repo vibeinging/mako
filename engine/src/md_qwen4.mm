@@ -118,7 +118,94 @@ struct AttnKvSlice {
   }
 };
 
+using RopePosition = std::array<int32_t, 4>;
+
+struct Qwen4VisionSpanMeta {
+  uint32_t start_token_pos, nx, ny;
+  uint64_t image_hash;
+  bool operator==(const Qwen4VisionSpanMeta&) const = default;
+};
+
+using VisionMetadata = std::vector<Qwen4VisionSpanMeta>;
+
+static bool vision_prefix_matches(const VisionMetadata& slot, bool slot_1d, size_t len,
+                                  const VisionMetadata& prompt, bool prompt_1d) {
+  if (slot_1d != prompt_1d) return false;
+  size_t i = 0;
+  for (const auto& span : prompt) {
+    if (span.start_token_pos >= len) break;
+    if (uint64_t(span.nx) * span.ny > len - span.start_token_pos ||
+        i >= slot.size() || slot[i] != span) return false;
+    ++i;
+  }
+  return i == slot.size();
+}
+
+static bool validate_vision(const std::vector<Qwen4VisionSpan>& spans, uint32_t length,
+                            VisionMetadata& meta, std::string& err) {
+  meta.clear();
+  uint64_t end = 0;
+  for (const auto& span : spans) {
+    const uint64_t count = uint64_t(span.nx) * span.ny;
+    if (!count || !span.image_hash || !span.embeddings || span.start_token_pos < end ||
+        span.start_token_pos >= length || count > length - span.start_token_pos) {
+      err = "Invalid or overlapping Qwen4 vision span";
+      return false;
+    }
+    meta.push_back({span.start_token_pos, span.nx, span.ny, span.image_hash});
+    end = span.start_token_pos + count;
+  }
+  return true;
+}
+
+// Build the decode and speculative lookahead tail before submitting any commands.
+// Physical KV cells stay consecutive even when spatial coordinates repeat.
+static int32_t build_positions(const VisionMetadata& spans, bool force_1d, uint32_t n_prompt,
+                               std::vector<RopePosition>& positions) {
+  uint32_t cell = 0;
+  int32_t rp = 0;
+  auto text_until = [&](size_t end) {
+    while (cell < end) {
+      positions[cell++] = {rp, rp, rp, 0};
+      ++rp;
+    }
+  };
+  if (!force_1d) {
+    for (const auto& span : spans) {
+      text_until(span.start_token_pos);
+      for (uint32_t y = 0; y < span.ny; ++y)
+        for (uint32_t x = 0; x < span.nx; ++x)
+          positions[cell++] = {rp, rp + int32_t(y), rp + int32_t(x), 0};
+      rp += int32_t(std::max(span.nx, span.ny));
+    }
+  }
+  text_until(n_prompt);
+  const int32_t delta = rp - int32_t(n_prompt);
+  text_until(positions.size());
+  return delta;
+}
+
+static bool stage_vision(const std::vector<Qwen4VisionSpan>& spans, uint32_t start, uint32_t count,
+                         float* rows, int32_t* slots) {
+  std::fill_n(slots, count, -1);
+  uint32_t used = 0;
+  for (const auto& span : spans) {
+    if (span.start_token_pos >= start + count) break;
+    const auto first = std::max(start, span.start_token_pos);
+    const auto end = std::min(start + count, span.start_token_pos + span.nx * span.ny);
+    if (first >= end) continue;
+    std::memcpy(rows + used * 2048u, span.embeddings + size_t(first - span.start_token_pos) * 2048u,
+                size_t(end - first) * 2048u * sizeof(float));
+    for (auto i = first; i < end; ++i) slots[i - start] = int32_t(used++);
+  }
+  return used != 0;
+}
+
 struct HybridCheckpoint {
+  VisionMetadata vision_spans;
+  std::vector<RopePosition> pos_3d;
+  int32_t rope_delta = 0;
+  bool force_1d_rope = false;
   std::vector<int32_t> tokens;
   std::vector<float> last_res_hc;                // 8192 floats
   std::vector<float> ple_conv_hist;              // 9 * 8192 floats
@@ -131,6 +218,8 @@ struct HybridCheckpoint {
 
   uint64_t approx_bytes() const {
     uint64_t bytes = tokens.size() * sizeof(int32_t)
+                   + pos_3d.size() * sizeof(RopePosition)
+                   + vision_spans.size() * sizeof(Qwen4VisionSpanMeta)
                    + last_res_hc.size() * sizeof(float)
                    + ple_conv_hist.size() * sizeof(float);
     for (const auto& v : gdn_conv_hist) bytes += v.size() * sizeof(float);
@@ -143,6 +232,10 @@ struct HybridCheckpoint {
   void clear() {
     tokens.clear();
     tokens.shrink_to_fit();
+    vision_spans.clear();
+    pos_3d.clear();
+    rope_delta = 0;
+    force_1d_rope = false;
     last_res_hc.clear();
     last_res_hc.shrink_to_fit();
     ple_conv_hist.clear();
@@ -1012,6 +1105,7 @@ struct Qwen4Engine::Impl {
   // PSOs
   id<MTLComputePipelineState> pso_embed_hc = nil;
   id<MTLComputePipelineState> pso_embed_hc_mb = nil;
+  id<MTLComputePipelineState> pso_vis_override_hc_mb = nil;
   id<MTLComputePipelineState> pso_hc_norm = nil;
   id<MTLComputePipelineState> pso_hc_gate_mix = nil;
   id<MTLComputePipelineState> pso_hc_combine = nil;
@@ -1115,6 +1209,15 @@ struct Qwen4Engine::Impl {
 
   // 4-Slot Longest-Prefix-Match LRU Hybrid State + KV Cache
   static constexpr size_t kMaxPrefixSlots = 4u;
+  VisionMetadata active_vision_spans;
+  std::vector<RopePosition> active_pos_3d;
+  bool active_force_1d_rope = false;
+  int32_t active_rope_delta = 0;
+  id<MTLBuffer> b_pos_3d = nil;
+  id<MTLBuffer> b_vis_override = nil;
+  id<MTLBuffer> b_vis_slot_map = nil;
+  id<MTLBuffer> b_mtp_vis_override = nil;
+  id<MTLBuffer> b_mtp_vis_slot_map = nil;
   std::vector<int32_t> active_seq;
   std::vector<float> active_last_res_hc; // 8192 floats when !active_seq.empty()
   std::vector<HybridCheckpoint> prefix_slots;
@@ -1307,6 +1410,7 @@ struct Qwen4Engine::Impl {
     }
     LP(pso_embed_hc, "q4e_embed_hc_init_q4k");
     LP(pso_embed_hc_mb, "q4e_embed_hc_init_mb");
+    LP(pso_vis_override_hc_mb, "q4e_vis_override_hc_mb");
     LP(pso_hc_norm, "q4e_hc_norm");
     LP(pso_hc_gate_mix, "q4e_hc_gate_mix");
     LP(pso_hc_combine, "q4e_hc_combine");
@@ -2587,6 +2691,7 @@ struct Qwen4Engine::Impl {
     const uint32_t seq_len = cur_pos + 1u;
     Q4eRopeParams rp{16u, 2u, 256u, 64u, cur_pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
     [enc setComputePipelineState:pso_attn_rope_kv];
+    [enc setBuffer:b_pos_3d offset:0 atIndex:9];
     [enc setBuffer:b_qfull offset:m * 8192u * sizeof(float) atIndex:0];
     [enc setBuffer:b_k offset:m * 512u * sizeof(float) atIndex:1];
     [enc setBuffer:b_v offset:m * 512u * sizeof(float) atIndex:2];
@@ -2601,6 +2706,7 @@ struct Qwen4Engine::Impl {
     if (lw.has_indexer) {
       Q4eIdxParams ip{cur_pos, seq_len, seq_len >> 2, freq_base, eps, raw_mask};
       [enc setComputePipelineState:pso_idx_k_store_pool];
+      [enc setBuffer:b_pos_3d offset:0 atIndex:5];
       [enc setBuffer:b_idx_k offset:m * 128u * sizeof(float) atIndex:0];
       [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:1];
       [enc setBuffer:lw.idx_k_raw offset:0 atIndex:2];
@@ -2636,6 +2742,7 @@ struct Qwen4Engine::Impl {
       }
       Q4eIdxParams ip{cur_pos, seq_len, seq_len >> 2, freq_base, eps, raw_mask};
       [enc setComputePipelineState:pso_idx_q_norm_rope];
+      [enc setBuffer:b_pos_3d offset:0 atIndex:4];
       [enc setBuffer:b_idx_q offset:m * 512u * sizeof(float) atIndex:0];
       [enc setBuffer:lw.idx_q_norm.buf offset:lw.idx_q_norm.off atIndex:1];
       [enc setBuffer:b_idx_q_rot offset:0 atIndex:2];
@@ -2776,10 +2883,36 @@ struct Qwen4Engine::Impl {
         static_cast<const ExpertStepSlotObs*>(b_obs.contents), batch > 1u);
   }
 
+  void set_positions(VisionMetadata spans, bool force_1d, uint32_t n_prompt) {
+    active_vision_spans = std::move(spans);
+    active_force_1d_rope = force_1d;
+    active_pos_3d.resize(max_seq);
+    active_rope_delta = build_positions(active_vision_spans, force_1d, n_prompt, active_pos_3d);
+    std::memcpy(b_pos_3d.contents, active_pos_3d.data(), active_pos_3d.size() * sizeof(RopePosition));
+  }
+
+  bool stage_batch(const std::vector<Qwen4VisionSpan>& spans, uint32_t start, uint32_t count) {
+    // A bridge uses the trunk's first row. MTP for this batch starts one token later.
+    // Keep the two maps separate since both dispatches can share one command buffer.
+    if (mtp.loaded)
+      stage_vision(spans, start + 1u, count, static_cast<float*>(b_mtp_vis_override.contents),
+                   static_cast<int32_t*>(b_mtp_vis_slot_map.contents));
+    return stage_vision(spans, start, count, static_cast<float*>(b_vis_override.contents),
+                        static_cast<int32_t*>(b_vis_slot_map.contents));
+  }
+
+  void override_hc(id<MTLComputeCommandEncoder> enc, uint32_t count) {
+    [enc setComputePipelineState:pso_vis_override_hc_mb];
+    [enc setBuffer:b_vis_override offset:0 atIndex:0];
+    [enc setBuffer:b_vis_slot_map offset:0 atIndex:1];
+    [enc setBuffer:b_res_hc offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(16, count, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  }
+
   bool encode_token_step(id<MTLCommandBuffer> __strong& cb, id<MTLComputeCommandEncoder> __strong& enc,
                          std::string& err, uint32_t token_id, uint32_t pos,
                          NSUInteger ple_byte_off, bool compute_logits, bool run_argmax = true,
-                         bool tap_dflash = false) {
+                         bool tap_dflash = false, bool visual = false) {
     if (!begin_trunk(pos, 1u, err)) return false;
     // 1. Token embedding -> b_res_hc[0]
     const uint32_t hidden = 2048u;
@@ -2790,6 +2923,7 @@ struct Qwen4Engine::Impl {
     [enc setBytes:&hidden length:sizeof(hidden) atIndex:3];
     [enc setBytes:&tok_embd_fmt length:sizeof(tok_embd_fmt) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (visual) override_hc(enc, 1u);
 
     const int db = cur_db;
 
@@ -2881,8 +3015,23 @@ struct Qwen4Engine::Impl {
   }
 
   // ---- Native blk.40 MTP Draft Step (1 layer! ~0.06ms KV-only, ~2.2ms with draft token!) ----
+  enum class MtpInput { Decode, Bridge, Prefill };
+
+  void bind_mtp_embedding(id<MTLComputeCommandEncoder> enc, MtpInput input) {
+    const bool bridge = input == MtpInput::Bridge;
+    [enc setBuffer:(bridge ? b_vis_override : b_mtp_vis_override) offset:0 atIndex:7];
+    if (input == MtpInput::Decode) {
+      const int32_t text = -1;
+      [enc setBytes:&text length:sizeof(text) atIndex:8];
+    } else {
+      [enc setBuffer:(bridge ? b_vis_slot_map : b_mtp_vis_slot_map) offset:0 atIndex:8];
+    }
+    [enc setBytes:&tok_embd_fmt length:sizeof(tok_embd_fmt) atIndex:9];
+  }
+
   void encode_mtp_step(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> h_trunk_buf, NSUInteger h_trunk_off,
-                       uint32_t next_tok_id, uint32_t pos, bool compute_draft) {
+                       uint32_t next_tok_id, uint32_t pos, bool compute_draft,
+                       MtpInput input = MtpInput::Decode) {
     begin_mtp(pos, 1u, compute_draft);
     if (tier && !kv_error.empty()) return;
     // 1. Fused e_norm (RMS 2048) + h_norm (global RMS 8192) -> b_mtp_eh[4, 4096]
@@ -2894,7 +3043,7 @@ struct Qwen4Engine::Impl {
     [enc setBuffer:b_mtp_eh offset:0 atIndex:4];
     [enc setBytes:&next_tok_id length:sizeof(next_tok_id) atIndex:5];
     [enc setBytes:&eps length:sizeof(eps) atIndex:6];
-    [enc setBytes:&tok_embd_fmt length:sizeof(tok_embd_fmt) atIndex:7];
+    bind_mtp_embedding(enc, input);
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // 2. eh_proj across 4 HC streams in TWO M=2 calls -> b_mtp_res[4, 2048]
@@ -2914,6 +3063,7 @@ struct Qwen4Engine::Impl {
       }
       Q4eRopeParams rp{0u, 2u, 256u, 64u, pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
       [enc setComputePipelineState:pso_attn_rope_kv];
+      [enc setBuffer:b_pos_3d offset:0 atIndex:9];
       [enc setBuffer:b_qfull offset:0 atIndex:0];
       [enc setBuffer:b_k offset:0 atIndex:1];
       [enc setBuffer:b_v offset:0 atIndex:2];
@@ -2928,6 +3078,7 @@ struct Qwen4Engine::Impl {
         const uint32_t seq_len = pos + 1u;
         Q4eIdxParams ip{pos, seq_len, seq_len >> 2, freq_base, eps, raw_mask};
         [enc setComputePipelineState:pso_idx_k_store_pool];
+        [enc setBuffer:b_pos_3d offset:0 atIndex:5];
         [enc setBuffer:b_idx_k offset:0 atIndex:0];
         [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:1];
         [enc setBuffer:lw.idx_k_raw offset:0 atIndex:2];
@@ -2959,8 +3110,9 @@ struct Qwen4Engine::Impl {
   }
 
   void encode_mtp_step(id<MTLComputeCommandEncoder> enc, NSUInteger h_trunk_off,
-                       uint32_t next_tok_id, uint32_t pos, bool compute_draft) {
-    encode_mtp_step(enc, b_res_hc, h_trunk_off, next_tok_id, pos, compute_draft);
+                       uint32_t next_tok_id, uint32_t pos, bool compute_draft,
+                       MtpInput input = MtpInput::Decode) {
+    encode_mtp_step(enc, b_res_hc, h_trunk_off, next_tok_id, pos, compute_draft, input);
   }
 
   // Batched KV-only blk.40 MTP sync for M_mtp tokens (1 < M_mtp <= kMaxPrefillBatch).
@@ -2969,7 +3121,7 @@ struct Qwen4Engine::Impl {
                            uint32_t M_mtp, uint32_t start_pos) {
     if (M_mtp == 0u) return;
     if (M_mtp == 1u) {
-      encode_mtp_step(enc, 0, next_toks[0], start_pos, false);
+      encode_mtp_step(enc, 0, next_toks[0], start_pos, false, MtpInput::Prefill);
       return;
     }
     begin_mtp(start_pos, M_mtp, false);
@@ -2983,7 +3135,7 @@ struct Qwen4Engine::Impl {
     [enc setBuffer:b_mtp_eh offset:0 atIndex:4];
     [enc setBuffer:b_mtp_toks offset:0 atIndex:5];
     [enc setBytes:&eps length:sizeof(eps) atIndex:6];
-    [enc setBytes:&tok_embd_fmt length:sizeof(tok_embd_fmt) atIndex:7];
+    bind_mtp_embedding(enc, MtpInput::Prefill);
     [enc dispatchThreadgroups:MTLSizeMake(1, M_mtp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // eh_proj across all 4 * M_mtp streams (chunked at <= kMaxPrefillBatch inside enc_mat_mb)
@@ -2998,6 +3150,7 @@ struct Qwen4Engine::Impl {
     }
     Q4eRopeParams rp{0u, 2u, 256u, 64u, start_pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
     [enc setComputePipelineState:pso_attn_rope_kv_mb];
+    [enc setBuffer:b_pos_3d offset:0 atIndex:9];
     [enc setBuffer:b_qfull offset:0 atIndex:0];
     [enc setBuffer:b_k offset:0 atIndex:1];
     [enc setBuffer:b_v offset:0 atIndex:2];
@@ -3021,6 +3174,7 @@ struct Qwen4Engine::Impl {
       if (end_excl_blk > first_blk) {
         Q4eIdxMbParams ip_pool{first_blk, end_excl_blk - first_blk, 0u, 0u, freq_base, eps, raw_mask};
         [enc setComputePipelineState:pso_idx_k_pool_mb];
+        [enc setBuffer:b_pos_3d offset:0 atIndex:4];
         [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:0];
         [enc setBuffer:lw.idx_k_raw offset:0 atIndex:1];
         [enc setBuffer:lw.idx_k_pool offset:0 atIndex:2];
@@ -3138,15 +3292,16 @@ struct Qwen4Engine::Impl {
                          uint32_t start_pos, NSUInteger ple_base_off,
                          bool compute_last_logits, bool run_argmax,
                          const std::vector<int32_t>& full_prompt, uint32_t total_prompt_len,
-                         bool inject_dflash) {
+                         bool inject_dflash, bool visual) {
     if (B == 1u && !exact_batch) {
       if (!encode_token_step(cb, enc, err, static_cast<uint32_t>(toks[0]), start_pos, ple_base_off,
-                        compute_last_logits, run_argmax, inject_dflash)) return false;
+                        compute_last_logits, run_argmax, inject_dflash, visual)) return false;
       if (inject_dflash && dflash) {
         dflash->encode_inject(enc, b_dflash_taps, 0, start_pos, 1u);
       }
       if (mtp.loaded && start_pos + 1u < total_prompt_len) {
-        encode_mtp_step(enc, 0, static_cast<uint32_t>(full_prompt[start_pos + 1u]), start_pos, false);
+        encode_mtp_step(enc, 0, static_cast<uint32_t>(full_prompt[start_pos + 1u]),
+                        start_pos, false, MtpInput::Prefill);
       }
       return true;
     }
@@ -3161,6 +3316,7 @@ struct Qwen4Engine::Impl {
     [enc setBytes:&tok_embd_fmt length:sizeof(tok_embd_fmt) atIndex:4];
     [enc setBytes:&B length:sizeof(B) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (visual) override_hc(enc, B);
 
     const int db = cur_db;
     if (!encode_trunk(cb, enc, B, err, [&](uint32_t il) {
@@ -3287,6 +3443,7 @@ struct Qwen4Engine::Impl {
         // Batched Q/K RMSNorm + IMRoPE + FP16 KV Cache Write across all B tokens
         Q4eRopeParams rp{16u, 2u, 256u, 64u, start_pos, phys_seq, freq_base, eps, uint32_t(tier != nullptr)};
         [enc setComputePipelineState:pso_attn_rope_kv_mb];
+        [enc setBuffer:b_pos_3d offset:0 atIndex:9];
         [enc setBuffer:b_qfull offset:0 atIndex:0];
         [enc setBuffer:b_k offset:0 atIndex:1];
         [enc setBuffer:b_v offset:0 atIndex:2];
@@ -3311,6 +3468,7 @@ struct Qwen4Engine::Impl {
           if (end_excl_blk > first_blk) {
             Q4eIdxMbParams ip_pool{first_blk, end_excl_blk - first_blk, 0u, 0u, freq_base, eps, raw_mask};
             [enc setComputePipelineState:pso_idx_k_pool_mb];
+            [enc setBuffer:b_pos_3d offset:0 atIndex:4];
             [enc setBuffer:lw.idx_k_norm.buf offset:lw.idx_k_norm.off atIndex:0];
             [enc setBuffer:lw.idx_k_raw offset:0 atIndex:1];
             [enc setBuffer:lw.idx_k_pool offset:0 atIndex:2];
@@ -3344,6 +3502,7 @@ struct Qwen4Engine::Impl {
             Q4eIdxMbParams ip{sub_start, sub_B, max_n_pool, scores_stride, freq_base, eps, raw_mask};
 
             [enc setComputePipelineState:pso_idx_q_norm_rope_mb];
+            [enc setBuffer:b_pos_3d offset:0 atIndex:4];
             [enc setBuffer:b_idx_q offset:q_off * 512u * sizeof(float) atIndex:0];
             [enc setBuffer:lw.idx_q_norm.buf offset:lw.idx_q_norm.off atIndex:1];
             [enc setBuffer:b_idx_q_rot offset:0 atIndex:2];
@@ -3693,7 +3852,8 @@ struct Qwen4Engine::Impl {
   }
 
   uint64_t estimate_checkpoint_bytes(uint32_t seq_len) const {
-    uint64_t bytes = uint64_t(seq_len) * sizeof(int32_t) + 8192ULL * sizeof(float);
+    uint64_t bytes = uint64_t(seq_len) * (sizeof(int32_t) + sizeof(RopePosition))
+                   + active_vision_spans.size() * sizeof(Qwen4VisionSpanMeta) + 8192ULL * sizeof(float);
     for (const auto& lw : layers) {
       if (lw.has_ple && lw.ple_conv_hist[0]) bytes += 9ULL * 8192ULL * sizeof(float);
       if (lw.is_recr) {
@@ -3798,6 +3958,10 @@ struct Qwen4Engine::Impl {
                           HybridCheckpoint& out) const {
     const uint32_t ckpt_len = static_cast<uint32_t>(seq.size());
     out.tokens = seq;
+    out.vision_spans = active_vision_spans;
+    out.force_1d_rope = active_force_1d_rope;
+    out.rope_delta = active_rope_delta;
+    out.pos_3d.assign(active_pos_3d.begin(), active_pos_3d.begin() + ckpt_len);
     out.last_res_hc.assign(last_h8192, last_h8192 + 8192u);
     out.ple_conv_hist.clear();
     out.gdn_conv_hist.clear();
@@ -3877,6 +4041,8 @@ struct Qwen4Engine::Impl {
     if (mtp.loaded && (!file.has_mtp_kv || !valid_layer(file.mtp_kv, n - 1u))) return false;
     HybridCheckpoint slot;
     exchange_snapshot(slot, file);
+    slot.pos_3d.resize(n);
+    build_positions({}, false, uint32_t(n), slot.pos_3d);
     if (!restore_checkpoint(slot)) { reset_active_metal_state(); return false; }
     dflash_kv_synced = false;
     return true;
@@ -3887,11 +4053,11 @@ struct Qwen4Engine::Impl {
     if (seq.empty() || !last_h8192 || seq.size() > max_seq) return;
     const uint64_t cap_bytes = prefix_cache_max_bytes();
     const uint64_t est_bytes = estimate_checkpoint_bytes(static_cast<uint32_t>(seq.size()));
-    const bool persist = disk && seq.size() >= 64u;
+    const bool persist = disk && active_vision_spans.empty() && !active_force_1d_rope && seq.size() >= 64u;
     if (!persist && (cap_bytes == 0u || est_bytes > cap_bytes)) return;
 
     for (size_t i = 0; i < prefix_slots.size(); ++i) {
-      if (prefix_slots[i].tokens == seq) {
+      if (prefix_slots[i].tokens == seq && matches_live_vision(prefix_slots[i])) {
         prefix_slots[i].last_used_seq = ++prefix_lru_clock;
         return;
       }
@@ -3917,7 +4083,7 @@ struct Qwen4Engine::Impl {
     for (size_t i = 0; i < prefix_slots.size(); ++i) {
       if (i == prot) continue;
       const auto& s = prefix_slots[i];
-      if (s.tokens.size() < seq.size() &&
+      if (s.tokens.size() < seq.size() && matches_live_vision(s) &&
           std::equal(s.tokens.begin(), s.tokens.end(), seq.begin())) {
         if (replace_idx == std::numeric_limits<size_t>::max() ||
             s.tokens.size() > prefix_slots[replace_idx].tokens.size()) {
@@ -3962,7 +4128,13 @@ struct Qwen4Engine::Impl {
     }
   }
 
+  bool matches_live_vision(const HybridCheckpoint& slot) const {
+    return vision_prefix_matches(slot.vision_spans, slot.force_1d_rope, slot.tokens.size(),
+                                 active_vision_spans, active_force_1d_rope);
+  }
+
   bool restore_checkpoint(HybridCheckpoint& slot) {
+    if (slot.pos_3d.size() != slot.tokens.size() || slot.tokens.size() > max_seq) return false;
     if (tier) {
       tier->reset_session();
       mtp_end = mtp_pending = 0;
@@ -3992,6 +4164,11 @@ struct Qwen4Engine::Impl {
       if (!restore_attn_kv(mtp.block, slot.mtp_kv)) return false;
       if (tier) mtp_pending = mtp_end = slot.mtp_kv.seq_len;
     }
+    active_vision_spans = slot.vision_spans;
+    active_force_1d_rope = slot.force_1d_rope;
+    active_rope_delta = slot.rope_delta;
+    active_pos_3d = slot.pos_3d;
+    std::memcpy(b_pos_3d.contents, active_pos_3d.data(), active_pos_3d.size() * sizeof(RopePosition));
     active_seq = slot.tokens;
     active_last_res_hc = slot.last_res_hc;
     return true;
@@ -4007,6 +4184,10 @@ struct Qwen4Engine::Impl {
     }
     cur_db = 0;
     dflash_kv_synced = true;
+    active_vision_spans.clear();
+    active_pos_3d.clear();
+    active_rope_delta = 0;
+    active_force_1d_rope = false;
     active_seq.clear();
     active_last_res_hc.clear();
     for (auto& lw : layers) {
@@ -4290,7 +4471,7 @@ bool Qwen4Engine::ensure_anchor_profile(const std::atomic<bool>* cancel_flag, st
   };
   for (const auto& [q, a] : direct_pairs) {
     auto f = impl_->tok.encode_chat_messages(
-        {ChatTurn{"user", q, "", "", "", {}}, ChatTurn{"assistant", a, "", "", "", {}}}, cf_direct);
+        {ChatTurn{.role = "user", .content = q}, ChatTurn{.role = "assistant", .content = a}}, cf_direct);
     if (!f.token_ids.empty()) seqs.push_back(std::move(f.token_ids));
   }
 
@@ -4300,14 +4481,12 @@ bool Qwen4Engine::ensure_anchor_profile(const std::atomic<bool>* cancel_flag, st
   cf_think.reasoning_effort = "low";
   cf_think.add_generation_prompt = false;
   auto f_think = impl_->tok.encode_chat_messages(
-      {ChatTurn{"user",
-                "Explain in 2 concise points why unit normalization helps compare metrics across different scales, and compute (125.4 - 98.2) / 98.2 in percent.",
-                "", "", "", {}},
-       ChatTurn{"assistant",
-                "1. Normalization removes unit and magnitude bias so features contribute on a comparable dimensionless scale.\n"
+      {ChatTurn{.role = "user",
+                .content = "Explain in 2 concise points why unit normalization helps compare metrics across different scales, and compute (125.4 - 98.2) / 98.2 in percent."},
+       ChatTurn{.role = "assistant",
+                .content = "1. Normalization removes unit and magnitude bias so features contribute on a comparable dimensionless scale.\n"
                 "2. Relative change = (125.4 - 98.2) / 98.2 = 27.2 / 98.2 ≈ 27.70%.",
-                "Compute numerator: 125.4 - 98.2 = 27.2. Divide 27.2 by 98.2 to get 0.276985..., which rounds to 27.70%.",
-                "", "", {}}},
+                .reasoning_content = "Compute numerator: 125.4 - 98.2 = 27.2. Divide 27.2 by 98.2 to get 0.276985..., which rounds to 27.70%."}},
       cf_think);
   if (!f_think.token_ids.empty()) seqs.push_back(std::move(f_think.token_ids));
 
@@ -4419,6 +4598,34 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->max_seq = std::clamp(requested_ctx, 16u, model_ctx);
     impl_->eps = static_cast<float>(g.get_f64("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
     impl_->freq_base = static_cast<float>(g.get_f64("qwen4exp.rope.freq_base", 1e7));
+
+    if (auto sec_it = g.metadata().find("qwen4exp.rope.dimension_sections");
+        sec_it != g.metadata().end()) {
+      const auto& v = sec_it->second;
+      const size_t elem_sz =
+          (v.array_elem_type == 4u || v.array_elem_type == 5u) ? 4u :
+          ((v.array_elem_type == 10u || v.array_elem_type == 11u) ? 8u : 0u);
+      bool ok = (v.kind == GgufValue::ARRAY_SUMMARY && elem_sz > 0u && v.array_len >= 3u &&
+                 v.array_data_offset <= g.file_size() &&
+                 v.array_len <= (g.file_size() - v.array_data_offset) / elem_sz);
+      if (ok) {
+        auto read_sec = [&](uint64_t idx) -> int64_t {
+          const uint8_t* p = g.mapped_base() + v.array_data_offset + idx * elem_sz;
+          if (v.array_elem_type == 4u) { uint32_t x = 0; std::memcpy(&x, p, 4); return int64_t(x); }
+          if (v.array_elem_type == 5u) { int32_t x = 0; std::memcpy(&x, p, 4); return int64_t(x); }
+          if (v.array_elem_type == 10u) { uint64_t x = 0; std::memcpy(&x, p, 8); return int64_t(x); }
+          int64_t x = 0; std::memcpy(&x, p, 8); return x;
+        };
+        ok = (read_sec(0) == 11 && read_sec(1) == 11 && read_sec(2) == 10);
+        for (uint64_t i = 3; ok && i < v.array_len; ++i) {
+          if (read_sec(i) != 0) ok = false;
+        }
+      }
+      if (!ok) {
+        err = "Unsupported qwen4exp.rope.dimension_sections (expected [11, 11, 10, 0])";
+        return false;
+      }
+    }
 
     auto& layout = impl_->layout;
     if (!inspect_qwen4_expert_layout(g, layout, err)) return false;
@@ -4924,6 +5131,11 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         : kMaxPrefillBatch;
     const size_t sb = impl_->scratch_batch;
     const size_t qsa_sb = std::min<size_t>(sb, kMaxQsaSubBatch);
+    impl_->b_pos_3d = ab(size_t(impl_->max_seq) * sizeof(RopePosition));
+    impl_->b_vis_override = ab(kMaxPrefillBatch * 2048u * sizeof(float));
+    impl_->b_vis_slot_map = ab(kMaxPrefillBatch * sizeof(int32_t));
+    impl_->b_mtp_vis_override = ab(kMaxPrefillBatch * 2048u * sizeof(float));
+    impl_->b_mtp_vis_slot_map = ab(kMaxPrefillBatch * sizeof(int32_t));
     impl_->b_res_hc      = ab(sb * 8192u * 4u);
     impl_->b_mtp_eh      = ab(sb * 4u * 4096u * 4u);
     impl_->b_mtp_res     = ab(sb * 8192u * 4u);
@@ -5049,6 +5261,9 @@ FlashKvStats Qwen4Engine::flash_kv_stats() const {
 }
 
 const Qwen4Stats& Qwen4Engine::stats() const { return impl_->stats; }
+uint32_t Qwen4Engine::hidden_dim() const {
+  return impl_->n_layers > 0 ? impl_->layout.hidden_dim : 0u;
+}
 
 bool Qwen4Engine::debug_trace(uint32_t token_id, std::string& err) {
   @autoreleasepool {
@@ -5209,7 +5424,8 @@ static int32_t sample_logits_f32(const float* logits, uint32_t vocab,
 }
 
 bool Qwen4Engine::eval_logprobs(const std::vector<int32_t>& seq, uint32_t eval_offset,
-    const std::function<void(uint32_t, const float*, uint32_t)>& on_step_logits, std::string& err) {
+    const std::function<void(uint32_t, const float*, uint32_t)>& on_step_logits, std::string& err,
+    const std::vector<Qwen4VisionSpan>& vision_spans, bool force_1d_rope) {
   auto& e = *impl_;
   if (!e.b_logits || !on_step_logits || seq.size() < 2u || seq.size() > e.max_seq ||
       eval_offset >= seq.size() - 1u) {
@@ -5219,7 +5435,10 @@ bool Qwen4Engine::eval_logprobs(const std::vector<int32_t>& seq, uint32_t eval_o
   for (int32_t id : seq) {
     if (id < 0 || uint32_t(id) >= e.vocab_size) { err = "Invalid evaluation token"; return false; }
   }
+  VisionMetadata meta;
+  if (!validate_vision(vision_spans, uint32_t(seq.size()), meta, err)) return false;
   e.reset_active_metal_state();
+  e.set_positions(std::move(meta), force_1d_rope, uint32_t(seq.size()));
   const auto limit = e.prefill_batch_size();
   for (uint32_t pos = 0; pos + 1u < seq.size();) @autoreleasepool {
     const bool prefill = pos < eval_offset;
@@ -5233,10 +5452,11 @@ bool Qwen4Engine::eval_logprobs(const std::vector<int32_t>& seq, uint32_t eval_o
     id<MTLCommandBuffer> cb = [e.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setBuffer:e.b_trap offset:0 atIndex:30];
+    const bool visual = e.stage_batch(vision_spans, pos, n);
     if (prefill) {
       if (!e.encode_batch_step(cb, enc, err, seq.data() + pos, n, pos, 0, false, false,
-                               seq, eval_offset, false)) return false;
-    } else if (!e.encode_token_step(cb, enc, err, uint32_t(seq[pos]), pos, 0, true, false)) {
+                               seq, eval_offset, false, visual)) return false;
+    } else if (!e.encode_token_step(cb, enc, err, uint32_t(seq[pos]), pos, 0, true, false, false, visual)) {
       return false;
     }
     [enc endEncoding];
@@ -5307,6 +5527,8 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
     }
 
     const uint32_t n_prompt = static_cast<uint32_t>(prompt_ids.size());
+    VisionMetadata meta;
+    if (!validate_vision(params.vision_spans, n_prompt, meta, err)) return false;
     const char* force_df_env = std::getenv("MAKO_DFLASH_ALWAYS")
                                    ? std::getenv("MAKO_DFLASH_ALWAYS")
                                    : std::getenv("MODELDOCK_DFLASH_ALWAYS");
@@ -5349,6 +5571,8 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
                                     (!use_dflash_decode || impl_->dflash_kv_synced);
     if (allow_prefix_reuse && !impl_->active_seq.empty() && impl_->active_seq.size() < n_prompt &&
         impl_->active_seq.size() <= impl_->max_seq && impl_->active_last_res_hc.size() == 8192u &&
+        vision_prefix_matches(impl_->active_vision_spans, impl_->active_force_1d_rope,
+                              impl_->active_seq.size(), meta, params.force_1d_rope) &&
         std::equal(impl_->active_seq.begin(), impl_->active_seq.end(), prompt_ids.begin())) {
       // Case 1: Zero-copy hit on live active_seq!
       start_pos = static_cast<uint32_t>(impl_->active_seq.size());
@@ -5367,14 +5591,16 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
               slot.last_res_hc.size() != 8192u) {
             continue;
           }
-          if (!std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
+          if (!vision_prefix_matches(slot.vision_spans, slot.force_1d_rope, slot.tokens.size(),
+                                     meta, params.force_1d_rope) ||
+              !std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
             continue;
           }
           if (use_dflash_decode) {
             // DFlash2 keeps an un-checkpointed sliding-window KV ring; only reuse a slot
             // if DFlash2's live ring still contains exact target taps for [0..slot.tokens.size()).
             const bool same_live_prefix =
-                slot.tokens.size() <= impl_->active_seq.size() &&
+                slot.tokens.size() <= impl_->active_seq.size() && impl_->matches_live_vision(slot) &&
                 std::equal(slot.tokens.begin(), slot.tokens.end(), impl_->active_seq.begin()) &&
                 (df_win == 0u || impl_->active_seq.size() <= df_win);
             if (!same_live_prefix) continue;
@@ -5387,6 +5613,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
 
       if (best_idx != kNoSlot) {
         const bool was_same_conv_prefix =
+            impl_->matches_live_vision(impl_->prefix_slots[best_idx]) &&
             impl_->prefix_slots[best_idx].tokens.size() <= impl_->active_seq.size() &&
             std::equal(impl_->prefix_slots[best_idx].tokens.begin(),
                        impl_->prefix_slots[best_idx].tokens.end(), impl_->active_seq.begin());
@@ -5397,10 +5624,12 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
         start_pos = static_cast<uint32_t>(impl_->active_seq.size());
       } else {
         impl_->reset_active_metal_state();
-        if (allow_prefix_reuse && !use_dflash_decode && impl_->restore_disk(prompt_ids))
+        if (allow_prefix_reuse && !use_dflash_decode && meta.empty() && !params.force_1d_rope &&
+            impl_->restore_disk(prompt_ids))
           start_pos = uint32_t(impl_->active_seq.size());
       }
     }
+    impl_->set_positions(std::move(meta), params.force_1d_rope, n_prompt);
     out_stats.cached_prefix_tokens = start_pos;
 
     // Prefill batch size: up to 512 in full residency; defaults to 64 in dynamic Flash-MoE
@@ -5475,6 +5704,7 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       impl_->set_prefill_mode(pos + B, n_prompt);
       const NSUInteger cur_ple_byte_off = static_cast<NSUInteger>(cur_ple_slot) * impl_->scratch_batch * 2048u * sizeof(float);
 
+      const bool visual = impl_->stage_batch(params.vision_spans, pos, B);
       if (need_mtp_bridge) {
         std::memcpy(impl_->b_res_hc.contents, impl_->active_last_res_hc.data(), 8192u * sizeof(float));
       }
@@ -5484,12 +5714,13 @@ bool Qwen4Engine::generate(const std::vector<int32_t>& prompt_ids,
       [enc setBuffer:impl_->b_trap offset:0 atIndex:30];
       if (need_mtp_bridge) {
         // Populate blk.40 MTP KV at start_pos - 1 with (h_trunk[start_pos-1], prompt[start_pos])
-        impl_->encode_mtp_step(enc, 0, static_cast<uint32_t>(prompt_ids[start_pos]), start_pos - 1u, false);
+        impl_->encode_mtp_step(enc, 0, static_cast<uint32_t>(prompt_ids[start_pos]),
+                               start_pos - 1u, false, Impl::MtpInput::Bridge);
         need_mtp_bridge = false;
       }
       if (!impl_->encode_batch_step(cb, enc, err, prompt_ids.data() + pos, B, pos, cur_ple_byte_off,
                                is_last_batch && params.max_tokens > 0, is_last_batch && fast_gpu_greedy,
-                               prompt_ids, n_prompt, use_dflash_decode)) {
+                               prompt_ids, n_prompt, use_dflash_decode, visual)) {
         clear_prefix_cache();
         return false;
       }
@@ -6757,6 +6988,144 @@ int main() {
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted);
       };
+      // Two images, a checkpoint on either side of a span, and a decode tail.
+      {
+        std::vector<float> pixels(6 * 2048);
+        for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = float(i / 2048 + 1);
+        std::vector<Qwen4VisionSpan> images{{2, 3, 2, 42, pixels.data()}, {9, 2, 2, 43, pixels.data()}};
+        std::string err;
+        VisionMetadata meta;
+        assert(!validate_vision(images, 12, meta, err));
+        auto bad = images;
+        bad.back().start_token_pos = 7;
+        assert(!validate_vision(bad, 14, meta, err));
+        bad.front().nx = UINT32_MAX;
+        assert(!validate_vision(bad, 14, meta, err));
+        bad.front() = {2, 1, 1, 0, pixels.data()};
+        assert(!validate_vision(bad, 14, meta, err));
+        assert(validate_vision(images, 14, meta, err));
+        VisionMetadata first{meta.front()};
+        assert(vision_prefix_matches({}, false, 2, meta, false));
+        assert(!vision_prefix_matches({}, false, 3, meta, false));
+        assert(vision_prefix_matches(first, false, 8, meta, false));
+        assert(!vision_prefix_matches(first, true, 8, meta, false));
+        assert(!vision_prefix_matches(first, false, 10, meta, false));
+        assert(!vision_prefix_matches(first, false, 8, {}, false));
+        std::swap(first[0].nx, first[0].ny);
+        assert(!vision_prefix_matches(first, false, 8, meta, false));
+        first[0] = meta[0];
+        ++first[0].image_hash;
+        assert(!vision_prefix_matches(first, false, 8, meta, false));
+        std::vector<RopePosition> coords(24);
+        assert(build_positions(meta, false, 14, coords) == -5);
+        assert(coords[7] == (RopePosition{2, 3, 4, 0}));
+        assert(coords[8] == (RopePosition{5, 5, 5, 0}));
+        assert(coords[12] == (RopePosition{6, 7, 7, 0}));
+        for (int i = 13; i < 24; ++i)
+          assert(coords[i] == (RopePosition{i - 5, i - 5, i - 5, 0}));
+        assert(build_positions(meta, true, 14, coords) == 0);
+        for (int i = 0; i < 24; ++i) assert(coords[i] == (RopePosition{i, i, i, 0}));
+
+        auto rows = buffer(3 * 2048 * 4), slots = buffer(3 * 4), hc = buffer(3 * 8192 * 4);
+        auto* row = static_cast<float*>(rows.contents);
+        auto* slot = static_cast<int32_t*>(slots.contents);
+        assert(stage_vision(images, 7, 3, row, slot));
+        assert(slot[0] == 0 && slot[1] == -1 && slot[2] == 1 && row[0] == 6 && row[2048] == 1);
+        auto cb = [queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pipeline(@"q4e_vis_override_hc_mb")];
+        [enc setBuffer:rows offset:0 atIndex:0];
+        [enc setBuffer:slots offset:0 atIndex:1];
+        [enc setBuffer:hc offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 3, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        const auto* res = static_cast<float*>(hc.contents);
+        for (int i = 0; i < 8192; ++i)
+          assert(res[i] == 6 && res[8192 + i] == 0 && res[16384 + i] == 1);
+
+        auto weights = buffer(8192 * 4), eh = buffer(16384 * 4), token = buffer(2048 * 4);
+        std::fill_n(static_cast<float*>(weights.contents), 8192, 1.f);
+        for (bool mb : {false, true}) for (bool image : {true, false}) {
+          assert(stage_vision(images, image ? 7 : 8, 1, row, slot) == image);
+          run(mb ? @"q4e_mtp_prep_mb" : @"q4e_mtp_prep", 1, 256, [&](auto e) {
+            const uint32_t fmt = 0;
+            const float eps = 1e-6f;
+            [e setBuffer:token offset:0 atIndex:0];
+            [e setBuffer:hc offset:0 atIndex:1];
+            [e setBuffer:weights offset:0 atIndex:2];
+            [e setBuffer:weights offset:0 atIndex:3];
+            [e setBuffer:eh offset:0 atIndex:4];
+            [e setBuffer:token offset:0 atIndex:5];
+            [e setBytes:&eps length:sizeof(eps) atIndex:6];
+            [e setBuffer:rows offset:0 atIndex:7];
+            [e setBuffer:slots offset:0 atIndex:8];
+            [e setBytes:&fmt length:sizeof(fmt) atIndex:9];
+          });
+          for (int i = 0; i < 16384; ++i)
+            assert(std::abs(static_cast<float*>(eh.contents)[i] - (!image && i % 4096 < 2048 ? 0.f : 1.f)) < 1e-5f);
+        }
+      }
+      // Physical cell 7 and pooled block 1 rotate at different spatial coordinates.
+      {
+        auto pos = buffer(8 * sizeof(RopePosition)), ones = buffer(512 * 4);
+        auto* coords = static_cast<RopePosition*>(pos.contents);
+        coords[4] = {1, 2, 3, 0};
+        coords[7] = {2, 4, 5, 0};
+        std::fill_n(static_cast<float*>(ones.contents), 512, 1.f);
+        auto check = [&](const auto* data, int cell) {
+          for (int d = 0; d < 32; ++d) {
+            const double angle = coords[cell][d % 3] * std::pow(10000., -d / 32.);
+            assert(std::abs(float(data[d]) - (std::cos(angle) - std::sin(angle))) < 0.001);
+            assert(std::abs(float(data[d + 32]) - (std::cos(angle) + std::sin(angle))) < 0.001);
+          }
+          assert(std::abs(float(data[64]) - 1.f) < 0.001);
+        };
+        for (bool mb : {false, true}) {
+          auto query = buffer(512 * 4), keys = buffer(8 * 256 * 2), values = buffer(8 * 256 * 2);
+          run(mb ? @"q4e_attn_qknorm_rope_kv_mb" : @"q4e_attn_qknorm_rope_kv", 2, 32,
+              [&](auto e) {
+            Q4eRopeParams p{1, 1, 256, 64, 7, 8, 10000.f, 1e-6f, 0};
+            for (int i = 0; i < 5; ++i) [e setBuffer:ones offset:0 atIndex:i];
+            [e setBuffer:query offset:0 atIndex:5];
+            [e setBuffer:keys offset:0 atIndex:6];
+            [e setBuffer:values offset:0 atIndex:7];
+            [e setBytes:&p length:sizeof(p) atIndex:8];
+            [e setBuffer:pos offset:0 atIndex:9];
+          });
+          check(static_cast<f16*>(query.contents), 7);
+          check(static_cast<f16*>(keys.contents) + 7 * 256, 7);
+          assert(static_cast<f16*>(values.contents)[7 * 256] == 1);
+          Q4eIdxParams single{7, 8, 2, 10000.f, 1e-6f};
+          Q4eIdxMbParams batch{7, 1, 2, 2, 10000.f, 1e-6f};
+          run(mb ? @"q4e_idx_q_norm_rope_mb" : @"q4e_idx_q_norm_rope", 1, 128, [&](auto e) {
+            [e setBuffer:ones offset:0 atIndex:0];
+            [e setBuffer:ones offset:0 atIndex:1];
+            [e setBuffer:query offset:0 atIndex:2];
+            if (mb) [e setBytes:&batch length:sizeof(batch) atIndex:3];
+            else [e setBytes:&single length:sizeof(single) atIndex:3];
+            [e setBuffer:pos offset:0 atIndex:4];
+          });
+          check(static_cast<float*>(query.contents), 7);
+          auto raw = buffer(8 * 128 * 2), pool = buffer(2 * 128 * 2);
+          std::fill_n(static_cast<f16*>(raw.contents), 8 * 128, f16(1));
+          batch.start_pos = 1;
+          run(mb ? @"q4e_idx_k_pool_mb" : @"q4e_idx_k_store_pool", 1, 128, [&](auto e) {
+            int i = 0;
+            if (!mb) { [e setBuffer:ones offset:0 atIndex:0]; ++i; }
+            [e setBuffer:ones offset:0 atIndex:i];
+            [e setBuffer:raw offset:0 atIndex:i+1];
+            [e setBuffer:pool offset:0 atIndex:i+2];
+            if (mb) [e setBytes:&batch length:sizeof(batch) atIndex:3];
+            else [e setBytes:&single length:sizeof(single) atIndex:4];
+            [e setBuffer:pos offset:0 atIndex:i+4];
+          });
+          check(static_cast<f16*>(pool.contents) + 128, 4);
+        }
+        std::puts("Qwen4 vision prefix, grid, HC, MTP and six IMRoPE kernels passed");
+      }
       for (uint32_t mode : {0u, 1u, 2u}) {
         const bool mb = mode != 0;
         run(mb ? @"q4e_idx_topk_select_tiered_mb" : @"q4e_idx_topk_select_tiered",

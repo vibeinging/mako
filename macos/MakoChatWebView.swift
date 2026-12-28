@@ -1,7 +1,72 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
+
+enum ChatImageAttachment {
+    static let maxBytes = 20 << 20
+    static let maxCount = 4
+    static let maxLongEdge = 2048
+    static let passthroughMaxBytes = 2_500_000
+    static let losslessPNGMaxBytes = 4 << 20
+
+    static func fromFile(_ url: URL) -> String? {
+        guard url.isFileURL,
+              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentTypeKey]),
+              info.contentType?.conforms(to: .image) == true ||
+                  UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true,
+              info.isRegularFile == true, let size = info.fileSize, size > 0, size <= maxBytes,
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let bytes = try? file.read(upToCount: maxBytes + 1) else { return nil }
+        return dataURL(bytes)
+    }
+
+    static func dataURL(_ bytes: Data) -> String? {
+        let noCache: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard !bytes.isEmpty, bytes.count <= maxBytes,
+              let source = CGImageSourceCreateWithData(bytes as CFData, noCache as CFDictionary),
+              let identifier = CGImageSourceGetType(source),
+              let type = UTType(identifier as String), type.conforms(to: .image),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, noCache as CFDictionary) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...16384).contains(width), (1...16384).contains(height) else { return nil }
+        let mime = type.preferredMIMEType ?? ""
+        let webSafe = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"].contains(mime)
+        let orientation = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
+        let hasAlpha = (properties[kCGImagePropertyHasAlpha] as? Bool) ?? false
+        if webSafe && max(width, height) <= maxLongEdge && bytes.count <= passthroughMaxBytes && orientation == 1 {
+            return "data:\(mime);base64," + bytes.base64EncodedString()
+        }
+        // Apply EXIF orientation and cap long edge at 2048 px (matching ViT 1280-token budget).
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxLongEdge, max(width, height))
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        let preferLossless = ["image/png", "image/webp", "image/gif"].contains(mime) || hasAlpha
+        if preferLossless,
+           let png = bitmap.representation(using: .png, properties: [:]),
+           png.count <= losslessPNGMaxBytes {
+            return "data:image/png;base64," + png.base64EncodedString()
+        }
+        if let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.90]),
+           jpeg.count <= maxBytes {
+            return "data:image/jpeg;base64," + jpeg.base64EncodedString()
+        }
+        guard let png = bitmap.representation(using: .png, properties: [:]),
+              png.count <= maxBytes else { return nil }
+        return "data:image/png;base64," + png.base64EncodedString()
+    }
+}
 
 /// Persistent chromeless WKWebView host for the Chat workspace (`/?embed=chat`).
 /// Kept alive on MakoStore so switching SwiftUI sidebar tabs never reloads or interrupts streaming.
@@ -13,6 +78,7 @@ final class MakoChatWebController: NSObject, WKNavigationDelegate, WKUIDelegate,
     private var expectedPort: Int = 17321
     private var isLoaded = false
     private var didStartLoad = false
+    private var pendingImages: [String] = []
     private var pendingAlias: String?
     private var pendingTheme: String?
 
@@ -60,6 +126,16 @@ final class MakoChatWebController: NSObject, WKNavigationDelegate, WKUIDelegate,
         webView.evaluateJavaScript("window.MakoEmbed?.refresh?.()", completionHandler: nil)
     }
 
+    func attachImageDataURLs(_ urls: [String]) {
+        guard !urls.isEmpty else { return }
+        guard isLoaded, let webView else {
+            pendingImages.append(contentsOf: urls.prefix(ChatImageAttachment.maxCount - pendingImages.count))
+            return
+        }
+        webView.callAsyncJavaScript("window.MakoEmbed?.addImages?.(images)",
+                                    arguments: ["images": urls], in: nil, in: .page, completionHandler: nil)
+    }
+
     func startChat(alias: String?) {
         if !isLoaded {
             pendingAlias = alias
@@ -86,6 +162,8 @@ final class MakoChatWebController: NSObject, WKNavigationDelegate, WKUIDelegate,
             pendingAlias = nil
             startChat(alias: alias)
         }
+        attachImageDataURLs(pendingImages)
+        pendingImages.removeAll()
     }
 
     func webView(
@@ -149,6 +227,35 @@ final class MakoChatWebController: NSObject, WKNavigationDelegate, WKUIDelegate,
             replyHandler(["mode": dark ? "dark" : "light"], nil)
         case "drag-regions":
             replyHandler(true, nil)
+        case "read-pasteboard-images":
+            guard store?.section == .chat else {
+                replyHandler(["images": [String]()], nil)
+                return
+            }
+            let board = NSPasteboard.general
+            let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+            let onlyFiles = body["only_file_urls"] as? Bool ?? false
+            let changeCount = board.changeCount
+            Task {
+                let images = await Task.detached(priority: .userInitiated) {
+                    var urls: [String] = []
+                    for file in files {
+                        if let url = ChatImageAttachment.fromFile(file) { urls.append(url) }
+                        if urls.count == ChatImageAttachment.maxCount { break }
+                    }
+                    return urls
+                }.value
+                guard images.isEmpty, !onlyFiles, board.changeCount == changeCount,
+                      board.availableType(from: [.string]) == nil,
+                      let bytes = board.data(forType: .png) ?? board.data(forType: .tiff) else {
+                    replyHandler(["images": images], nil)
+                    return
+                }
+                let screenshot = await Task.detached(priority: .userInitiated) {
+                    ChatImageAttachment.dataURL(bytes)
+                }.value
+                replyHandler(["images": [screenshot].compactMap { $0 }], nil)
+            }
         case "copy":
             guard let text = body["text"] as? String, text.utf8.count < 1_000_000 else {
                 replyHandler(nil, "内容过大")

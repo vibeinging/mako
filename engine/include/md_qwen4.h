@@ -70,6 +70,14 @@ struct Qwen4LoadOptions {
   std::function<void(const char* subphase, uint32_t done_layers, uint32_t total_layers)> stage_cb;
 };
 
+struct Qwen4VisionSpan {
+  uint32_t start_token_pos = 0; // index of first <|image_pad|> (248056) in prompt_ids
+  uint32_t nx = 0;              // merged width tokens
+  uint32_t ny = 0;              // merged height tokens (num_tokens = nx * ny)
+  uint64_t image_hash = 0;      // non-zero content hash for collision-free prefix cache matching
+  const float* embeddings = nullptr; // [nx * ny * 2048] FP32 (row-major ty, tx)
+};
+
 struct Qwen4GenerateParams {
   uint32_t max_tokens = 512;
   float temperature = 0.0f;      // <= 1e-5f uses lossless blk.40 MTP M=2 greedy!
@@ -81,6 +89,8 @@ struct Qwen4GenerateParams {
   uint32_t checkpoint_pos = 0;   // optional token index to snapshot prompt_ckpt
   bool reuse_prefix_cache = true;
   bool disable_speculative = false; // Force pure M=1 decode (used for zero-reload parity benchmarks)
+  std::vector<Qwen4VisionSpan> vision_spans;
+  bool force_1d_rope = false;    // Single-variable ablation flag: force 1D sequential positions even with images
   const std::atomic<bool>* cancel_flag = nullptr;
   std::function<void(uint32_t done_tokens, uint32_t total_tokens, uint32_t cached_tokens)> prefill_cb;
 };
@@ -170,6 +180,7 @@ class Qwen4Engine {
 
   const Tokenizer& tokenizer() const;
   const Qwen4Stats& stats() const;
+  uint32_t hidden_dim() const;
   const uint8_t* mapped_base() const;
   uint64_t mapped_size() const;
 
@@ -193,7 +204,9 @@ class Qwen4Engine {
   bool eval_logprobs(const std::vector<int32_t>& seq,
                      uint32_t eval_offset,
                      const std::function<void(uint32_t step_idx, const float* logits_f32, uint32_t vocab_size)>& on_step_logits,
-                     std::string& err);
+                     std::string& err,
+                     const std::vector<Qwen4VisionSpan>& vision_spans = {},
+                     bool force_1d_rope = false);
 
  private:
   struct Impl;

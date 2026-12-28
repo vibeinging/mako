@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-var Version = "0.9.0"
+var Version = "1.0.0"
 
 type Server struct {
 	Store          *Store
@@ -469,10 +469,16 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, "第一版尚不支持此接口")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	maxBytes := int64(64 << 20)
+	maxBytesMsg := "请求过大，最多 64 MB"
+	if r.URL.Path == "/v1/embeddings" {
+		maxBytes = 16 << 20
+		maxBytesMsg = "请求过大，最多 16 MB"
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, e := io.ReadAll(r.Body)
 	if e != nil {
-		problem(w, 413, "请求过大，最多 16 MB")
+		problem(w, 413, maxBytesMsg)
 		return
 	}
 	var body map[string]json.RawMessage

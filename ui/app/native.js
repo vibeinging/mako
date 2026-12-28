@@ -135,6 +135,12 @@
     return Number.isFinite(value) && value >= 0 && value <= 1 ? `${Math.round(value * 100)}%` : '—';
   }
 
+  function visionBadge(item) {
+    if (item?.vision_loaded) return '视觉已加载';
+    if (item?.vision_capable) return '视觉就绪';
+    return item?.vision ? '视觉' : '';
+  }
+
   function kvBadge(status) {
     const kv = status?.flash_kv;
     if (kv?.active !== true) return '';
@@ -286,6 +292,7 @@
       estimateSlimPreset,
       formatFraction,
       memorySettings,
+      visionBadge,
       kvBadge,
       softMoeBadge,
       kvSettings,
@@ -312,7 +319,41 @@
     }
   }
 
+  // Lite polls omit the model list. Fetch it once per native account and
+  // imported model set, without replacing newer residency data on completion.
+  let catalogKey = '';
+  let catalog = [];
+  function syncCatalog(next) {
+    const key = next?.running && next.account_id
+      ? JSON.stringify([next.account_id, next.imported_models?.map(r => r.model)]) : '';
+    if (next?.models?.length) {
+      catalogKey = key;
+      catalog = next.models;
+      return;
+    }
+    if (key === catalogKey) return;
+    catalogKey = key;
+    catalog = [];
+    if (!key || !next.imported_models?.length) return;
+    api('native/status').then(result => {
+      if (catalogKey !== key || result.account_id !== next.account_id) return;
+      catalog = result.models || [];
+      rerenderActiveViews();
+      window.MakoChat?.onStateUpdate?.();
+    }).catch(() => { if (catalogKey === key) catalogKey = ''; });
+  }
+
+  function routeVision(route) {
+    if (!route || !data?.account_id || route.account_id !== data.account_id) return undefined;
+    const st = data.status;
+    if (st?.loaded_model === route.model && st.vision_capable === true) return true;
+    const model = catalog.find(item => item.id === route.model);
+    // NativeModelInfo omits the zero-value boolean on known catalog entries.
+    return model ? model.vision === true : undefined;
+  }
+
   function acceptStatus(next) {
+    syncCatalog(next);
     data = next;
     const info = residencySummary(data);
     if (info) {
@@ -332,6 +373,12 @@
     const res = await api('native/status?models=0');
     acceptStatus(res);
     return res;
+  }
+
+  // The native model row has a single extension slot shared with the slim action.
+  function modelExtrasHtml(model) {
+    const badge = routeVision({ account_id: data?.account_id, model }) ? '<span class="tag">视觉</span>' : '';
+    return badge + slimButtonHtml(model);
   }
 
   function slimButtonHtml(model, manual = false) {
@@ -359,7 +406,7 @@
     }
     const kvSelected = st?.kv_mode === 'flash_kv' ? `flash_kv:${st.kv_quant || 'fp16'}` : st?.kv_mode || 'auto';
     const kvOptions = [['auto', '自动'], ['full', '全驻留'], ['flash_kv:fp16', 'Flash-KV (FP16)'], ['flash_kv:q8_0', 'Flash-KV (Q8)']];
-    const badges = [kvBadge(st), softMoeBadge(st)].filter(Boolean);
+    const badges = [visionBadge(st), kvBadge(st), softMoeBadge(st)].filter(Boolean);
     const cache = info?.expertCache;
     const model = profiles.has(info?.model) ? info.model :
       data?.imported_models?.find(route => profiles.has(route.model))?.model;
@@ -583,6 +630,7 @@
     return `<span class="chat-resident-pill" title="当前驻留于统一内存：${escapeHtml(info.model)}">
       <span class="status-dot"></span>
       <span class="mono">驻留 ${escapeHtml(memText)}</span>
+      ${visionBadge(data.status) ? `<span>${visionBadge(data.status)}</span>` : ''}
       <button type="button" class="chat-resident-release" data-native-action="unload" ${disabled ? 'disabled' : ''} title="卸载模型并释放统一内存">${btnText}</button>
     </span>`;
   }
@@ -679,12 +727,13 @@
     },
     loadedModel: () => (data?.running ? (data?.status?.loaded_model || '') : ''),
     currentState: () => data,
+    routeVision,
     residencyInfo: () => residencySummary(data),
     loadingInfo: () => loadingSummary(data),
     busyKind: () => busyAction,
     sidebarCardHtml,
     memoryControlsHtml,
-    slimButtonHtml,
+    slimButtonHtml: modelExtrasHtml,
     chatPillHtml,
     syncButtonHtml,
   };

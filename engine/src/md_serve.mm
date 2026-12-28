@@ -45,6 +45,7 @@ namespace mdock { class ExpertProfile; }
 
 #ifndef MD_SERVE_MOCK_ONLY
 #include "md_embed.h"
+#include "md_vision.h"
 #endif
 #include "md_gguf.h"
 #include "md_llm.h"
@@ -1257,7 +1258,7 @@ class StopSequenceFilter {
 // 5. HTTP/1.1 Framing & Socket Helpers
 // ============================================================================
 constexpr size_t kMaxHttpHeaderBytes = 64 * 1024;
-constexpr size_t kMaxHttpBodyBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxHttpBodyBytes = 64 * 1024 * 1024;
 
 struct HttpRequest {
   std::string method;
@@ -1428,7 +1429,7 @@ bool read_chunked_body(int fd, std::string& raw, size_t offset, std::string& out
     }
     if (chunk_size > kMaxHttpBodyBytes || out_body.size() + chunk_size > kMaxHttpBodyBytes) {
       err_status = 413;
-      err = "request body exceeds 16 MiB limit";
+      err = "request body exceeds 64 MiB limit";
       return false;
     }
     const size_t need_total = static_cast<size_t>(chunk_size) + 2;  // chunk + \r\n
@@ -1535,7 +1536,7 @@ bool read_http_request(int fd, HttpRequest& req, const std::atomic<bool>& stop_f
     }
     if (content_len > kMaxHttpBodyBytes) {
       err_status = 413;
-      err = "request body exceeds 16 MiB limit";
+      err = "request body exceeds 64 MiB limit";
       return false;
     }
     const size_t cl_sz = static_cast<size_t>(content_len);
@@ -1581,6 +1582,9 @@ auto load_stage_callback(EngineStatus& st, std::mutex& mu) {
 
 json::Value status_to_json(const EngineStatus& st) {
   json::Value ls = json::Value::object();
+  ls.set("image_count", json::Value::integer(st.last_stats.image_count));
+  ls.set("image_tokens", json::Value::integer(st.last_stats.image_tokens));
+  ls.set("vision_ms", json::Value::number(st.last_stats.vision_ms));
   ls.set("prompt_tokens", json::Value::integer(st.last_stats.prompt_tokens));
   ls.set("cached_prefix_tokens", json::Value::integer(st.last_stats.cached_prefix_tokens));
   ls.set("generated_tokens", json::Value::integer(st.last_stats.generated_tokens));
@@ -1621,6 +1625,10 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("spec_mode", json::Value::string(st.spec_mode.empty() ? "none" : st.spec_mode));
   root.set("mean_accept_len", json::Value::number(st.mean_accept_len));
   root.set("draft_accept_rate", json::Value::number(st.draft_accept_rate));
+  root.set("vision_capable", json::Value::boolean(st.vision_capable));
+  root.set("vision_loaded", json::Value::boolean(st.vision_loaded));
+  root.set("vision_gpu_bytes", json::Value::integer(st.vision_gpu_bytes));
+  root.set("mmproj_name", json::Value::string(std::filesystem::path(st.mmproj_name).filename().string()));
   root.set("memory_pressure", json::Value::string(st.memory_pressure));
   using json::Value;
   root.set("memory_mode", Value::string(st.memory_mode));
@@ -1720,6 +1728,7 @@ json::Value model_info_to_json(const LocalModelInfo& m) {
   obj.set("size_label", json::Value::string(m.size_label));
   obj.set("size_bytes", json::Value::integer(static_cast<int64_t>(m.size_bytes)));
   obj.set("source", json::Value::string(m.source));
+  obj.set("vision", json::Value::boolean(m.vision));
   obj.set("supported", json::Value::boolean(m.supported));
   obj.set("external_volume", json::Value::boolean(m.external_volume));
   return obj;
@@ -1921,6 +1930,98 @@ std::string build_sse_final_chunk(const std::string& id, int64_t created, const 
   return "data: " + json::stringify(root) + "\n\n";
 }
 
+constexpr char kMediaError[] =
+    "image/audio content blocks are not supported by text-only models without an active vision projector";
+
+bool image_mime(std::string_view mime) {
+  if (mime.size() <= 6 || to_lower_ascii(mime.substr(0, 6)) != "image/") return false;
+  return mime.substr(6).find_first_not_of(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$&^_.+-") == std::string_view::npos;
+}
+
+bool decode_data_url_strict(std::string_view input, std::vector<uint8_t>& bytes,
+                            std::string& err, bool raw = false) {
+  err = "invalid image data URL or base64";
+  if (raw && input.find(':') != input.npos) return false;
+#ifndef MD_SERVE_MOCK_ONLY
+  err.clear();
+  return VisionProjector::decode_image_data_url(input, bytes, err, raw);
+#else
+  if (!raw) {
+    const auto comma = input.find(',');
+    const auto semi = input.find(';');
+    if (comma == input.npos || semi == input.npos || semi < 5 || comma < semi + 7 ||
+        to_lower_ascii(input.substr(0, 5)) != "data:" ||
+        !image_mime(input.substr(5, semi - 5)) ||
+        to_lower_ascii(input.substr(comma - 7, 7)) != ";base64") return false;
+    for (size_t pos = semi; pos < comma - 7;) {
+      const size_t next = input.find(';', pos + 1);
+      const auto param = input.substr(pos + 1, next - pos - 1);
+      const auto eq = param.find('=');
+      if (!eq || eq == param.npos || eq + 1 == param.size() ||
+          std::any_of(param.begin(), param.end(), [](unsigned char c) { return c < 33 || c > 126; }))
+        return false;
+      pos = next;
+    }
+    input.remove_prefix(comma + 1);
+  }
+  // Mirror the projector validator without linking Metal or ImageIO into the mock.
+  constexpr size_t limit = 32u << 20;
+  bytes.clear();
+  bytes.reserve(std::min(limit, input.size() / 4 * 3));
+  uint32_t acc = 0;
+  unsigned bits = 0, padding = 0;
+  for (unsigned char c : input) {
+    if (c == ' ' || (c >= '\t' && c <= '\r')) continue;
+    if (c == '=') {
+      if (++padding > 2) return false;
+      continue;
+    }
+    if (padding) return false;
+    unsigned value;
+    if (c >= 'A' && c <= 'Z') value = c - 'A';
+    else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+    else if (c >= '0' && c <= '9') value = c - '0' + 52;
+    else if (c == '+' || c == '/') value = c == '+' ? 62 : 63;
+    else return false;
+    acc = (acc << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      if (bytes.size() == limit) return false;
+      bits -= 8;
+      bytes.push_back(static_cast<uint8_t>(acc >> bits));
+    }
+  }
+  if (bytes.empty() || bits != 2 * padding || (acc & ((1u << bits) - 1))) return false;
+  err.clear();
+  return true;
+#endif
+}
+
+bool parse_image_part(const json::Value& part, const std::string& type,
+                      std::vector<uint8_t>& bytes, std::string& err) {
+  err = kMediaError;
+  if (type == "image") {
+    const auto* source = part.get("source");
+    if (source) {
+      const auto* kind = source->get("type");
+      if (!kind || !kind->is_string() || kind->s != "base64" || !source->get("media_type")) return false;
+    } else {
+      source = &part;
+    }
+    if (const auto* mime = source->get("media_type"); mime && (!mime->is_string() || !image_mime(mime->s))) {
+      err = "expected image MIME type";
+      return false;
+    }
+    const auto* data = source->get("data");
+    return data && data->is_string() && decode_data_url_strict(data->s, bytes, err, true);
+  }
+  const auto* url = part.get("image_url");
+  if (!url && type == "input_image") url = part.get("input_image");
+  if (url && url->is_object()) url = url->get("url");
+  return url && url->is_string() && decode_data_url_strict(url->s, bytes, err);
+}
+
 bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& err) {
   if (!body.is_object()) {
     err = "request body must be a JSON object";
@@ -1932,6 +2033,14 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
     return false;
   }
   req.model = model_v->s;
+  req.images.clear();
+  if (const auto* limit = body.get("max_image_tokens")) {
+    if (!limit->is_int() || limit->i < 64 || limit->i > 2116) {
+      err = "max_image_tokens must be an integer in [64, 2116]";
+      return false;
+    }
+    req.max_image_tokens = static_cast<uint32_t>(limit->i);
+  }
 
   const json::Value* msgs_v = body.get("messages");
   if (!msgs_v || !msgs_v->is_array() || msgs_v->arr.empty()) {
@@ -1961,14 +2070,29 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
             return false;
           }
           const auto* pt = part.get("type");
-          for (const char* media : {"image_url", "input_image", "image", "input_audio", "audio_url", "video_url"}) {
+          for (const char* media : {"input_audio", "audio_url", "video_url", "video"}) {
             if (part.get(media) || (pt && pt->is_string() && pt->s == media)) {
-              err = "image/audio content blocks are not supported by text-only models without an active vision projector";
+              err = kMediaError;
               return false;
             }
           }
           if (pt && !pt->is_string()) {
             err = "message content part type must be a string";
+            return false;
+          }
+          if (pt && (pt->s == "image_url" || pt->s == "input_image" || pt->s == "image")) {
+            if (req.images.size() >= 16) {
+              err = "at most 16 images are allowed per request";
+              return false;
+            }
+            std::vector<uint8_t> bytes;
+            if (!parse_image_part(part, pt->s, bytes, err)) return false;
+            turn.parts.push_back({ChatContentPart::Kind::Image, "", static_cast<uint32_t>(req.images.size())});
+            req.images.push_back(std::move(bytes));
+            continue;
+          }
+          if (part.get("image_url") || part.get("input_image") || part.get("image")) {
+            err = kMediaError;
             return false;
           }
           if (pt && pt->s != "text" && pt->s != "input_text") {
@@ -1980,6 +2104,7 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
             err = "message content part text must be a string";
             return false;
           }
+          turn.parts.push_back({ChatContentPart::Kind::Text, tx->s, 0});
           turn.content.append(tx->s);
         }
       } else if (!c->is_null()) {
@@ -2360,6 +2485,46 @@ struct ServeServer::Impl {
 
 #ifndef MD_SERVE_MOCK_ONLY
   std::unique_ptr<Qwen4Engine> qwen4;
+  std::unique_ptr<VisionProjector> vision_proj;
+  std::string active_mmproj_path;
+
+  static std::string compatible_projector(const std::string& model, const std::string& blob,
+                                          uint32_t expected_dim) {
+    if (!expected_dim) return {};
+    auto path = resolve_mmproj_path(model, blob, expected_dim);
+    VisionModelInfo info;
+    std::string err;
+    if (path.empty() || !VisionProjector::probe_metadata(path, expected_dim, info, err)) return {};
+    return path;
+  }
+
+  // Caller holds infer_mu, including during pressure-driven eviction.
+  void release_vision_locked() {
+    vision_proj.reset();
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.vision_loaded = false;
+      status.vision_gpu_bytes = 0;
+    }
+    refresh_expert_status();
+  }
+
+  bool load_vision_locked(std::string& err) {
+    if (vision_proj) return true;
+    const uint32_t expected_dim = qwen4 ? qwen4->hidden_dim() : 2048u;
+    auto projector = std::make_unique<VisionProjector>();
+    if (!projector->load(active_mmproj_path, shader_dir + "/md_vision_kernels.metal",
+                         cache_dir + "/md_vision_kernels.binarchive", expected_dim, err)) return false;
+    vision_proj = std::move(projector);
+    {
+      std::lock_guard<std::mutex> lk(status_mu);
+      status.vision_loaded = true;
+      status.vision_gpu_bytes = vision_proj->gpu_bytes();
+    }
+    refresh_expert_status();
+    return true;
+  }
+
   std::unique_ptr<NativeLlmEngine> llm;
   std::unique_ptr<NativeEmbedEngine> embed_eng;
 #endif
@@ -2392,8 +2557,10 @@ struct ServeServer::Impl {
       const auto flash = qwen4->flash_kv_stats();
       const auto slim = qwen4->slim_readiness();
       const auto& st = qwen4->stats();
+      const uint64_t vbytes = vision_proj ? vision_proj->gpu_bytes() : 0;
       std::lock_guard<std::mutex> lk(status_mu);
-      status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes;
+      status.vision_gpu_bytes = vbytes;
+      status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes + vbytes;
       status.expert_cache = cache;
       status.flash_kv = flash;
       status.soft_moe = soft;
@@ -2861,6 +3028,8 @@ struct ServeServer::Impl {
   void unload_locked() {
     stop_warmer();
 #ifndef MD_SERVE_MOCK_ONLY
+    vision_proj.reset();
+    active_mmproj_path.clear();
     qwen4.reset();
     llm.reset();
     embed_eng.reset();
@@ -2871,6 +3040,10 @@ struct ServeServer::Impl {
     active_enable_ngram = true;
 
     std::lock_guard<std::mutex> lk(status_mu);
+    status.vision_capable = false;
+    status.vision_loaded = false;
+    status.vision_gpu_bytes = 0;
+    status.mmproj_name.clear();
     status.loaded_model.clear();
     status.arch.clear();
     status.external_volume = false;
@@ -2921,6 +3094,8 @@ struct ServeServer::Impl {
         std::lock_guard<std::mutex> lk(status_mu);
         status.loaded_model = model;
         status.arch = item.arch;
+        status.vision_capable = item.vision;
+        if (item.vision) status.mmproj_name = std::filesystem::path(item.mmproj_path).filename().string();
         status.external_volume = item.external_volume;
         status.mtp_enabled = enable_mtp;
         return true;
@@ -3071,6 +3246,7 @@ struct ServeServer::Impl {
       const auto& st = eng->stats();
       const auto flash = eng->flash_kv_stats();
       const auto soft = eng->soft_moe_stats();
+      active_mmproj_path = compatible_projector(model, blob_path, eng->hidden_dim());
       qwen4 = std::move(eng);
       active_model = model;
       active_arch = arch;
@@ -3081,6 +3257,8 @@ struct ServeServer::Impl {
         std::lock_guard<std::mutex> lk(status_mu);
         status.loaded_model = model;
         status.arch = arch;
+        status.vision_capable = !active_mmproj_path.empty();
+        status.mmproj_name = std::filesystem::path(active_mmproj_path).filename().string();
         status.external_volume = st.external_volume;
         status.warm_done_bytes = st.prewarm_target_bytes;
         status.warm_total_bytes = st.prewarm_target_bytes;
@@ -3207,6 +3385,7 @@ struct ServeServer::Impl {
 
   void trim_if_pending() {
     if (!pending_trim.exchange(false)) return;
+    release_vision_locked();
     if (qwen4) {
       qwen4->clear_prefix_cache();
       qwen4->trim_expert_cache(0.60);
@@ -3251,6 +3430,14 @@ struct ServeServer::Impl {
             }
           }
         }
+#ifndef MD_SERVE_MOCK_ONLY
+        else {
+          dispatch_async(self->trim_queue, ^{
+            std::lock_guard<std::mutex> lk(self->infer_mu);
+            self->release_vision_locked();
+          });
+        }
+#endif
       } else if (flags & DISPATCH_MEMORYPRESSURE_WARN) {
         {
           std::lock_guard<std::mutex> lk(self->status_mu);
@@ -3801,6 +3988,19 @@ struct ServeServer::Impl {
       return;
     }
 
+    parsed = {};  // Release the base64 payload before queueing or loading weights.
+    if (!req.images.empty() && config.chat_handler) {
+      bool capable;
+      {
+        std::lock_guard<std::mutex> lk(status_mu);
+        capable = status.loaded_model == req.model && status.vision_capable;
+      }
+      if (!capable) {
+        send_error_response(fd, 400, kMediaError, "invalid_request_error");
+        return;
+      }
+    }
+
     // Clear socket read timeout during generation so disconnect watcher uses poll cleanly.
     struct timeval no_to {};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_to, sizeof(no_to));
@@ -3810,11 +4010,13 @@ struct ServeServer::Impl {
 #ifndef MD_SERVE_MOCK_ONLY
     if (!config.chat_handler) {
       bool need_check = false;
+      bool vision_capable = false;
       std::string loaded_arch;
       {
         std::lock_guard<std::mutex> slk(status_mu);
         need_check = (status.loaded_model != req.model);
         loaded_arch = status.arch;
+        vision_capable = status.vision_capable;
       }
       if (!need_check && NativeEmbedEngine::is_supported_embed_arch(loaded_arch)) {
         send_error_response(
@@ -3841,6 +4043,14 @@ struct ServeServer::Impl {
           return;
         }
         const bool is_qwen4 = (pre_arch == "qwen4exp");
+        if (!req.images.empty() && is_qwen4) {
+          GgufFile pre_g;
+          std::string dim_err;
+          const uint32_t pre_dim =
+              pre_g.open(pre_blob, dim_err) ? uint32_t(pre_g.get_u64(pre_arch + ".embedding_length")) : 0u;
+          vision_capable =
+              (pre_dim == 2048u) && !compatible_projector(req.model, pre_blob, pre_dim).empty();
+        }
         const bool is_std_llm = (pre_arch == "llama" || pre_arch == "qwen2" || pre_arch == "qwen3" ||
                                  pre_arch == "qwen3moe" || pre_arch == "qwen2moe");
         if (!is_qwen4 && !is_std_llm) {
@@ -3850,6 +4060,10 @@ struct ServeServer::Impl {
               "invalid_request_error");
           return;
         }
+      }
+      if (!req.images.empty() && !vision_capable) {
+        send_error_response(fd, 400, kMediaError, "invalid_request_error");
+        return;
       }
     }
 #endif
@@ -4157,6 +4371,26 @@ struct ServeServer::Impl {
     std::string gen_err;
     bool gen_ok = false;
 
+    auto vision_error = [&](int code, const std::string& message) {
+      if (req.stream) send_safe(build_sse_error_chunk(message));
+      else send_error_response(fd, code, message, code == 400 ? "invalid_request_error" : "server_error");
+    };
+    if (!req.images.empty()) {
+      // The resident model may have changed while waiting for infer_mu.
+      bool capable = active_model == req.model;
+#ifndef MD_SERVE_MOCK_ONLY
+      if (!config.chat_handler) capable = capable && qwen4 && !active_mmproj_path.empty();
+#endif
+      if (config.chat_handler) {
+        std::lock_guard<std::mutex> lk(status_mu);
+        capable = capable && status.vision_capable;
+      }
+      if (!capable) return vision_error(400, kMediaError);
+      stats.image_count = static_cast<uint32_t>(req.images.size());
+      if (req.stream && !send_safe(build_sse_stage_chunk(comp_id, created, req.model, "vision_encode", 0, 0)))
+        return;
+    }
+
     if (config.chat_handler) {
       gen_ok = config.chat_handler(req, *cancel_flag, prompt_starts_in_think, on_raw_piece,
                                    stats, gen_err);
@@ -4177,10 +4411,44 @@ struct ServeServer::Impl {
       }
 
       if (qwen4) {
+        // Keep the backing storage alive through synchronous prefill and generation.
+        std::vector<VisionEmbedding> features(req.images.size());
+        if (!features.empty()) {
+          if (cancel_flag->load()) return;
+          if (!load_vision_locked(gen_err)) return vision_error(500, "vision projector load failed");
+          VisionEncodeOptions opts;
+          opts.max_image_tokens = req.max_image_tokens;
+          const uint32_t llm_dim = qwen4->hidden_dim();
+          for (size_t i = 0; i < features.size(); ++i) {
+            if (cancel_flag->load()) return;
+            auto& feature = features[i];
+            const auto& bytes = req.images[i];
+            if (!vision_proj->encode_image_bytes(bytes.data(), bytes.size(), opts, feature, gen_err))
+              return vision_error(400, gen_err.empty() ? "image encoding failed" : gen_err);
+            const uint64_t count = uint64_t(feature.nx) * feature.ny;
+            if (!count || count > 2116 || !feature.image_hash || !llm_dim ||
+                feature.embeddings.size() != count * llm_dim)
+              return vision_error(500, "invalid vision embedding");
+            fmt_opts.image_token_counts.push_back(feature.num_tokens());
+            stats.image_tokens += feature.num_tokens();
+            stats.vision_ms += feature.decode_resize_ms + feature.vit_gpu_ms;
+          }
+          refresh_expert_status();
+          if (cancel_flag->load()) return;
+        }
         FormattedChatPrompt prompt = qwen4->tokenizer().encode_chat_messages(req.messages, fmt_opts);
         prompt_starts_in_think = prompt.prompt_starts_in_think;
 
         Qwen4GenerateParams gp;
+        if (prompt.image_spans.size() != features.size())
+          return vision_error(500, "image count does not match prompt");
+        for (const auto& span : prompt.image_spans) {
+          if (span.image_index >= features.size() || span.num_tokens != features[span.image_index].num_tokens())
+            return vision_error(500, "invalid prompt image span");
+          const auto& feature = features[span.image_index];
+          gp.vision_spans.push_back({span.start_token_pos, feature.nx, feature.ny,
+                                     feature.image_hash, feature.embeddings.data()});
+        }
         gp.max_tokens = req.max_tokens;
         gp.temperature = req.temperature;
         gp.top_k = req.top_k;
@@ -4344,8 +4612,11 @@ struct ServeServer::Impl {
     refresh_expert_status();
 #endif
     // Record latest engine stats even on partial/cancelled runs if any work happened.
-    if (stats.prompt_tokens > 0 || stats.generated_tokens > 0) {
+    if (stats.prompt_tokens > 0 || stats.generated_tokens > 0 || stats.image_count > 0) {
       std::lock_guard<std::mutex> slk(status_mu);
+      status.last_stats.image_count = stats.image_count;
+      status.last_stats.image_tokens = stats.image_tokens;
+      status.last_stats.vision_ms = stats.vision_ms;
       status.last_stats.prompt_tokens = stats.prompt_tokens;
       status.last_stats.cached_prefix_tokens = stats.cached_prefix_tokens;
       status.last_stats.generated_tokens = stats.generated_tokens;

@@ -1778,7 +1778,7 @@ struct UpdateSheet: View {
     }
 
     var body: some View {
-        let curVer = upd?.currentVersion ?? store.appState?.version ?? "0.9.0"
+        let curVer = upd?.currentVersion ?? store.appState?.version ?? "1.0.0"
         let state = upd?.state ?? "idle"
         let rel = upd?.release
         let hasDigest = !(rel?.sha256 ?? "").isEmpty

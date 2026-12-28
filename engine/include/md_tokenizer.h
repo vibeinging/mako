@@ -20,6 +20,12 @@ struct ToolCallMessage {
   std::string arguments_json;        // compact JSON object string for ChatML/Qwen3/Llama rendering
 };
 
+struct ChatContentPart {
+  enum class Kind { Text, Image } kind = Kind::Text;
+  std::string text;
+  uint32_t image_index = 0; // index into request's decoded image list
+};
+
 struct ChatTurn {
   std::string role = "";              // "system", "developer", "user", "assistant", "tool"
   std::string content = "";
@@ -27,6 +33,7 @@ struct ChatTurn {
   std::string tool_call_id = "";
   std::string tool_name = "";
   std::vector<ToolCallMessage> tool_calls = {};
+  std::vector<ChatContentPart> parts = {}; // when non-empty, rendered in exact order instead of flat content
 };
 
 struct ChatFormatOptions {
@@ -36,10 +43,17 @@ struct ChatFormatOptions {
   bool add_generation_prompt = true;
   std::vector<std::string> tools_json;
   std::string tool_choice;           // "", "auto", "none", "required", or "function:<name>"
+  std::vector<uint32_t> image_token_counts; // merged visual token count (nx * ny) per image_index
 };
 
 struct FormattedChatPrompt {
+  struct ImageTokenSpan {
+    uint32_t image_index = 0;
+    uint32_t start_token_pos = 0; // index of first <|image_pad|> in token_ids
+    uint32_t num_tokens = 0;
+  };
   std::vector<int32_t> token_ids;
+  std::vector<ImageTokenSpan> image_spans;
   bool prompt_starts_in_think = false; // true when "<|im_start|>assistant\n<think>" was appended without "</think>"
   uint32_t prefix_checkpoint_pos = 0;  // token count right before the final user or tool turn (ideal checkpoint boundary)
 };

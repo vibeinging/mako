@@ -164,6 +164,9 @@ struct LastStats {
   uint32_t dflash_accepted = 0;
   uint32_t ngram_drafted = 0;
   uint32_t ngram_accepted = 0;
+  uint32_t image_count = 0;
+  uint32_t image_tokens = 0;
+  double vision_ms = 0.0;
 };
 
 struct EngineStatus {
@@ -205,6 +208,10 @@ struct EngineStatus {
   FlashKvStats flash_kv;
   SlimReadiness slim;
   uint64_t model_fingerprint = 0;
+  bool vision_capable = false;
+  bool vision_loaded = false;
+  uint64_t vision_gpu_bytes = 0;
+  std::string mmproj_name;
 };
 
 struct EmbedRequest {
@@ -235,6 +242,8 @@ struct ChatRequest {
   bool include_usage = true;
   std::vector<ToolDefinition> tools;
   std::string tool_choice;
+  std::vector<std::vector<uint8_t>> images;
+  uint32_t max_image_tokens = 1280;
 };
 
 struct ChatCompletionStats {
@@ -255,6 +264,9 @@ struct ChatCompletionStats {
   uint32_t dflash_accepted = 0;
   uint32_t ngram_drafted = 0;
   uint32_t ngram_accepted = 0;
+  uint32_t image_count = 0;
+  uint32_t image_tokens = 0;
+  double vision_ms = 0.0;
   bool hit_max_tokens = false;
   bool cancelled = false;
 };

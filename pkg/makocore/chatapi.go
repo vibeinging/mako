@@ -33,9 +33,9 @@ type chatRequest struct {
 	Regenerate     bool              `json:"regenerate,omitempty"`
 }
 
-// chatStageSnapshot represents real-time pre-header lifecycle telemetry served
-// by GET /api/chat/stage?id=<X-Mako-Request-Id> while POST /api/chat waits for
-// engine wake-up or upstream response headers (e.g., Ollama cold GGUF load).
+// chatStageSnapshot represents real-time request lifecycle telemetry served
+// by GET /api/chat/stage?id=<X-Mako-Request-Id> during engine wake-up,
+// connection setup and upstream SSE processing.
 type chatStageSnapshot struct {
 	Phase          string `json:"phase"`
 	Subphase       string `json:"subphase,omitempty"`
@@ -348,12 +348,23 @@ func (s *Server) chatMessages(w http.ResponseWriter, id string) {
 func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	// Images ride inside base64 content parts, so the panel needs far more room
 	// than the 512 KB management limit.
-	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 	var in chatRequest
-	if e := json.NewDecoder(r.Body).Decode(&in); e != nil {
+	decoder := json.NewDecoder(r.Body)
+	decodeErr := decoder.Decode(&in)
+	if decodeErr == nil {
+		// Consume trailing whitespace through MaxBytesReader, including chunked requests.
+		if _, err := decoder.Token(); err != io.EOF {
+			decodeErr = err
+			if err == nil {
+				decodeErr = errors.New("unexpected trailing JSON")
+			}
+		}
+	}
+	if decodeErr != nil {
 		var tooLarge *http.MaxBytesError
-		if errors.As(e, &tooLarge) {
-			problem(w, 413, "对话内容过大，最多 20 MB")
+		if errors.As(decodeErr, &tooLarge) {
+			problem(w, 413, "对话内容过大，最多 64 MiB")
 		} else {
 			problem(w, 400, "请求数据不正确")
 		}
@@ -600,7 +611,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	tr.WriteHeader(200)
 	rc := http.NewResponseController(tr)
 	_ = rc.Flush()
-	collector := &chatCollector{sse: strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")}
+	collector := &chatCollector{stage: stageTrack, sse: strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")}
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)
@@ -633,6 +644,7 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 // chatCollector mirrors usageObserver's line handling but accumulates the
 // assistant reply itself so the finished turn can be persisted server-side.
 type chatCollector struct {
+	stage        *chatStageTracker
 	line         []byte
 	body         []byte
 	bodyTooLarge bool
@@ -673,7 +685,9 @@ func (c *chatCollector) handleLine(raw []byte) {
 		return
 	}
 	var ev struct {
-		Choices []struct {
+		Stage       json.RawMessage `json:"x_mako_stage"`
+		LegacyStage json.RawMessage `json:"x_modeldock_stage"`
+		Choices     []struct {
 			Delta struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
@@ -687,6 +701,20 @@ func (c *chatCollector) handleLine(raw []byte) {
 	}
 	if json.Unmarshal(data, &ev) != nil {
 		return
+	}
+	rawStage := ev.Stage
+	if rawStage == nil {
+		rawStage = ev.LegacyStage
+	}
+	var stage chatStageSnapshot
+	if c.stage != nil && len(rawStage) != 0 && json.Unmarshal(rawStage, &stage) == nil {
+		switch stage.Phase {
+		case "queued", "loading", "vision_encode", "prefill":
+			prev := c.stage.snapshot()
+			stage.Provider, stage.LocalEngine = prev.Provider, prev.LocalEngine
+			stage.ColdLoad = prev.ColdLoad || stage.Phase == "loading"
+			c.stage.set(stage)
+		}
 	}
 	for i := range ev.Choices {
 		c.text.WriteString(ev.Choices[i].Delta.Content)
@@ -725,7 +753,7 @@ func (c *chatCollector) finish() {
 }
 
 func validChatContent(raw json.RawMessage) bool {
-	if len(raw) == 0 || len(raw) > 20<<20 {
+	if len(raw) == 0 || len(raw) > 64<<20 {
 		return false
 	}
 	var text string

@@ -793,11 +793,42 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
     }
   };
 
+  auto append_turn_content = [&](const ChatTurn& msg) {
+    if (msg.parts.empty()) {
+      append_text(msg.content);
+      return;
+    }
+    for (const auto& part : msg.parts) {
+      if (part.kind == ChatContentPart::Kind::Text) {
+        append_text(part.text);
+        continue;
+      }
+      const auto idx = part.image_index;
+      const uint32_t count = idx < opts.image_token_counts.size() ? opts.image_token_counts[idx] : 0u;
+      auto marker = [&](const char* name) {
+        auto it = token_to_id_.find(name);
+        if (it != token_to_id_.end()) out.token_ids.push_back(it->second);
+        else append_text(name);
+      };
+      marker("<|vision_start|>");
+      out.image_spans.push_back({idx, static_cast<uint32_t>(out.token_ids.size()), count});
+      auto pad = token_to_id_.find("<|image_pad|>");
+      out.token_ids.insert(out.token_ids.end(), count, pad == token_to_id_.end() ? 248056 : pad->second);
+      marker("<|vision_end|>");
+    }
+  };
+
+  const bool has_media = std::any_of(messages.begin(), messages.end(), [](const ChatTurn& turn) {
+    return std::any_of(turn.parts.begin(), turn.parts.end(), [](const ChatContentPart& part) {
+      return part.kind == ChatContentPart::Kind::Image;
+    });
+  });
+
   // Reorder contiguous role == "tool" runs to match the preceding assistant message's
   // tool_calls[].id order whenever every tool_call_id in the run resolves.
   std::vector<size_t> order(messages.size());
   for (size_t i = 0; i < messages.size(); ++i) order[i] = i;
-  for (size_t i = 0; i < messages.size();) {
+  for (size_t i = 0; !has_media && i < messages.size();) {
     if (messages[i].role != "tool") {
       ++i;
       continue;
@@ -919,15 +950,15 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
       std::string role = (msg.role == "developer") ? "system" : msg.role;
       if (role == "system" || role == "user") {
         append_special("<|im_start|>" + role + "\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         append_special("<|im_end|>\n");
       } else if (role == "assistant") {
         std::string trimmed_reasoning = trim_ws(msg.reasoning_content);
-        std::string trimmed_content = trim_ws(msg.content);
         append_special("<|im_start|>assistant\n<think>");
         append_text(trimmed_reasoning);
         append_special("</think>");
-        append_text(trimmed_content);
+        if (msg.parts.empty()) append_text(trim_ws(msg.content));
+        else append_turn_content(msg);
         for (const auto& tc : msg.tool_calls) {
           append_special("<tool_call>");
           append_text("\n<function=" + tc.name + ">\n");
@@ -940,13 +971,13 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
         append_special("<|im_end|>\n");
       } else if (role == "tool") {
         append_special("<|im_start|>tool\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         append_special("\n<|im_end|>\n");
       } else {
         append_special("<|im_start|>");
         append_text(role);
         append_special("\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         append_special("<|im_end|>\n");
       }
     }
@@ -964,7 +995,7 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
   }
 
   auto emit_json_tool_calls = [&](const ChatTurn& msg) {
-    bool need_nl = !msg.content.empty();
+    bool need_nl = (!msg.parts.empty() || !msg.content.empty());
     for (const auto& tc : msg.tool_calls) {
       if (need_nl) append_text("\n");
       need_nl = true;
@@ -995,13 +1026,13 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
         append_special("<|im_start|>user\n");
         append_tag("<tool_response>");
         append_text("\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         append_text("\n");
         append_tag("</tool_response>");
         append_special("<|im_end|>\n");
       } else if (role == "assistant") {
         append_special("<|im_start|>assistant\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         if (!msg.tool_calls.empty()) {
           emit_json_tool_calls(msg);
         }
@@ -1010,9 +1041,9 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
         append_special("<|im_start|>");
         append_text(role);
         append_special("\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         if (has_tools && i == 0 && first_is_system) {
-          append_json_tools_block(!msg.content.empty());
+          append_json_tools_block((!msg.parts.empty() || !msg.content.empty()));
         }
         append_special("<|im_end|>\n");
       }
@@ -1052,13 +1083,13 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
         append_special("<|start_header_id|>tool<|end_header_id|>\n\n");
         append_tag("<tool_response>");
         append_text("\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         append_text("\n");
         append_tag("</tool_response>");
         append_special("<|eot_id|>");
       } else if (role == "assistant") {
         append_special("<|start_header_id|>assistant<|end_header_id|>\n\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         if (!msg.tool_calls.empty()) {
           emit_json_tool_calls(msg);
         }
@@ -1067,9 +1098,9 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
         append_special("<|start_header_id|>");
         append_text(role);
         append_special("<|end_header_id|>\n\n");
-        append_text(msg.content);
+        append_turn_content(msg);
         if (has_tools && i == 0 && first_is_system) {
-          append_json_tools_block(!msg.content.empty());
+          append_json_tools_block((!msg.parts.empty() || !msg.content.empty()));
         }
         append_special("<|eot_id|>");
       }
@@ -1089,7 +1120,7 @@ FormattedChatPrompt Tokenizer::encode_chat_messages(const std::vector<ChatTurn>&
     if (static_cast<ptrdiff_t>(i) == last_turn_idx && order.size() > 1) {
       out.prefix_checkpoint_pos = static_cast<uint32_t>(out.token_ids.size());
     }
-    append_text(messages[order[i]].content);
+    append_turn_content(messages[order[i]]);
     if (i + 1 < order.size()) append_text("\n");
   }
   out.prompt_starts_in_think = false;

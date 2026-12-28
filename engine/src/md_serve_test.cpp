@@ -274,7 +274,7 @@ void test_think_splitter_plain_text_with_angle_brackets() {
 void test_path_resolution() {
   namespace fs = std::filesystem;
   const std::string tmp_root =
-      "/tmp/v09b_s2_serve_path_test_" + std::to_string(static_cast<int>(::getpid()));
+      "/tmp/mako-v10-s3-serve_path_test_" + std::to_string(static_cast<int>(::getpid()));
   fs::remove_all(tmp_root);
 
   // Explicit shader dir
@@ -1088,6 +1088,8 @@ void test_content_parts() {
     CHECK(rejected(R"({"type":")" + type + R"(","text":"2"})", media_error), "reject media types");
     CHECK(rejected(R"({"type":"text","text":"2",")" + type + R"(":null})", media_error), "reject media keys");
   }
+  CHECK(rejected(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,AQ=="}})", media_error),
+        "text-only model rejects a well-formed image");
   CHECK(rejected(R"({"text":"2","image":{}})", media_error), "reject untyped image");
   CHECK(rejected(R"({"type":"other","text":"2"})", "unsupported message content part type: other"),
         "reject unknown type");
@@ -1100,6 +1102,113 @@ void test_content_parts() {
     CHECK(post(R"({"type":"input_text","text":"2"},{"text":"3"})") && c.status == 200 && calls == i,
           "concatenate typed and untyped text once per request");
   }
+}
+
+void test_vision_content_parts() {
+  using namespace mdock;
+  ServeConfig cfg;
+  cfg.port = 0;
+  cfg.models_handler = [] {
+    LocalModelInfo model;
+    model.id = "vision";
+    model.arch = "qwen4exp";
+    model.vision = model.supported = true;
+    model.mmproj_path = "private/dir/projector.gguf";
+    return std::vector<LocalModelInfo>{model};
+  };
+  std::atomic<int> calls{0};
+  cfg.chat_handler = [&](const ChatRequest& req, const std::atomic<bool>&, bool& thinking,
+                         const auto& emit, ChatCompletionStats& stats, std::string&) {
+    ++calls;
+    thinking = false;
+    if (req.messages.size() != 1 || req.images.empty()) return false;
+    const auto& turn = req.messages.front();
+    if (req.images.size() == 3) {
+      using Kind = ChatContentPart::Kind;
+      if (turn.content != "ab" || turn.parts.size() != 5 ||
+          turn.parts[0].kind != Kind::Text || turn.parts[0].text != "a" ||
+          turn.parts[2].kind != Kind::Text || turn.parts[2].text != "b" ||
+          req.images != std::vector<std::vector<uint8_t>>{{1}, {2, 3}, {4, 5, 6}} ||
+          req.max_image_tokens != 64) return false;
+      uint32_t idx = 0;
+      for (auto pos : {1, 3, 4}) {
+        const auto& part = turn.parts[pos];
+        if (part.kind != Kind::Image || part.image_index != idx++) return false;
+      }
+    } else if (req.max_image_tokens != (req.images.size() == 16 ? 2116u : 1280u)) {
+      return false;
+    }
+    stats.prompt_tokens = 32;
+    stats.image_tokens = 24;
+    stats.vision_ms = 1.5;
+    return emit("ok");
+  };
+  ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), "start vision mock");
+  EngineClient c{server.bound_port(), 0, {}};
+  CHECK(c.request("GET", "/v1/models") && c.status == 200 && c.json.get("data") &&
+        !c.json.get("data")->arr.empty() && c.json.get("data")->arr.front().get("vision") &&
+        c.json.get("data")->arr.front().get("vision")->as_bool(), "discover vision model");
+  CHECK(c.request("POST", "/v1/engine/load", R"({"model":"vision"})") && c.status == 200, "load vision model");
+  CHECK(c.request("GET", "/v1/engine/status") && c.json.get("vision_capable") &&
+        c.json.get("vision_capable")->as_bool() && c.json.get("vision_loaded") &&
+        !c.json.get("vision_loaded")->as_bool(true) && c.json.get("vision_gpu_bytes") &&
+        c.json.get("vision_gpu_bytes")->as_int(-1) == 0 && c.json.get("mmproj_name") &&
+        c.json.get("mmproj_name")->as_string() == "projector.gguf", "lazy vision status and basename");
+  auto body = [](const std::string& parts, const std::string& options) {
+    return R"({"model":"vision",)" + options + R"("messages":[{"role":"user","content":[)" + parts + "]}]}";
+  };
+  auto post = [&](const std::string& parts, const std::string& options = "") {
+    return c.request("POST", "/v1/chat/completions", body(parts, options)) ? c.status : 0;
+  };
+  const std::string one = R"({"type":"image","data":"AQ=="})";
+  const std::string mixed =
+      R"({"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"DATA:IMAGE/png;BASE64,AQ=="}},)"
+      R"({"type":"input_text","text":"b"},{"type":"input_image","image_url":"data:image/png;base64,Ag M="},)"
+      R"({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BAUG"}})";
+  CHECK(post(mixed, R"("max_image_tokens":64,)") == 200, "mixed blocks in order with decoded bytes");
+  CHECK(c.request("GET", "/v1/engine/status") && c.json.get("last_stats"), "read vision stats");
+  const auto& stats = *c.json.get("last_stats");
+  CHECK(stats.get("image_count") && stats.get("image_count")->as_int() == 3 &&
+        stats.get("image_tokens") && stats.get("image_tokens")->as_int() == 24 &&
+        stats.get("vision_ms") && stats.get("vision_ms")->as_double() == 1.5, "image telemetry");
+  CHECK(post(R"({"type":"image_url","image_url":"data:image/png;base64,AQ=="})") == 200,
+        "string image URL and default token limit");
+  std::string many = one;
+  for (int i = 1; i < 16; ++i) many += "," + one;
+  CHECK(post(many, R"("max_image_tokens":2116,)") == 200, "accept 16 images and upper token limit");
+  auto stream = body(one, R"("stream":true,)");
+  auto resp = http_roundtrip(c.port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                             std::to_string(stream.size()) + "\r\n\r\n" + stream);
+  CHECK(resp.status == 200 && resp.body.find(R"("content":"ok")") != std::string::npos &&
+        resp.body.find(R"("phase":"vision_encode")") < resp.body.find(R"("content":"ok")") &&
+        resp.body.find("data: [DONE]") != std::string::npos, "vision stage precedes streamed response");
+  CHECK(post(std::string(R"({"type":"image","data":")") + std::string(16u << 20, 'A') + "\"}") == 200,
+        "accept image request larger than 16 MiB");
+  for (const char* framing : {"Content-Length: 67108865\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n4000001\r\n"}) {
+    auto oversized = http_roundtrip(c.port, std::string("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n") +
+                                            framing);
+    CHECK(oversized.status == 413 && oversized.body.find("64 MiB") != std::string::npos,
+          "reject declared body above 64 MiB");
+  }
+  CHECK(post(many + "," + one) == 400, "reject 17 images");
+  for (const char* n : {"63", "2117", "64.5", "true", "\"64\""})
+    CHECK(post(one, std::string("\"max_image_tokens\":") + n + ",") == 400, "reject invalid image limit");
+  for (const char* url : {"https://example.invalid", "http://example.invalid", "file:///image", "AQ==",
+                          "data:text/plain;base64,AQ==", "data:image/;base64,AQ==", "data:image/png,AQ==",
+                          "data:image/png;bad;base64,AQ==",
+                          "data:image/png;base64,", "data:image/png;base64,A!A=", "data:image/png;base64,A=Q=",
+                          "data:image/png;base64,AQ==="})
+    CHECK(post(std::string(R"({"type":"image_url","image_url":")") + url + "\"}") == 400, "reject invalid URL");
+  for (const char* type : {"input_audio", "audio_url", "video_url", "video"})
+    CHECK(post(std::string(R"({"type":")") + type + "\"}") == 400, "reject audio and video");
+  CHECK(post(R"({"type":"image","source":{"type":"base64","media_type":"text/plain","data":"AQ=="}})") == 400,
+        "reject non-image source");
+  server.unload_model();
+  CHECK(!server.status().vision_capable && server.status().mmproj_name.empty() && post(one) == 400,
+        "unload clears vision capability");
+  CHECK(calls == 5, "invalid requests never reach vision handler");
 }
 
 void test_soft_moe_load_progress() {
@@ -1412,7 +1521,7 @@ void test_idle_unload_watchdog() {
 }  // namespace
 
 int main() {
-  char home[] = "/tmp/v09b_s2_serve_test.XXXXXX";
+  char home[] = "/tmp/mako-v10-s3-serve_test.XXXXXX";
   if (!::mkdtemp(home) || ::setenv("HOME", home, 1) != 0 ||
       ::setenv("MAKO_DATA_DIR", home, 1) != 0 || ::setenv("MAKO_MODELS_DIR", home, 1) != 0) return 1;
 #ifdef MD_SERVE_MOCK_ONLY
@@ -1432,6 +1541,7 @@ int main() {
   RUN_TEST(test_loopback_tool_calling_http_and_sse);
 #ifdef MD_SERVE_MOCK_ONLY
   RUN_TEST(test_content_parts);
+  RUN_TEST(test_vision_content_parts);
   RUN_TEST(test_autopilot_defaults_and_reload);
   RUN_TEST(test_prune_lifecycle);
   RUN_TEST(test_embeddings_endpoint_float_base64_and_errors);

@@ -20,6 +20,7 @@ cp "$ROOT/engine/metal/md_qwen4_kernels.metal" "$APP/Contents/Resources/metal/md
 cp "$ROOT/engine/metal/md_dflash2_kernels.metal" "$APP/Contents/Resources/metal/md_dflash2_kernels.metal"
 cp "$ROOT/engine/metal/md_llm_kernels.metal" "$APP/Contents/Resources/metal/md_llm_kernels.metal"
 cp "$ROOT/engine/metal/md_embed_kernels.metal" "$APP/Contents/Resources/metal/md_embed_kernels.metal"
+cp "$ROOT/engine/metal/md_vision_kernels.metal" "$APP/Contents/Resources/metal/md_vision_kernels.metal"
 CGO_ENABLED=1 GOARCH="$GO_ARCH" go build -trimpath -ldflags="-s -w -X mako/pkg/makocore.Version=${VERSION}" -o "$APP/Contents/MacOS/mako-service" ./cmd/mako
 swiftc -swift-version 5 -O -parse-as-library -target "$ARCH-apple-macos13.0" \
   -framework AppKit -framework SwiftUI -framework WebKit -framework UniformTypeIdentifiers -framework UserNotifications -framework ServiceManagement \

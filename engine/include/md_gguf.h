@@ -146,6 +146,8 @@ struct LocalModelInfo {
   uint64_t size_bytes = 0; // stat file size
   bool supported = false;  // true if arch in {"qwen4exp", "llama", "qwen2", "qwen3"}
   bool external_volume = false; // true if backing GGUF resides on an external/non-local volume
+  bool vision = false;     // true if a compatible companion mmproj GGUF was discovered
+  std::string mmproj_path; // resolved companion mmproj GGUF path (internal use only)
 };
 
 struct UbcPrewarmStats {
@@ -193,5 +195,14 @@ bool peek_gguf_arch(const std::string& model_or_path,
                     std::string& out_arch,
                     std::string& out_blob_path,
                     std::string& err);
+
+// Returns true when a GGUF file is a multimodal projector (general.type == "mmproj" or clip vision encoder).
+bool is_mmproj_gguf(const GgufFile& g);
+
+// Resolves a compatible companion mmproj GGUF path for a model (checking $MAKO_MMPROJ_PATH,
+// Ollama projector manifest blobs, and sibling .gguf files in the same directory).
+std::string resolve_mmproj_path(const std::string& model_or_path,
+                                const std::string& primary_blob_path,
+                                uint32_t expected_proj_dim = 0);
 
 }  // namespace mdock

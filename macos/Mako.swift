@@ -143,7 +143,7 @@ final class MakoHybridAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     @objc private func openAbout() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: store.appDisplayName,
-            .applicationVersion: store.appState?.version ?? "0.9.0",
+            .applicationVersion: store.appState?.version ?? "1.0.0",
             .credits: NSAttributedString(string: "混合原生 macOS 本地模型工作台与 Metal 4 推理引擎。\n凭证与会话只保存在本机。"),
         ])
     }

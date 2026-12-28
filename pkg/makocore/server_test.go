@@ -332,7 +332,17 @@ func TestInputValidationDuplicateDisabledAndBodyLimits(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	resp := post(t, ts, "/v1/chat/completions", strings.Repeat("x", (16<<20)+1))
+	resp := post(t, ts, "/v1/embeddings", strings.Repeat("x", (16<<20)+1))
+	if resp.StatusCode != 413 {
+		t.Fatal("large embeddings body accepted")
+	}
+	resp.Body.Close()
+	resp = post(t, ts, "/v1/chat/completions", strings.Repeat("x", (16<<20)+1))
+	if resp.StatusCode != 400 {
+		t.Fatalf("expected 16 MiB+ chat body to pass size cap and fail JSON parse, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = post(t, ts, "/v1/chat/completions", strings.Repeat("x", (64<<20)+1))
 	if resp.StatusCode != 413 {
 		t.Fatal("large body accepted")
 	}

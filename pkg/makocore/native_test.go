@@ -1513,3 +1513,27 @@ func TestNativeSoftMoEStatus(t *testing.T) {
 		t.Fatal("soft_moe status mismatch")
 	}
 }
+
+func TestNativeVisionJSON(t *testing.T) {
+	var payload struct {
+		Status NativeEngineStatus `json:"status"`
+		Models []NativeModelInfo  `json:"models"`
+	}
+	const fixture = `{"status":{"vision_capable":true,"vision_loaded":true,"vision_gpu_bytes":4294967297,"mmproj_name":"projector.gguf"},"models":[{"vision":true},{}]}`
+	if err := json.Unmarshal([]byte(fixture), &payload); err != nil {
+		t.Fatal(err)
+	}
+	st := payload.Status
+	if !st.VisionCapable || !st.VisionLoaded || st.VisionGPUBytes != 4294967297 || st.MmprojName != "projector.gguf" || !payload.Models[0].Vision || payload.Models[1].Vision {
+		t.Fatal("incorrect vision fields")
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"vision":true`, `"vision_capable":true`, `"vision_loaded":true`, `"vision_gpu_bytes":4294967297`, `"mmproj_name":"projector.gguf"`} {
+		if !strings.Contains(string(out), field) {
+			t.Errorf("missing %s", field)
+		}
+	}
+}

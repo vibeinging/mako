@@ -502,6 +502,10 @@ struct NativeEngineStatusItem: Codable, Equatable {
     var slim: NativeSlimItem?
     var ok: Bool?
     var engine: String?
+    var visionCapable: Bool?
+    var visionLoaded: Bool?
+    var visionGpuBytes: UInt64?
+    var mmprojName: String?
     var loadedModel: String?
     var arch: String?
     var busy: Bool?
@@ -537,6 +541,10 @@ struct NativeEngineStatusItem: Codable, Equatable {
         case memoryMode = "memory_mode"
         case memoryBudgetBytes = "memory_budget_bytes"
         case expertCache = "expert_cache"
+        case visionCapable = "vision_capable"
+        case visionLoaded = "vision_loaded"
+        case visionGpuBytes = "vision_gpu_bytes"
+        case mmprojName = "mmproj_name"
         case loadedModel = "loaded_model"
         case externalVolume = "external_volume"
         case loadingModel = "loading_model"
@@ -560,6 +568,7 @@ struct NativeEngineStatusItem: Codable, Equatable {
 }
 
 struct NativeModelItem: Codable, Identifiable, Equatable {
+    var vision: Bool?
     var id: String
     var name: String?
     var arch: String?
@@ -570,7 +579,7 @@ struct NativeModelItem: Codable, Identifiable, Equatable {
     var externalVolume: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, arch, source, supported
+        case id, name, arch, source, supported, vision
         case sizeLabel = "size_label"
         case sizeBytes = "size_bytes"
         case externalVolume = "external_volume"
