@@ -1,3 +1,4 @@
+namespace mdock { class ExpertProfile; }  // Forward declaration for the frozen SoftMoeManager API.
 #include "md_expert.h"
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -5,6 +6,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -47,16 +49,17 @@ struct Fixture {
     t.rel_offset = offset;
     offset = (offset + t.n_bytes + 63) & ~63ull;
   }
-  explicit Fixture(const std::string& path, uint32_t n_layers = layers, uint32_t n_width = width)
+  explicit Fixture(const std::string& path, uint32_t n_layers = layers, uint32_t n_width = width,
+                   GgmlType routed = GgmlType::Q4_K)
       : stream(path, std::ios::binary) {
     tensor("per_layer_token_embd.weight", GgmlType::Q5_0, {128, 19});
     tensor("token_embd.weight", GgmlType::F16, {256, 17});
     for (unsigned l = 0; l < n_layers; ++l) {
       auto p = "blk." + std::to_string(l) + ".ffn_";
       tensor(p + "gate_inp.weight", GgmlType::F32, {256, n_width});
-      tensor(p + "gate_exps.weight", GgmlType::Q4_K, {256, 256, n_width});
-      tensor(p + "up_exps.weight", GgmlType::Q4_K, {256, 256, n_width});
-      tensor(p + "down_exps.weight", l % 2 ? GgmlType::Q6_K : GgmlType::Q4_K, {256, 256, n_width});
+      tensor(p + "gate_exps.weight", routed, {256, 256, n_width});
+      tensor(p + "up_exps.weight", routed, {256, 256, n_width});
+      tensor(p + "down_exps.weight", l % 2 ? GgmlType::Q6_K : routed, {256, 256, n_width});
     }
     put(0x46554747u);
     put(3u);
@@ -473,6 +476,425 @@ void verify_output(const GgufFile& g, const PrunePlan& plan, const std::string& 
       assert(!memcmp(g.tensor_data(t) + d.kept_ids[i] * size, slim.tensor_data(*dest) + i * size, size));
   }
 }
+void test_ggml() {
+  using T = GgmlType;
+  struct TypeInfo { T type; const char* name; unsigned block, bytes; };
+  constexpr TypeInfo types[] = {
+    {T::F32, "F32", 1, 4},
+    {T::F16, "F16", 1, 2},
+    {T::BF16, "BF16", 1, 2},
+    {T::I8, "I8", 1, 1},
+    {T::I16, "I16", 1, 2},
+    {T::I32, "I32", 1, 4},
+    {T::I64, "I64", 1, 8},
+    {T::F64, "F64", 1, 8},
+    {T::Q4_0, "Q4_0", 32, 18},
+    {T::Q4_1, "Q4_1", 32, 20},
+    {T::Q5_0, "Q5_0", 32, 22},
+    {T::Q5_1, "Q5_1", 32, 24},
+    {T::Q8_0, "Q8_0", 32, 34},
+    {T::Q8_1, "Q8_1", 32, 36},
+    {T::IQ4_NL, "IQ4_NL", 32, 18},
+    {T::MXFP4, "MXFP4", 32, 17},
+    {T::Q2_K, "Q2_K", 256, 84},
+    {T::Q3_K, "Q3_K", 256, 110},
+    {T::Q4_K, "Q4_K", 256, 144},
+    {T::Q5_K, "Q5_K", 256, 176},
+    {T::Q6_K, "Q6_K", 256, 210},
+    {T::Q8_K, "Q8_K", 256, 292},
+    {T::IQ2_XXS, "IQ2_XXS", 256, 66},
+    {T::IQ2_XS, "IQ2_XS", 256, 74},
+    {T::IQ3_XXS, "IQ3_XXS", 256, 98},
+    {T::IQ1_S, "IQ1_S", 256, 50},
+    {T::IQ3_S, "IQ3_S", 256, 110},
+    {T::IQ2_S, "IQ2_S", 256, 82},
+    {T::IQ4_XS, "IQ4_XS", 256, 136},
+    {T::IQ1_M, "IQ1_M", 256, 56},
+    {T::TQ1_0, "TQ1_0", 256, 54},
+    {T::TQ2_0, "TQ2_0", 256, 66},
+  };
+  static_assert(std::size(types) == 32);
+  for (auto t : types) {
+    assert(std::string_view(ggml_type_name(t.type)) == t.name);
+    assert(ggml_type_block_size(t.type) == t.block && ggml_type_byte_size(t.type) == t.bytes);
+  }
+  constexpr T expert[] = {T::Q4_K, T::Q5_K, T::Q6_K, T::Q8_0, T::F16, T::BF16, T::F32, T::Q4_0,
+                          T::Q5_0, T::Q4_1, T::Q5_1, T::Q2_K, T::Q3_K, T::IQ4_NL, T::IQ4_XS};
+  static_assert(std::size(expert) == kNumExpertQuantTypes);
+  uint32_t fmt;
+  for (unsigned i = 0; i < std::size(expert); ++i) {
+    assert(expert_quant_fmt(expert[i], fmt) && fmt == i);
+    assert(expert_row_bytes(expert[i], 256) == 256 / ggml_type_block_size(expert[i]) * ggml_type_byte_size(expert[i]));
+  }
+  uint8_t raw[600]{};
+  auto p = raw + 1;  // Deliberately misaligned, including the second Q3_K block.
+  float y[512]{};
+  auto half = [&](int offset, _Float16 d) { std::memcpy(p + offset, &d, 2); };
+  assert(!expert_quant_fmt(T::IQ2_XS, fmt) && !ggml_dequantize_row_f32(T::IQ2_XS, p, y, 256));
+  assert(!ggml_dequantize_row_f32(T::Q2_K, p, y, 255));
+  assert(!ggml_dequantize_row_f32(T::F32, nullptr, y, 1));
+  float f = -3.5f;
+  assert(ggml_dequantize_row_f32(T::F32, &f, y, 1) && y[0] == f);
+  half(0, f);
+  assert(ggml_dequantize_row_f32(T::F16, p, y, 1) && y[0] == f);
+  uint16_t bf = 0xc060;
+  assert(ggml_dequantize_row_f32(T::BF16, &bf, y, 1) && y[0] == f);
+  half(0, 2);
+  p[2] = 0x81;
+  assert(ggml_dequantize_row_f32(T::Q8_0, p, y, 32) && y[0] == -254);
+  for (auto type : {T::Q4_0, T::Q4_1, T::Q5_0, T::Q5_1}) {
+    bool five = type == T::Q5_0 || type == T::Q5_1, affine = type == T::Q4_1 || type == T::Q5_1;
+    half(2, -3);
+    uint32_t bits = five ? 0x80010002u : 0;
+    if (five) std::memcpy(p + (affine ? 4 : 2), &bits, 4);
+    for (int j = 0; j < 16; ++j) p[ggml_type_byte_size(type) - 16 + j] = j | ((15-j) << 4);
+    assert(ggml_dequantize_row_f32(type, p, y, 32));
+    for (int j = 0; j < 32; ++j) {
+      int code = (j < 16 ? j : 31-j) + 16 * int((bits >> j) & 1);
+      assert(y[j] == code * 2 + (affine ? -3 : five ? -32 : -16));
+    }
+  }
+  constexpr int lut[] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+  for (auto type : {T::IQ4_NL, T::IQ4_XS}) {
+    unsigned groups = type == T::IQ4_NL ? 1 : 8;
+    p[2] = p[3] = 0xe4;
+    for (int j = 0; j < 4; ++j) p[4+j] = 0x10 + 0x22*j;
+    for (unsigned j = 0; j < groups * 16; ++j) p[(groups == 1 ? 2 : 8) + j] = 0xf0 - 15*(j%16);
+    assert(ggml_dequantize_row_f32(type, p, y, groups*32));
+    for (int i = 0; i < int(groups)*32; ++i) {
+      int g = i/32, scale = groups == 1 ? 1 : 16*(g%4)+g-32;
+      assert(y[i] == 2 * scale * lut[i%32 < 16 ? i%16 : 15-i%16]);
+    }
+  }
+  for (int i = 0; i < 16; ++i) p[i] = i | ((15-i) << 4);
+  for (int j = 0; j < 64; ++j) p[16+j] = j < 32 ? 0xe4 : 0x1b;
+  half(80, 2);
+  half(82, 0.5);
+  assert(ggml_dequantize_row_f32(T::Q2_K, p, y, 256));
+  for (int i = 0; i < 256; ++i)
+    assert(y[i] == 2*(i/16)*(i < 128 ? i/32 : 7-i/32) - 0.5f*(15-i/16));
+  for (int b = 0; b < 2; ++b) {
+    auto q = p + b*110;
+    for (int i = 0; i < 32; ++i) q[i] = 1 << (i%8);
+    std::memset(q+32, 0xe4, 64);
+    for (int i = 0; i < 8; ++i) q[96+i] = i | ((i+8)<<4);
+    std::memset(q+104, 0xe4, 4);
+    half(b*110+108, b+1);
+  }
+  assert(ggml_dequantize_row_f32(T::Q3_K, p, y, 512));
+  for (int i = 0; i < 512; ++i) {
+    int group = i/16%16;
+    assert(y[i] == (1+i/256)*(group+16*(group/4)-32)*(group/2%4-(group/2 == i%8 ? 0 : 4)));
+  }
+  for (auto t : {T::Q4_K, T::Q5_K}) {
+    std::memset(p, 0, 176);
+    half(0, 2);
+    half(2, 1);
+    p[4] = 0x81;
+    p[8] = 0x42;
+    p[12] = 0x43;
+    if (t == T::Q5_K) p[16] = 0x10;
+    std::memset(p+ggml_type_byte_size(t)-128, 0x21, 128);
+    assert(ggml_dequantize_row_f32(t, p, y, 256) && y[0] == 0);
+    assert(y[128] == 2*35*(t == T::Q5_K ? 17 : 1)-20);
+  }
+  std::memset(p, 0x21, 128);
+  std::memset(p+128, 0xe4, 64);
+  std::memset(p+192, 0xfe, 16);
+  half(208, 0.5);
+  assert(ggml_dequantize_row_f32(T::Q6_K, p, y, 256));
+  for (int i = 0; i < 256; ++i) assert(y[i] == 32-(1+i/64%2+16*(i/32%4)));
+
+  float x[512]{};
+  for (int i = 0; i < 256; ++i) x[i] = 15*(i%4)-15;
+  ggml_quantize_row_q2_k(x, p, 512);
+  assert(p[0] == 0xff && p[80] == 0 && p[81] == 0x3c && p[82] == 0 && p[83] == 0x3c);
+  assert(ggml_dequantize_row_f32(T::Q2_K, p, y, 512) && std::equal(x, x+512, y));
+  for (int i = 0; i < 512; ++i) x[i] = i < 256 ? -15.f : std::sin(i * 0.4f);
+  ggml_quantize_row_q2_k(x, p, 512);
+  assert(ggml_dequantize_row_f32(T::Q2_K, p, y, 512));
+  double error = 0;
+  for (int i = 0; i < 512; ++i) {
+    if (i < 256) assert(y[i] == -15);
+    error += (x[i]-y[i])*(x[i]-y[i]);
+  }
+  assert(error / 256 < 0.05);
+}
+
+void test_shards(const std::string& dir) {
+  std::string a = dir + "/tiny-00001-of-00002.gguf", b = dir + "/tiny-00002-of-00002.gguf", err;
+  std::vector<std::string> shards;
+  assert(resolve_gguf_split_shards("plain.gguf", shards, err) && shards == std::vector<std::string>{"plain.gguf"});
+  Fixture primary(a, 1, 8);
+  assert(!resolve_gguf_split_shards(a, shards, err) && shards.empty() && err.find(b) != std::string::npos);
+  Fixture second(b, 1, 16);
+  assert(resolve_gguf_split_shards(b, shards, err) && shards.size() == 2 && shards[0] == a && shards[1] == b);
+  unsigned seen = 0;
+  for (const auto& model : list_local_gguf_models()) {
+    assert(model.blob_path != b);
+    if (model.blob_path == a) {
+      ++seen;
+      assert(model.size_bytes == fs::file_size(a) + fs::file_size(b));
+    }
+  }
+  assert(seen == 1);
+  fs::remove(a);
+  fs::remove(b);
+}
+
+void test_routed_formats(const std::string& root) {
+  using T = GgmlType;
+  const auto path = root + "/formats.gguf";
+  for (auto type : {T::Q4_K, T::Q5_K, T::Q6_K, T::Q8_0, T::Q4_0, T::Q5_0, T::Q4_1, T::Q5_1,
+                    T::Q2_K, T::Q3_K, T::IQ4_NL, T::IQ4_XS, T::IQ2_XXS, T::F16, T::BF16, T::F32}) {
+    Fixture fixture(path, 1, 8, type);
+    GgufFile g;
+    ExpertModelLayout layout;
+    std::string err;
+    assert(g.open(path, err));
+    const bool supported = type != T::IQ2_XXS && type != T::F16 && type != T::BF16 && type != T::F32;
+    assert(inspect_qwen4_expert_layout(g, layout, err) == supported);
+    if (supported) {
+      assert(layout.buckets.size() == 1 && layout.buckets[0].gu_type == type &&
+             layout.buckets[0].down_type == type && layout.buckets[0].up_type == type);
+    } else {
+      assert(!err.empty());
+    }
+  }
+}
+
+void test_soft_moe(const std::string& root) {
+  using P = SoftMoePolicy;
+  const auto path = root + "/soft.gguf";
+  Fixture fixture(path, 2, 16);
+  std::string err;
+  GgufFile g;
+  ExpertModelLayout layout;
+  assert(g.open(path, err) && inspect_qwen4_expert_layout(g, layout, err));
+  // Give each expert three distinguishable matrices with increasing distortion.
+  // Keep all other blocks zero to make the reference sum easy to audit.
+  g.close();
+  {
+    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    for (auto& l : layout.layers) {
+      for (unsigned e = 0; e < 16; ++e) {
+        l.structural_prior[e] = 16 - e;
+        unsigned k = 0;
+        for (auto off : {l.gate_file_off, l.up_file_off, l.down_file_off}) {
+          bool q6 = k == 2 && l.down_type == GgmlType::Q6_K;
+          std::vector<uint8_t> bytes(k == 2 ? l.down_exp_bytes : l.gate_exp_bytes);
+          _Float16 d = (16+e) * (k+1);
+          std::memcpy(bytes.data() + (q6 ? 208 : 0), &d, 2);
+          if (q6) {
+            std::fill_n(bytes.data()+128, 64, 0xaa);
+            std::fill_n(bytes.data()+192, 16, 1);
+          } else {
+            std::fill_n(bytes.data()+4, 8, 1);
+          }
+          for (int j = 0; j < 128; ++j) bytes[(q6 ? 0 : 16)+j] = (j%16)*17;
+          f.seekp(off + e * bytes.size());
+          f.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+          ++k;
+        }
+      }
+    }
+    assert(f);
+  }
+  assert(g.open(path, err));
+  const auto fp = layout.model_fingerprint;
+  unsetenv("MAKO_Q2_CACHE_DIR");
+  setenv("MAKO_L2_CACHE_DIR", root.c_str(), 1);
+  const fs::path fallback = resolve_q2_cache_path(fp);
+  assert(fallback.parent_path() == root && resolve_q2_cache_path(fp, path) == fallback);
+  // Exercise the external prefix while keeping every write in the temporary fixture.
+  const auto external = "/Volumes/.." + path;
+  assert(is_external_volume_path(external) && fs::equivalent(external, path));
+  const auto colocated = fs::path(external).parent_path() / ".mako_cache" / fallback.filename();
+  const auto resolved = resolve_q2_cache_path(fp, external);
+  assert(resolved == (fs::space(root).available >= (12ull << 30) ? colocated : fallback));
+  assert(std::ofstream(colocated).good());
+  setenv("MAKO_L2_CACHE_DIR", "off", 1);
+  assert(resolve_q2_cache_path(fp, external) == colocated && resolve_q2_cache_path(fp, path).empty());
+  setenv("MAKO_Q2_CACHE_DIR", "off", 1);
+  assert(resolve_q2_cache_path(fp, external).empty());
+  setenv("MAKO_Q2_CACHE_DIR", root.c_str(), 1);
+  assert(resolve_q2_cache_path(fp, external) == fallback);
+  fs::remove(colocated);
+  unsetenv("MAKO_Q2_CACHE_DIR");
+  unsetenv("MAKO_L2_CACHE_DIR");
+  assert(resolve_q2_cache_path(fp).starts_with(root + "/Library/Caches/Mako/hot_experts/"));
+  setenv("MAKO_Q2_CACHE_DIR", root.c_str(), 1);
+  const auto cache = resolve_q2_cache_path(fp);
+  auto device = MTLCreateSystemDefaultDevice();
+  assert(device);
+  SoftMoeManager m;
+  constexpr uint64_t matrix = 84 * 256, base = 3 * matrix * 32;
+  const auto budget = (base + layout.routed_expert_bytes) / 2;
+  std::atomic<bool> cancel{false};
+  std::atomic_flag in_callback{};
+  std::vector<std::pair<std::string, uint32_t>> events;
+  std::string stop_phase = "soft_moe_transcode";
+  auto progress = [&](const char* phase, uint32_t done, uint32_t total) {
+    assert(!in_callback.test_and_set());
+    assert(total == 2 && done <= total);
+    events.emplace_back(phase, done);
+    if (phase == stop_phase && done == 1) cancel.store(true, std::memory_order_release);
+    in_callback.clear();
+  };
+  const decltype(events) transcode{{"soft_moe_transcode", 0}, {"soft_moe_transcode", 1},
+                                    {"soft_moe_transcode", 2}};
+  const decltype(events) bind{{"soft_moe_bind", 0}, {"soft_moe_bind", 1}, {"soft_moe_bind", 2}};
+  auto check_cancel = [&](bool hit) {
+    events.clear();
+    cancel = false;
+    assert(!m.init(device, path, layout, budget, P::HYBRID, nullptr, err, 42, progress, &cancel));
+    assert(cancel && err == "model load cancelled" && !m.active() && !m.entry_table_buf());
+    assert(fs::exists(cache) == hit);
+    const auto& expected = hit ? bind : transcode;
+    assert(events.size() == 2 && std::equal(events.begin(), events.end(), expected.begin()));
+    cancel = false;
+    stop_phase.clear();
+  };
+  check_cancel(false);
+  auto load = [&](P policy, uint64_t bytes, const ExpertProfile* profile = nullptr, unsigned seed = 42) {
+    events.clear();
+    assert(m.init(device, path, layout, bytes, policy, profile, err, seed, progress, &cancel));
+    decltype(events) expected;
+    if (!m.stats().q2cache_hit) expected = transcode;
+    expected.insert(expected.end(), bind.begin(), bind.end());
+    assert(events == expected);
+    const auto& s = m.stats();
+    assert(m.active() && s.active && s.policy == soft_moe_policy_name(policy));
+    assert(s.total_experts == 32 && s.hot_native_experts + s.cold_q2_experts == 32);
+    assert(s.orig_routed_bytes == layout.routed_expert_bytes);
+    assert(s.hot_native_bytes + s.cold_q2_bytes <= std::max(base, bytes));
+    assert(s.cold_q2_bytes == s.cold_q2_experts * 3 * matrix);
+    assert(m.cold_q2_gate_buf() && m.cold_q2_up_buf() && m.cold_q2_down_buf());
+    assert(!m.native_bucket_gate_buf(kMaxExpertBuckets));
+    auto entries = contents<SoftExpertEntry>(m.entry_table_buf());
+    uint32_t mask = 0, cold = 0;
+    for (auto& l : layout.layers) {
+      uint32_t hot = 0;
+      const auto bid = l.bucket_id;
+      assert(m.native_bucket_gate_buf(bid) && m.native_bucket_up_buf(bid) && m.native_bucket_down_buf(bid));
+      for (unsigned e = 0; e < 16; ++e) {
+        const auto& entry = entries[l.layer_idx*256+e];
+        if (entry.is_cold_q2) {
+          assert(entry.is_cold_q2 == 1 && entry.gu_fmt == 11 && entry.down_fmt == 11 && entry.slot == cold++);
+        } else {
+          assert(entry.gu_fmt == l.gu_fmt && entry.down_fmt == l.down_fmt && entry.slot == hot++);
+          mask |= 1u << (l.layer_idx*16+e);
+          auto check = [&](void* buf, uint64_t off, uint64_t size) {
+            assert(!std::memcmp(contents<uint8_t>(buf)+entry.slot*size, g.mapped_base()+off+e*size, size));
+          };
+          check(m.native_bucket_gate_buf(bid), l.gate_file_off, l.gate_exp_bytes);
+          check(m.native_bucket_up_buf(bid), l.up_file_off, l.up_exp_bytes);
+          check(m.native_bucket_down_buf(bid), l.down_file_off, l.down_exp_bytes);
+        }
+      }
+    }
+    assert(cold == s.cold_q2_experts);
+    return mask;
+  };
+  assert(load(P::UNIFORM_Q2, layout.routed_expert_bytes) == 0);
+  assert(!m.stats().q2cache_hit && m.stats().transcode_ms > 0);
+  struct stat st{};
+  assert(!stat(cache.c_str(), &st) && (st.st_mode & 0777) == 0600 && st.st_size == 131376 + base);
+  std::ifstream file(cache, std::ios::binary);
+  char magic[4];
+  file.read(magic, 4);
+  assert(!std::memcmp(magic, "MKQ2", 4));
+  file.seekg(131376);
+  double total = 0;
+  for (const auto& l : layout.layers) {
+    for (unsigned e = 0; e < 16; ++e) {
+      auto check = [&](void* buf, uint64_t off, uint64_t size, GgmlType type) {
+        auto ptr = contents<uint8_t>(buf) + (l.layer_idx*16+e)*matrix;
+        std::vector<uint8_t> body(matrix);
+        file.read(reinterpret_cast<char*>(body.data()), matrix);
+        assert(file && !std::memcmp(body.data(), ptr, matrix));
+        float src[256], dst[256];
+        assert(ggml_dequantize_row_f32(type, g.mapped_base()+off+e*size, src, 256));
+        assert(ggml_dequantize_row_f32(GgmlType::Q2_K, ptr, dst, 256));
+        for (int j = 0; j < 256; ++j) {
+          double diff = double(src[j]) - dst[j];
+          total += diff*diff;
+        }
+      };
+      check(m.cold_q2_gate_buf(), l.gate_file_off, l.gate_exp_bytes, l.gu_type);
+      check(m.cold_q2_up_buf(), l.up_file_off, l.up_exp_bytes, l.up_type);
+      check(m.cold_q2_down_buf(), l.down_file_off, l.down_exp_bytes, l.down_type);
+    }
+  }
+  file.close();
+  assert(total > 0 && m.stats().total_qerr_frob2 == total && !m.stats().retained_qerr_fraction);
+  stop_phase = "soft_moe_bind";
+  check_cancel(true);
+  const auto by_error = load(P::QUANT_ERR, budget);
+  assert(m.stats().q2cache_hit && !m.stats().transcode_ms && m.stats().total_qerr_frob2 == total);
+  assert(by_error == 0xff00ff00u && m.stats().retained_qerr_fraction > 0.5);
+  assert(load(P::HYBRID, budget) == by_error);
+  assert(load(P::REAP_SALIENCY, budget) == 0x00ff00ffu);
+  auto profile = std::make_unique<ExpertProfile>();
+  uint32_t counts[] = {16,16};
+  profile->reset(fp, 2, counts);
+  uint32_t ids[] = {0,2,4,6,8,10,12,14};
+  float scores[] = {1,1,1,1,1,1,1,1};
+  auto observe = [&](unsigned tokens) {
+    for (unsigned t = 0; t < tokens; ++t)
+      for (unsigned l = 0; l < 2; ++l) profile->record_layer_token(l, ids, scores, 8, true);
+  };
+  assert(profile->observed_tokens() == 0 && load(P::HYBRID, budget, profile.get()) == by_error);
+  observe(1);
+  assert(load(P::REAP_SALIENCY, budget, profile.get()) == 0x55555555u);
+  assert(load(P::HYBRID, budget, profile.get()) == by_error);
+  observe(511);
+  // At 512 tokens, the blend promotes expert 6 over 9 in both layers.
+  assert(load(P::HYBRID, budget, profile.get()) == 0xfd40fd40u);
+  observe(1536);
+  assert(load(P::HYBRID, budget, profile.get()) == 0x55555555u);
+  observe(2048);
+  assert(profile->observed_tokens() == 4096 && load(P::HYBRID, budget, profile.get()) == 0x55555555u);
+  // Equal saliency: the residual error term prefers the most distorted expert.
+  const auto one_hot = base + layout.layers[0].total_exp_bytes - 3 * matrix;
+  assert(load(P::HYBRID, one_hot, profile.get()) == (1u << 14));
+  profile->reset(fp ^ 1, 2, counts);
+  observe(4096);
+  assert(load(P::HYBRID, budget, profile.get()) == by_error);
+  auto random = load(P::RANDOM, budget);
+  assert(random == load(P::RANDOM, budget) && random != load(P::RANDOM, budget, nullptr, 43));
+  assert(load(P::QUANT_ERR, layout.routed_expert_bytes) == UINT32_MAX && m.stats().retained_qerr_fraction == 1);
+  assert(load(P::QUANT_ERR, 0) == 0);
+  const auto delta = layout.layers[0].total_exp_bytes - 3 * matrix;
+  assert(load(P::QUANT_ERR, budget + delta) == (by_error | 0x80u));
+  {
+    std::fstream corrupt(cache, std::ios::in | std::ios::out | std::ios::binary);
+    corrupt.seekp(296);
+    corrupt.put(char(0xff));
+  }
+  assert(load(P::QUANT_ERR, budget) == by_error && !m.stats().q2cache_hit);
+  fs::resize_file(cache, 131376);
+  assert(load(P::QUANT_ERR, budget) == by_error && !m.stats().q2cache_hit);
+  fs::remove(cache);
+  unsetenv("MAKO_Q2_CACHE_DIR");
+  setenv("MAKO_L2_CACHE_DIR", root.c_str(), 1);
+  const bool enough_space = fs::space(root).available >= (24ull << 30);
+  assert(load(P::HYBRID, budget) == by_error && !m.stats().q2cache_hit);
+  assert(fs::exists(cache) == enough_space);
+  fs::remove(cache);
+  unsetenv("MAKO_L2_CACHE_DIR");
+  setenv("MAKO_Q2_CACHE_DIR", "off", 1);
+  assert(resolve_q2_cache_path(fp).empty());
+  assert(load(P::HYBRID, budget) == by_error && !m.stats().q2cache_hit && !fs::exists(cache));
+  assert(m.stats().total_qerr_frob2 == total);
+  m.shutdown();
+  assert(!m.active() && !m.entry_table_buf() && !m.cold_q2_up_buf() && !m.stats().active);
+  layout.layers[0].gate_file_off = layout.file_size;
+  assert(!m.init(device, path, layout, budget, P::HYBRID, nullptr, err) && !err.empty() && !m.active());
+  unsetenv("MAKO_Q2_CACHE_DIR");
+  reinterpret_cast<void (*)(void*, SEL)>(objc_msgSend)(device, sel_registerName("release"));
+}
+
 void run(const std::string& root) {
   setenv("HOME", root.c_str(), 1);
   setenv("MAKO_DATA_DIR", root.c_str(), 1);
@@ -481,6 +903,10 @@ void run(const std::string& root) {
   unsetenv("MAKO_SLIM_MIN_TOKENS");
   auto dir = resolve_mako_models_dir();
   assert(dir == root + "/models");
+  test_ggml();
+  test_shards(dir);
+  test_routed_formats(root);
+  test_soft_moe(root);
   std::string path = root + "/tiny.gguf", err;
   Fixture fixture(path);
   GgufFile g;
@@ -728,6 +1154,16 @@ void run(const std::string& root) {
     assert(device);
     setenv("MAKO_L2_CACHE", "0", 1);
 
+    for (auto type : {GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::Q2_K, GgmlType::Q3_K,
+                      GgmlType::IQ4_NL, GgmlType::IQ4_XS, GgmlType::IQ2_XXS}) {
+      const auto general_path = root + "/general-formats.gguf";
+      write_general_moe_fixture(general_path, "qwen3moe", 1, 8, 256, 256, true, type, type, type);
+      GgufFile general;
+      ExpertModelLayout general_layout;
+      assert(general.open(general_path, err));
+      assert(inspect_general_moe_expert_layout(general, general_layout, err) == (type != GgmlType::IQ2_XXS));
+    }
+
     // A) 48-layer qwen3moe (Q8_0) + ProfileV2 save/load + Trap-and-Resume at layer 47
     const std::string q3_48_path = root + "/qwen3moe_48l.gguf";
     write_general_moe_fixture(q3_48_path, "qwen3moe", 48u, 16u, 32u, 32u, true,
@@ -803,7 +1239,7 @@ void run(const std::string& root) {
 }
 }  // namespace
 int main() {
-  char root[] = "/tmp/md-expert.XXXXXX";
+  char root[] = "/tmp/v09b_s1_expert.XXXXXX";
   if (!mkdtemp(root)) return 1;
   run(root);
   fs::remove_all(root);

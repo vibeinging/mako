@@ -49,6 +49,20 @@ const char* ggml_type_name(GgmlType t);
 size_t ggml_type_block_size(GgmlType t);
 size_t ggml_type_byte_size(GgmlType t);
 
+// Canonical CPU reference row dequantizer (supports F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1,
+// Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS). Returns false for unsupported types or
+// invalid element counts (not a multiple of ggml_type_block_size(type)).
+bool ggml_dequantize_row_f32(GgmlType type, const void* src, float* dst, uint64_t n_elems);
+
+// Canonical GGML block_q2_K (84 bytes / 256 elements) row quantizer (n_elems must be multiple of 256).
+void ggml_quantize_row_q2_k(const float* src, void* dst_q2k, uint64_t n_elems);
+
+// Resolves a potentially sharded GGUF path (*-0000K-of-0000N.gguf) into all ordered sibling
+// shard paths 00001..0000N and verifies every sibling file exists. Non-split paths return {path}.
+bool resolve_gguf_split_shards(const std::string& primary_path,
+                               std::vector<std::string>& out_shards,
+                               std::string& err);
+
 struct GgufTensorInfo {
   std::string name;
   uint32_t n_dims = 0;

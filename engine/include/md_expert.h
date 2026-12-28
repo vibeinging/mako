@@ -50,15 +50,17 @@ struct alignas(4) ExpertStepSlotObs {
 static_assert(sizeof(ExpertStepSlotObs) == 8u, "ExpertStepSlotObs must be 8 bytes");
 
 enum class ExpertMemoryMode : uint32_t {
-  AUTO = 0u,   // Elastic autopilot: full if headroom allows, else auto-sized dynamic Flash-MoE
-  FULL = 1u,   // Force all routed experts resident in GPU memory (legacy full speed)
-  BUDGET = 2u, // Explicit total engine memory budget (bytes)
+  AUTO = 0u,     // Elastic autopilot: full if headroom allows, else auto-sized dynamic Flash-MoE
+  FULL = 1u,     // Force all routed experts resident in GPU memory (legacy full speed)
+  BUDGET = 2u,   // Explicit total engine memory budget (bytes)
+  SOFT_MOE = 3u, // Zero-deletion all-expert Unified Memory residency (Hot Native + Cold Q2_K)
 };
 
 inline const char* expert_memory_mode_name(ExpertMemoryMode mode) {
   switch (mode) {
     case ExpertMemoryMode::FULL: return "full";
     case ExpertMemoryMode::BUDGET: return "budget";
+    case ExpertMemoryMode::SOFT_MOE: return "soft_moe";
     case ExpertMemoryMode::AUTO:
     default: return "auto";
   }
@@ -67,21 +69,88 @@ inline const char* expert_memory_mode_name(ExpertMemoryMode mode) {
 inline ExpertMemoryMode parse_expert_memory_mode(const std::string& s) {
   if (s == "full" || s == "FULL") return ExpertMemoryMode::FULL;
   if (s == "budget" || s == "BUDGET" || s == "dynamic") return ExpertMemoryMode::BUDGET;
+  if (s == "soft_moe" || s == "SOFT_MOE" || s == "soft") return ExpertMemoryMode::SOFT_MOE;
   return ExpertMemoryMode::AUTO;
 }
 
 // Quantization format index matching md_qwen4.mm & md_llm.mm:
-//   0 = Q4_K, 1 = Q5_K, 2 = Q6_K, 3 = Q8_0, 4 = F16, 5 = BF16, 6 = F32, 7 = Q4_0, 8 = Q5_0
+//   0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=F16, 5=BF16, 6=F32, 7=Q4_0, 8=Q5_0,
+//   9=Q4_1, 10=Q5_1, 11=Q2_K, 12=Q3_K, 13=IQ4_NL, 14=IQ4_XS
 enum class ExpertQuantType : uint32_t {
-  Q4_K = 0u,
-  Q5_K = 1u,
-  Q6_K = 2u,
-  Q8_0 = 3u,
-  F16  = 4u,
-  BF16 = 5u,
-  F32  = 6u,
-  Q4_0 = 7u,
-  Q5_0 = 8u,
+  Q4_K   = 0u,
+  Q5_K   = 1u,
+  Q6_K   = 2u,
+  Q8_0   = 3u,
+  F16    = 4u,
+  BF16   = 5u,
+  F32    = 6u,
+  Q4_0   = 7u,
+  Q5_0   = 8u,
+  Q4_1   = 9u,
+  Q5_1   = 10u,
+  Q2_K   = 11u,
+  Q3_K   = 12u,
+  IQ4_NL = 13u,
+  IQ4_XS = 14u,
+  COUNT  = 15u,
+};
+
+inline constexpr uint32_t kNumExpertQuantTypes = static_cast<uint32_t>(ExpertQuantType::COUNT);
+
+enum class SoftMoePolicy : uint32_t {
+  HYBRID        = 0u, // Default: saliency * quant_err_per_byte (falls back to QUANT_ERR if profile tokens == 0)
+  UNIFORM_Q2    = 1u, // 0% Hot Native, 100% Cold Q2_K (pure Q2_K baseline)
+  RANDOM        = 2u, // Deterministic pseudo-random Hot Native selection at exact same byte budget
+  REAP_SALIENCY = 3u, // .eprof saliency (+ structural prior tie-breaker) per saved byte
+  QUANT_ERR     = 4u, // Zero-text ||W - W_q2||_F^2 per saved byte
+};
+
+inline const char* soft_moe_policy_name(SoftMoePolicy p) {
+  switch (p) {
+    case SoftMoePolicy::UNIFORM_Q2: return "uniform_q2";
+    case SoftMoePolicy::RANDOM: return "random";
+    case SoftMoePolicy::REAP_SALIENCY: return "reap";
+    case SoftMoePolicy::QUANT_ERR: return "qerr";
+    case SoftMoePolicy::HYBRID:
+    default: return "hybrid";
+  }
+}
+
+inline bool parse_soft_moe_policy(const std::string& s, SoftMoePolicy& out) {
+  if (s == "hybrid" || s == "HYBRID") { out = SoftMoePolicy::HYBRID; return true; }
+  if (s == "uniform_q2" || s == "UNIFORM_Q2" || s == "q2") { out = SoftMoePolicy::UNIFORM_Q2; return true; }
+  if (s == "random" || s == "RANDOM") { out = SoftMoePolicy::RANDOM; return true; }
+  if (s == "reap" || s == "REAP" || s == "reap_saliency" || s == "saliency") {
+    out = SoftMoePolicy::REAP_SALIENCY;
+    return true;
+  }
+  if (s == "qerr" || s == "QERR" || s == "quant_err") { out = SoftMoePolicy::QUANT_ERR; return true; }
+  return false;
+}
+
+// Shared 8-byte descriptor indexed by [layer_idx * 256 + logical_eid] in Metal.
+// Keeps router `eid_key` strictly 1..256 (0 = shared expert) with ZERO upper-16-bit packing!
+struct alignas(8) SoftExpertEntry {
+  uint32_t slot = 0u;        // Physical expert index inside target pool
+  uint16_t is_cold_q2 = 0u;  // 0 = native bucket pool; 1 = cold Q2_K pool
+  uint8_t  gu_fmt = 0u;      // ExpertQuantType of gate/up in target pool
+  uint8_t  down_fmt = 0u;    // ExpertQuantType of down in target pool
+};
+static_assert(sizeof(SoftExpertEntry) == 8u, "SoftExpertEntry must be 8 bytes");
+
+struct SoftMoeStats {
+  bool active = false;
+  std::string policy = "hybrid";
+  uint32_t total_experts = 0u;
+  uint32_t hot_native_experts = 0u;
+  uint32_t cold_q2_experts = 0u;
+  uint64_t hot_native_bytes = 0u;
+  uint64_t cold_q2_bytes = 0u;
+  uint64_t orig_routed_bytes = 0u;
+  bool q2cache_hit = false;
+  double transcode_ms = 0.0;
+  double total_qerr_frob2 = 0.0;
+  double retained_qerr_fraction = 0.0; // fraction of total Frobenius Q2 distortion eliminated by Hot Native slots
 };
 
 bool expert_quant_fmt(GgmlType t, uint32_t& out_fmt);
@@ -182,6 +251,63 @@ std::string resolve_anchor_profile_path(uint64_t model_fingerprint,
 
 // Resolves ~/Library/Caches/Mako/hot_experts/<hex-fp>.l2cache (or $MAKO_L2_CACHE_DIR/<hex-fp>.l2cache).
 std::string resolve_l2_cache_path(uint64_t model_fingerprint);
+
+// Resolves .q2cache path:
+//   1. $MAKO_Q2_CACHE_DIR ("off" disables disk persistence -> in-memory fallback)
+//   2. If source_gguf_path is on an external volume (/Volumes/...), co-locates under
+//      <dirname(source_gguf_path)>/.mako_cache/<hex-fp>.q2cache when writable & >= 12 GiB free
+//      so external-drive models never consume internal Mac SSD space.
+//   3. Otherwise $MAKO_L2_CACHE_DIR or ~/Library/Caches/Mako/hot_experts/<hex-fp>.q2cache.
+std::string resolve_q2_cache_path(uint64_t model_fingerprint,
+                                  const std::string& source_gguf_path = "");
+
+class ExpertProfile;
+
+using SoftMoeProgressFn = std::function<void(const char* subphase,
+                                             uint32_t done_layers,
+                                             uint32_t total_layers)>;
+
+// ============================================================================
+// Zero-Deletion Soft-Tiered Hot-Native / Cold-Q2_K All-Expert Residency
+// ============================================================================
+
+class SoftMoeManager {
+ public:
+  SoftMoeManager();
+  ~SoftMoeManager();
+  SoftMoeManager(const SoftMoeManager&) = delete;
+  SoftMoeManager& operator=(const SoftMoeManager&) = delete;
+
+  // Builds or loads checksummed <hex-fp>.q2cache (transcoded Q2_K experts + per-expert ||W-W_q2||_F^2),
+  // solves global allocation under `routed_pool_budget_bytes` according to `policy`, and populates
+  // pinned MTLBuffers for Hot Native buckets + Cold Q2_K pool + SoftExpertEntry[64*256].
+  bool init(void* mtl_device,
+            const std::string& gguf_path,
+            const ExpertModelLayout& layout,
+            uint64_t routed_pool_budget_bytes,
+            SoftMoePolicy policy,
+            const ExpertProfile* profile,
+            std::string& err,
+            uint32_t random_seed = 42u,
+            const SoftMoeProgressFn& on_progress = nullptr,
+            const std::atomic<bool>* cancel_flag = nullptr);
+
+  void shutdown();
+  bool active() const;
+  const SoftMoeStats& stats() const;
+
+  void* entry_table_buf() const;                    // SoftExpertEntry[kMaxTrunkExpertLayers * kMaxExpertsPerLayer]
+  void* native_bucket_gate_buf(uint32_t bid) const; // Hot Native gate pool for bucket `bid`
+  void* native_bucket_up_buf(uint32_t bid) const;   // Hot Native up pool for bucket `bid`
+  void* native_bucket_down_buf(uint32_t bid) const; // Hot Native down pool for bucket `bid`
+  void* cold_q2_gate_buf() const;                   // Cold Q2_K gate pool across all trunk layers
+  void* cold_q2_up_buf() const;                     // Cold Q2_K up pool across all trunk layers
+  void* cold_q2_down_buf() const;                   // Cold Q2_K down pool across all trunk layers
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 // ============================================================================
 // ExpertProfile (.eprof v1): Zero-Text Daily-Usage Saliency & Frequency Store

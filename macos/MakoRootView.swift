@@ -394,7 +394,7 @@ struct MakoRootView: View {
                 }
                 serviceStatusCard
                 HStack {
-                    Text("Mako v\(store.appState?.version ?? "0.8.0")")
+                    Text("Mako v\(store.appState?.version ?? "0.9.0")")
                     Spacer()
                     Text("LOCAL ONLY")
                         .font(.system(size: 9.5, design: .monospaced))
@@ -492,6 +492,15 @@ struct MakoRootView: View {
     private var sidebarNativeCard: AnyView? {
         guard let st = store.nativeStatus?.status else { return nil }
         if let loading = st.loadingModel, !loading.isEmpty {
+            if st.isSoftMoELoading {
+                return AnyView(
+                    NativeSoftMoEProgress(status: st, model: loading)
+                        .padding(10)
+                        .background(MakoPalette.panel)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MakoPalette.border, lineWidth: 1))
+                        .cornerRadius(8)
+                )
+            }
             let total = Double(st.warmTotalBytes ?? 0)
             let done = Double(st.warmDoneBytes ?? 0)
             let bps = Double(st.warmBPS ?? 0)
@@ -557,12 +566,6 @@ struct MakoRootView: View {
         }
         if store.nativeStatus?.running == true, let loaded = st.loadedModel, !loaded.isEmpty {
             let gpuLabel = MakoFormat.bytes(Double(st.gpuBytes ?? 0))
-            let mode = st.memoryMode ?? "auto"
-            let modeLabel: String = {
-                if mode == "full" { return "完整常驻" }
-                if mode == "budget", let b = st.memoryBudgetBytes, b > 0 { return MakoFormat.bytes(Double(b)) }
-                return "自动"
-            }()
             return AnyView(
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(alignment: .center, spacing: 6) {
@@ -585,17 +588,7 @@ struct MakoRootView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     HStack(spacing: 6) {
-                        Menu(modeLabel) {
-                            Button("自动（推荐）") { Task { await store.setMemoryPolicy(mode: "auto") } }
-                            Button("极限省内存 8 GiB") { Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: 8) } }
-                            Button("均衡 12 GiB") { Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: 12) } }
-                            Button("宽裕 16 GiB") { Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: 16) } }
-                            Button("完整常驻") { Task { await store.setMemoryPolicy(mode: "full") } }
-                        }
-                        .menuStyle(.borderedButton)
-                        .controlSize(.mini)
-                        .disabled(st.busy == true || store.nativeBusyAction != nil)
-
+                        NativeResidentMenu(store: store, status: st)
                         if st.expertCache?.active == true, let hit = st.expertCache?.expertHitRate {
                             Text("命中 \(MakoFormat.percent(hit))")
                                 .font(.system(size: 10, design: .monospaced))
@@ -603,6 +596,7 @@ struct MakoRootView: View {
                         }
                         Spacer()
                     }
+                    NativeSoftMoEBadge(status: st)
                     NativeKVPolicyRow(store: store, status: st)
                 }
                 .padding(10)
@@ -796,7 +790,7 @@ struct MenuBarPopoverView: View {
                         .frame(width: 7, height: 7)
                     Text("Mako")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("v\(store.appState?.version ?? "0.8.0")")
+                    Text("v\(store.appState?.version ?? "0.9.0")")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -859,7 +853,10 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                if let st = store.nativeStatus?.status, let loading = st.loadingModel, !loading.isEmpty {
+                if let st = store.nativeStatus?.status, st.isSoftMoELoading,
+                   let loading = st.loadingModel, !loading.isEmpty {
+                    NativeSoftMoEProgress(status: st, model: loading)
+                } else if let st = store.nativeStatus?.status, let loading = st.loadingModel, !loading.isEmpty {
                     let total = Double(st.warmTotalBytes ?? 0)
                     let done = Double(st.warmDoneBytes ?? 0)
                     let bps = Double(st.warmBPS ?? 0)
@@ -923,6 +920,10 @@ struct MenuBarPopoverView: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .disabled(st.busy == true || store.nativeBusyAction != nil)
+                        }
+                        HStack(spacing: 8) {
+                            NativeResidentMenu(store: store, status: st)
+                            NativeSoftMoEBadge(status: st)
                         }
                         if let tps = st.lastStats?.decodeTPS, tps > 0 {
                             Text(String(format: "最近生成 %.1f tok/s · 首字 %@", tps, MakoFormat.durationMS(st.lastStats?.ttftMS)))
@@ -1094,5 +1095,67 @@ struct MenuBarPopoverView: View {
             store.refreshLaunchAtLoginStatus()
             Task { await store.refreshAll(includeHub: true) }
         }
+    }
+}
+
+private struct NativeResidentMenu: View {
+    @ObservedObject var store: MakoStore
+    let status: NativeEngineStatusItem
+
+    var body: some View {
+        let st = status
+        let mode = st.memoryMode ?? "auto"
+        let modeLabel: String = {
+            if mode == "soft_moe" { return st.softMoeLabel }
+            if mode == "full" { return "完整常驻" }
+            if mode == "budget", let b = st.memoryBudgetBytes, b > 0 { return MakoFormat.bytes(Double(b)) }
+            return "自动"
+        }()
+        Menu(modeLabel) {
+            Button("自动（推荐）") { Task { await store.setMemoryPolicy(mode: "auto") } }
+            Button("极限省内存 8 GiB") { Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: 8) } }
+            Button("均衡 12 GiB") { Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: 12) } }
+            Button("宽裕 16 GiB") { Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: 16) } }
+            NativeSoftMoEOptions(store: store)
+            Button("完整常驻") { Task { await store.setMemoryPolicy(mode: "full") } }
+        }
+        .menuStyle(.borderedButton)
+        .controlSize(.mini)
+        .disabled(st.busy == true || store.nativeBusyAction != nil)
+    }
+}
+
+private struct NativeSoftMoEProgress: View {
+    let status: NativeEngineStatusItem
+    let model: String
+
+    var body: some View {
+        let converting = status.loadSubphase == "soft_moe_transcode"
+        let totalL = max(0, status.loadTotalLayers ?? 0)
+        let doneL = min(totalL, max(0, status.loadDoneLayers ?? 0))
+        VStack(alignment: .leading, spacing: 5) {
+            Text(converting ? "构建 2-bit 冷专家缓存" : "装载软分层双池权重")
+                .font(.system(size: 11.5, weight: .semibold))
+            Text(model)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if totalL > 0 {
+                ProgressView(value: Double(doneL), total: Double(totalL))
+                    .progressViewStyle(.linear)
+                Text("\(doneL) / \(totalL) 层" + (converting ? " · 首次转换后自动缓存" : ""))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+        }
+    }
+}
+
+private extension NativeEngineStatusItem {
+    var isSoftMoELoading: Bool {
+        loadSubphase == "soft_moe_transcode" || loadSubphase == "soft_moe_bind"
     }
 }

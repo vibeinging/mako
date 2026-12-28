@@ -143,6 +143,13 @@
     return `Flash-KV · GPU ${size(kv.gpu_kv_bytes)} / NVMe ${size(kv.nvme_kv_bytes)}${encryption}`;
   }
 
+  function softMoeBadge(status) {
+    const soft = status?.soft_moe;
+    if (soft?.active !== true) return '';
+    const size = bytes => bytes === 0 ? '0 B' : formatBytesGiB(bytes);
+    return `Soft-MoE · 热原生 ${size(soft.hot_native_bytes)} / 冷 Q2 ${size(soft.cold_q2_bytes)} · 0 读盘`;
+  }
+
   function kvSettings(mode, quant = 'fp16') {
     return {
       kv_mode: mode === 'full' || mode === 'flash_kv' ? mode : 'auto',
@@ -152,10 +159,11 @@
   }
 
   function memorySettings(value) {
-    const parsed = Number(value);
+    const soft = value === 'soft_moe' || /^soft_moe:\d+(?:\.\d+)?$/.test(value);
+    const parsed = Number(soft ? value.slice('soft_moe:'.length) : value);
     const budget = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * GiB) : 0;
     return {
-      memory_mode: budget ? 'budget' : value === 'full' ? 'full' : 'auto',
+      memory_mode: soft ? 'soft_moe' : budget ? 'budget' : value === 'full' ? 'full' : 'auto',
       memory_budget_bytes: budget,
       reload_if_loaded: true,
     };
@@ -213,6 +221,13 @@
         memoryMode: st.memory_mode || 'auto',
         memoryBudgetBytes: Number(st.memory_budget_bytes) || 0,
       },
+      softMoe: {
+        active: st.soft_moe?.active === true,
+        policy: st.soft_moe?.policy || st.soft_moe_policy || '',
+        hotNativeExperts: st.soft_moe?.hot_native_experts ?? 0,
+        totalExperts: st.soft_moe?.total_experts ?? 0,
+        badge: softMoeBadge(st),
+      },
       slim: slimSummary(st.slim || {}),
       busy: Boolean(st.busy),
       warming: Boolean(st.warming),
@@ -230,16 +245,25 @@
     const doneBytes = totalBytes > 0 ? Math.min(totalBytes, Math.max(0, Number(st.warm_done_bytes) || 0)) : 0;
     const bps = Math.max(0, Number(st.warm_bps) || 0);
     const externalVolume = Boolean(st.external_volume);
+    const subphase = st.load_subphase || '';
+    const totalLayers = Math.max(0, Number(st.load_total_layers) || 0);
+    const doneLayers = Math.min(totalLayers, Math.max(0, Number(st.load_done_layers) || 0));
+    const layerTitle = subphase === 'soft_moe_transcode' ? '构建 2-bit 冷专家缓存'
+      : subphase === 'soft_moe_bind' ? '装载软分层双池权重' : '';
+    const total = layerTitle ? totalLayers : totalBytes;
+    const done = layerTitle ? doneLayers : doneBytes;
     return {
       model,
       externalVolume,
+      subphase, doneLayers, totalLayers, layerTitle,
+      determinate: total > 0,
       doneBytes,
       totalBytes,
       doneLabel: formatBytesGiB(doneBytes),
       totalLabel: formatBytesGiB(totalBytes),
-      progress: totalBytes > 0 ? Math.min(1, doneBytes / totalBytes) : 0,
-      speedLabel: formatThroughput(bps),
-      slowUsb: externalVolume && bps > 0 && bps < 150 * 1024 * 1024,
+      progress: total > 0 ? done / total : 0,
+      speedLabel: layerTitle ? '' : formatThroughput(bps),
+      slowUsb: !layerTitle && externalVolume && bps > 0 && bps < 150 * 1024 * 1024,
     };
   }
 
@@ -263,6 +287,7 @@
       formatFraction,
       memorySettings,
       kvBadge,
+      softMoeBadge,
       kvSettings,
     };
     return;
@@ -320,14 +345,21 @@
   function memoryControlsHtml(accountCard = false) {
     const st = data?.status;
     const info = residencySummary(data);
-    const selected = st?.memory_mode === 'budget' ? String(st.memory_budget_bytes / GiB) : st?.memory_mode || 'auto';
-    const options = [['auto', '自动（推荐）'], ['8', '极限省内存 8 GiB'], ['12', '均衡 12 GiB'], ['16', '宽裕 16 GiB'], ['full', '完整常驻']];
-    if (st?.memory_mode === 'budget' && !options.some(([key]) => key === selected)) {
-      options.push([selected, formatBytesGiB(st.memory_budget_bytes)]);
+    const mode = st?.memory_mode || 'auto';
+    const gib = (st?.memory_budget_bytes || 0) / GiB;
+    const selected = mode === 'budget' ? String(gib)
+      : mode === 'soft_moe' && gib > 0 ? `soft_moe:${gib}` : mode;
+    const options = [
+      ['auto', '自动（推荐）'], ['8', '极限省内存 8 GiB'], ['12', '均衡 12 GiB'], ['16', '宽裕 16 GiB'],
+      ['soft_moe:16', '软分层 16 GiB（零读盘）'], ['soft_moe:12', '软分层 12 GiB（极限 2-bit）'], ['full', '完整常驻'],
+    ];
+    if ((mode === 'budget' || mode === 'soft_moe') && !options.some(([key]) => key === selected)) {
+      const size = formatBytesGiB(st.memory_budget_bytes);
+      options.push([selected, mode === 'soft_moe' ? (gib > 0 ? `软分层 ${size}` : '软分层常驻') : size]);
     }
     const kvSelected = st?.kv_mode === 'flash_kv' ? `flash_kv:${st.kv_quant || 'fp16'}` : st?.kv_mode || 'auto';
     const kvOptions = [['auto', '自动'], ['full', '全驻留'], ['flash_kv:fp16', 'Flash-KV (FP16)'], ['flash_kv:q8_0', 'Flash-KV (Q8)']];
-    const badge = kvBadge(st);
+    const badges = [kvBadge(st), softMoeBadge(st)].filter(Boolean);
     const cache = info?.expertCache;
     const model = profiles.has(info?.model) ? info.model :
       data?.imported_models?.find(route => profiles.has(route.model))?.model;
@@ -340,7 +372,7 @@
           ${kvOptions.map(([key, label]) => `<option value="${key}" ${kvSelected === key ? 'selected' : ''}>${label}</option>`).join('')}
         </select>
       </label>
-      ${badge ? `<span>${escapeHtml(badge)}</span>` : ''}
+      ${badges.map(badge => `<span>${escapeHtml(badge)}</span>`).join('')}
       ${busyAction === 'memory' || busyAction === 'kv' ? '<small>应用中…</small>' : cache?.dynamic && cache.hitRateLabel !== '—' ? `<small>命中 ${cache.hitRateLabel}</small>` : ''}
       ${accountCard ? slimButtonHtml(model, true) : ''}
     </div>`;
@@ -493,11 +525,13 @@
   function sidebarCardHtml() {
     const loading = loadingSummary(data);
     const info = residencySummary(data);
-    if (loading && !info) {
-      const pct = loading.totalBytes > 0 ? ` ${Math.round(loading.progress * 100)}%` : '';
-      const headText = `${loading.externalVolume ? '外置盘预热中' : '载入权重中'}${pct}`;
+    if (loading && (!info || loading.layerTitle)) {
+      const pct = loading.determinate ? ` ${Math.round(loading.progress * 100)}%` : '';
+      const headText = `${loading.layerTitle || (loading.externalVolume ? '外置盘预热中' : '载入权重中')}${pct}`;
       const detailParts = [];
-      if (loading.totalBytes > 0) detailParts.push(`${loading.doneLabel} / ${loading.totalLabel}`);
+      if (loading.layerTitle) {
+        if (loading.totalLayers) detailParts.push(`${loading.doneLayers} / ${loading.totalLayers} 层`);
+      } else if (loading.totalBytes > 0) detailParts.push(`${loading.doneLabel} / ${loading.totalLabel}`);
       if (loading.speedLabel) detailParts.push(loading.speedLabel);
       const detailLine = detailParts.length ? `<small class="mono native-warm-meta">${escapeHtml(detailParts.join(' · '))}</small>` : '';
       return `<div class="native-resident-card is-loading" role="status" aria-live="polite">
@@ -506,7 +540,7 @@
           <small class="mono" title="${escapeHtml(loading.model)}">${escapeHtml(loading.model)}</small>
           ${detailLine}
         </div>
-        ${loading.totalBytes > 0 ? `<progress class="native-warm-progress" max="1" value="${loading.progress.toFixed(3)}" aria-label="模型预热进度"></progress>` : ''}
+        <progress class="native-warm-progress" max="1" ${loading.determinate ? `value="${loading.progress.toFixed(3)}"` : ''} aria-label="模型加载进度"></progress>
       </div>`;
     }
     if (!info) return '';
@@ -533,12 +567,12 @@
   function chatPillHtml(chatStreaming = false) {
     const loading = loadingSummary(data);
     const info = residencySummary(data);
-    if (loading && !info) {
-      const pct = loading.totalBytes > 0 ? ` ${Math.round(loading.progress * 100)}%` : '';
+    if (loading && (!info || loading.layerTitle)) {
+      const pct = loading.determinate ? ` ${Math.round(loading.progress * 100)}%` : '';
       const spd = loading.speedLabel ? ` · ${loading.speedLabel}` : '';
       return `<span class="chat-resident-pill" title="${escapeHtml(loading.model)}">
         <span class="status-dot"></span>
-        <span class="mono">${escapeHtml((loading.externalVolume ? '外置盘预热' : '载入中') + pct + spd)}</span>
+        <span class="mono">${escapeHtml((loading.layerTitle || (loading.externalVolume ? '外置盘预热' : '载入中')) + pct + spd)}</span>
       </span>`;
     }
     if (!info) return '';

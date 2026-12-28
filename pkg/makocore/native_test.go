@@ -1434,3 +1434,82 @@ func TestNativeKVPolicy(t *testing.T) {
 		post(`"kv_mode":"flash_kv","kv_quant":"q8_0","kv_refresh_interval":128,"persist_prefix_disk":false,"max_seq_len":262144`, 200)
 	}
 }
+
+func TestNativeSoftMoEControls(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(200)
+			return
+		}
+		if r.Method != "POST" || (r.URL.Path != "/v1/engine/load" && r.URL.Path != "/v1/engine/autopilot") {
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Api-Key") != "" {
+			t.Error("credentials forwarded")
+		}
+		var in map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+		}
+		jsonOut(w, 200, in)
+	}))
+	defer engine.Close()
+	s, ts, _ := nativeFixture(t, engine.URL)
+	for _, endpoint := range []string{"load", "autopilot"} {
+		t.Run(endpoint, func(t *testing.T) {
+			call := func(mode, policy string, code int) map[string]any {
+				t.Helper()
+				body := fmt.Sprintf(`{"model":"source","memory_mode":%q,"memory_budget_bytes":17179869184,"soft_moe_policy":%q,"reload_if_loaded":true}`, mode, policy)
+				resp := apiRequest(t, ts, "POST", "/api/native/"+endpoint, s.Token, body)
+				defer resp.Body.Close()
+				if resp.StatusCode != code {
+					t.Fatalf("mode %q policy %q got %d want %d", mode, policy, resp.StatusCode, code)
+				}
+				var out map[string]any
+				if code == 200 {
+					if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return out
+			}
+			call("invalid", "hybrid", 400)
+			call("soft_moe", "invalid", 400)
+			for _, policy := range []string{"", "hybrid", "uniform_q2", "random", "reap", "qerr"} {
+				out := call("soft_moe", policy, 200)
+				if out["memory_mode"] != "soft_moe" || out["memory_budget_bytes"] != float64(16<<30) {
+					t.Fatal("lost memory settings")
+				}
+				got, ok := out["soft_moe_policy"]
+				if ok != (policy != "") || (ok && got != policy) {
+					t.Fatalf("incorrect policy forwarding for %q", policy)
+				}
+				if endpoint == "autopilot" {
+					n := 3
+					if ok {
+						n++
+					}
+					if len(out) != n || out["reload_if_loaded"] != true {
+						t.Fatal("unexpected autopilot payload")
+					}
+				} else if out["model"] != "source" || out["enable_mtp"] != true {
+					t.Fatal("lost load defaults")
+				}
+			}
+		})
+	}
+}
+
+func TestNativeSoftMoEStatus(t *testing.T) {
+	const raw = `{"memory_mode":"soft_moe","soft_moe_policy":"hybrid","load_subphase":"soft_moe_transcode","load_done_layers":4,"load_total_layers":40,
+ "soft_moe":{"active":true,"policy":"hybrid","total_experts":80,"hot_native_experts":12,"cold_q2_experts":68,"hot_native_bytes":5368709120,"cold_q2_bytes":6442450944,"orig_routed_bytes":17179869184,"q2cache_hit":true,"transcode_ms":2.25,"total_qerr_frob2":4.5,"retained_qerr_fraction":0.75}}`
+	var got NativeEngineStatus
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := NativeEngineStatus{MemoryMode: "soft_moe", SoftMoEPolicy: "hybrid", LoadSubphase: "soft_moe_transcode", LoadDoneLayers: 4, LoadTotalLayers: 40,
+		SoftMoE: NativeSoftMoEStatus{Active: true, Policy: "hybrid", TotalExperts: 80, HotNativeExperts: 12, ColdQ2Experts: 68, HotNativeBytes: 5 << 30, ColdQ2Bytes: 6 << 30, OrigRoutedBytes: 16 << 30, Q2CacheHit: true, TranscodeMS: 2.25, TotalQerrFrob2: 4.5, RetainedQerrFraction: .75}}
+	if got != want {
+		t.Fatal("soft_moe status mismatch")
+	}
+}

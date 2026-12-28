@@ -1224,8 +1224,11 @@ struct AccountsPageView: View {
                             Task { await store.setMemoryPolicy(mode: "budget", budgetGiB: Double(gib)) }
                         }
                     }
+                    Divider()
+                    NativeSoftMoEOptions(store: store)
                 } label: {
                     let label: String = {
+                        if mode == "soft_moe" { return st?.softMoeLabel ?? "软分层常驻" }
                         if mode == "full" { return "全驻留" }
                         if mode == "budget", let b = st?.memoryBudgetBytes, b > 0 {
                             return "上限 \(MakoFormat.bytes(Double(b)))"
@@ -1255,7 +1258,42 @@ struct AccountsPageView: View {
                 }
                 Spacer()
             }
+            NativeSoftMoEBadge(status: st)
             NativeKVPolicyRow(store: store, status: st)
+        }
+    }
+}
+
+extension NativeEngineStatusItem {
+    var softMoeLabel: String {
+        guard let b = memoryBudgetBytes, b > 0 else { return "软分层常驻" }
+        return "软分层 \(MakoFormat.bytes(Double(b)))"
+    }
+}
+
+struct NativeSoftMoEOptions: View {
+    let store: MakoStore
+
+    var body: some View {
+        Button("软分层常驻 · 16 GiB（零读盘）") {
+            Task { await store.setMemoryPolicy(mode: "soft_moe", budgetGiB: 16) }
+        }
+        Button("软分层常驻 · 12 GiB（极限 2-bit）") {
+            Task { await store.setMemoryPolicy(mode: "soft_moe", budgetGiB: 12) }
+        }
+    }
+}
+
+struct NativeSoftMoEBadge: View {
+    let status: NativeEngineStatusItem?
+
+    var body: some View {
+        if let soft = status?.softMoe, soft.active == true {
+            let hot = soft.hotNativeExperts ?? 0
+            let tot = soft.totalExperts ?? 0
+            Text("软分层 · 热 \(hot)/\(tot) · 0 读盘")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
         }
     }
 }

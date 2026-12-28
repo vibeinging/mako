@@ -5,6 +5,9 @@
 #include <thread>
 #include <unistd.h>
 
+// The frozen md_expert.h references ExpertProfile before its definition.
+namespace mdock { class ExpertProfile; }
+
 #include "md_serve.h"
 
 namespace {
@@ -28,6 +31,8 @@ void print_usage(const char* prog) {
                "  --shader-dir <dir>        Override Metal shader directory\n"
                "  --cache-dir <dir>         Override Metal binary archive cache directory\n"
                "  --max-seq <n>             Default max_seq_len (default: 8192)\n"
+               "  --memory-mode <auto|full|budget|soft_moe> (default: auto)\n"
+               "  --soft-moe-policy <hybrid|uniform_q2|random|reap|qerr> (default: hybrid)\n"
                "  --preload <model>         Preload a model after starting listener\n"
                "  --no-mtp                  Disable Qwen4 blk.40 MTP speculative decoding\n"
                "  --no-unload-on-critical   Keep model loaded on macOS CRITICAL memory pressure\n"
@@ -55,6 +60,19 @@ int main(int argc, char** argv) {
     } else if (a == "--max-seq" && i + 1 < argc) {
       int v = std::atoi(argv[++i]);
       if (v >= 256) cfg.default_max_seq_len = static_cast<uint32_t>(v);
+    } else if (a == "--memory-mode" && i + 1 < argc) {
+      cfg.memory_mode = argv[++i];
+      if (cfg.memory_mode != mdock::expert_memory_mode_name(mdock::parse_expert_memory_mode(cfg.memory_mode))) {
+        std::fprintf(stderr, "Invalid --memory-mode\n");
+        return 2;
+      }
+    } else if (a == "--soft-moe-policy" && i + 1 < argc) {
+      mdock::SoftMoePolicy policy;
+      if (!mdock::parse_soft_moe_policy(argv[++i], policy)) {
+        std::fprintf(stderr, "Invalid --soft-moe-policy\n");
+        return 2;
+      }
+      cfg.soft_moe_policy = mdock::soft_moe_policy_name(policy);
     } else if (a == "--preload" && i + 1 < argc) {
       cfg.preload_model = argv[++i];
     } else if (a == "--no-mtp") {

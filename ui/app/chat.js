@@ -113,6 +113,12 @@
     return `${mib.toFixed(1)} MiB/s`;
   }
 
+  function softMoeStageTitle(sub) {
+    if (sub === 'soft_moe_transcode') return '首次构建 2-bit 冷专家缓存';
+    if (sub === 'soft_moe_bind') return '正在装载软分层双池权重';
+    return '';
+  }
+
   function formatWaitingStage(stage, stageTokens, elapsedMs, stageMeta) {
     const sec = formatWaitElapsed(elapsedMs);
     const suffix = sec ? ` · ${sec}` : '';
@@ -138,6 +144,11 @@
       const bps = Number(stageMeta?.readBps) || 0;
       const totalLayers = Number(stageMeta?.totalLayers) || 0;
       const doneLayers = Math.min(totalLayers, Math.max(0, Number(stageMeta?.doneLayers) || 0));
+      const softTitle = softMoeStageTitle(sub);
+      if (softTitle) {
+        const layers = totalLayers > 0 ? ` (${doneLayers}/${totalLayers} 层)` : '';
+        return `${softTitle}${layers}${suffix}…`;
+      }
       if (sub === 'gguf_meta' && total <= 0) {
         return `正在解析模型结构与初始化 Metal 算子缓存${suffix}…`;
       }
@@ -216,7 +227,14 @@
       progress = { mode: 'indeterminate', percent: 0 };
     } else if (phase === 'loading') {
       pillLabel = '加载模型';
-      if (sub === 'metal_bind') {
+      const softTitle = softMoeStageTitle(sub);
+      if (softTitle) {
+        title = softTitle;
+        if (totalLayers > 0) {
+          detail = `${doneLayers}/${totalLayers} 层`;
+          progress = { mode: 'determinate', percent: Math.round(doneLayers / totalLayers * 100) };
+        }
+      } else if (sub === 'metal_bind') {
         title = '首次加载模型 · 初始化 GPU 层权重';
         if (totalLayers > 0) {
           const pct = Math.min(100, Math.max(2, Math.round((doneLayers / totalLayers) * 100)));

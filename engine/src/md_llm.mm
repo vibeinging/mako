@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "md_gguf.h"
+namespace mdock { class ExpertProfile; }  // Used by SoftMoeManager before its definition in md_expert.h.
 #include "md_llm.h"
 
 namespace mdock {
@@ -172,33 +173,62 @@ inline float bf16_to_f32_host(uint16_t b) {
   return f;
 }
 
-enum class WeightFormat {
+// Raw formats share the Metal MoE and batched embedding ABI.
+enum class WeightFormat : uint32_t {
+  Q4_K = static_cast<uint32_t>(ExpertQuantType::Q4_K),
+  Q5_K = static_cast<uint32_t>(ExpertQuantType::Q5_K),
+  Q6_K = static_cast<uint32_t>(ExpertQuantType::Q6_K),
+  Q8_0 = static_cast<uint32_t>(ExpertQuantType::Q8_0),
+  F16 = static_cast<uint32_t>(ExpertQuantType::F16),
+  BF16 = static_cast<uint32_t>(ExpertQuantType::BF16),
+  F32 = static_cast<uint32_t>(ExpertQuantType::F32),
+  Q4_0 = static_cast<uint32_t>(ExpertQuantType::Q4_0),
+  Q5_0 = static_cast<uint32_t>(ExpertQuantType::Q5_0),
+  Q4_1 = static_cast<uint32_t>(ExpertQuantType::Q4_1),
+  Q5_1 = static_cast<uint32_t>(ExpertQuantType::Q5_1),
+  Q2_K = static_cast<uint32_t>(ExpertQuantType::Q2_K),
+  Q3_K = static_cast<uint32_t>(ExpertQuantType::Q3_K),
+  IQ4_NL = static_cast<uint32_t>(ExpertQuantType::IQ4_NL),
+  IQ4_XS = static_cast<uint32_t>(ExpertQuantType::IQ4_XS),
+  SWIZZLED_Q4_32 = kNumExpertQuantTypes,
   NONE,
-  SWIZZLED_Q4_32,
-  Q4_K,
-  Q5_K,
-  Q6_K,
-  Q8_0,
-  Q4_0,
-  Q5_0,
-  F16,
-  BF16,
-  F32,
 };
 
+struct RawFormat {
+  GgmlType type;
+  WeightFormat fmt;
+  const char* suffix;
+};
+
+constexpr RawFormat kRawFormats[] = {
+    {GgmlType::Q4_K, WeightFormat::Q4_K, "q4_k"},
+    {GgmlType::Q5_K, WeightFormat::Q5_K, "q5_k"},
+    {GgmlType::Q6_K, WeightFormat::Q6_K, "q6_k"},
+    {GgmlType::Q8_0, WeightFormat::Q8_0, "q8_0"},
+    {GgmlType::F16, WeightFormat::F16, "f16"},
+    {GgmlType::BF16, WeightFormat::BF16, "bf16"},
+    {GgmlType::F32, WeightFormat::F32, "f32"},
+    {GgmlType::Q4_0, WeightFormat::Q4_0, "q4_0"},
+    {GgmlType::Q5_0, WeightFormat::Q5_0, "q5_0"},
+    {GgmlType::Q4_1, WeightFormat::Q4_1, "q4_1"},
+    {GgmlType::Q5_1, WeightFormat::Q5_1, "q5_1"},
+    {GgmlType::Q2_K, WeightFormat::Q2_K, "q2_k"},
+    {GgmlType::Q3_K, WeightFormat::Q3_K, "q3_k"},
+    {GgmlType::IQ4_NL, WeightFormat::IQ4_NL, "iq4_nl"},
+    {GgmlType::IQ4_XS, WeightFormat::IQ4_XS, "iq4_xs"},
+};
+static_assert(std::size(kRawFormats) == kNumExpertQuantTypes);
+
+inline WeightFormat ggml_to_wfmt(GgmlType type) {
+  for (const auto& raw : kRawFormats)
+    if (raw.type == type) return raw.fmt;
+  return WeightFormat::NONE;
+}
+
 inline uint32_t moe_fmt_id(WeightFormat fmt) {
-  switch (fmt) {
-    case WeightFormat::Q4_K: return 0u;
-    case WeightFormat::Q5_K: return 1u;
-    case WeightFormat::Q6_K: return 2u;
-    case WeightFormat::Q8_0: return 3u;
-    case WeightFormat::F16:  return 4u;
-    case WeightFormat::BF16: return 5u;
-    case WeightFormat::F32:  return 6u;
-    case WeightFormat::Q4_0: return 7u;
-    case WeightFormat::Q5_0: return 8u;
-    default: return 6u;
-  }
+  // Only raw formats can reach this point after load-time validation.
+  if (fmt >= WeightFormat::SWIZZLED_Q4_32) std::abort();
+  return static_cast<uint32_t>(fmt);
 }
 
 struct MetalWeight {
@@ -281,30 +311,15 @@ struct NativeLlmEngine::Impl {
   id<MTLBinaryArchive> archive = nil;
   id<MTLResidencySet> res_set API_AVAILABLE(macos(15.0)) = nil;
 
-  // PSOs
-  id<MTLComputePipelineState> pso_embed_q4k = nil;
-  id<MTLComputePipelineState> pso_embed_q5k = nil;
-  id<MTLComputePipelineState> pso_embed_q6k = nil;
-  id<MTLComputePipelineState> pso_embed_q80 = nil;
-  id<MTLComputePipelineState> pso_embed_q40 = nil;
-  id<MTLComputePipelineState> pso_embed_q50 = nil;
-  id<MTLComputePipelineState> pso_embed_f16 = nil;
-  id<MTLComputePipelineState> pso_embed_bf16 = nil;
-  id<MTLComputePipelineState> pso_embed_f32 = nil;
+  // PSOs indexed by the raw format ID used by the Metal kernels.
+  id<MTLComputePipelineState> pso_embed[kNumExpertQuantTypes] = {};
+  id<MTLComputePipelineState> pso_gemv[kNumExpertQuantTypes] = {};
+  id<MTLComputePipelineState> pso_gemm[kNumExpertQuantTypes] = {};
   id<MTLComputePipelineState> pso_rmsnorm = nil;
   id<MTLComputePipelineState> pso_swiglu = nil;
   id<MTLComputePipelineState> pso_gemv_q4_32 = nil;
   id<MTLComputePipelineState> pso_gate_up_q4_32 = nil;
-  id<MTLComputePipelineState> pso_gemv_q4k = nil;
   id<MTLComputePipelineState> pso_gate_up_q4k = nil;
-  id<MTLComputePipelineState> pso_gemv_q5k = nil;
-  id<MTLComputePipelineState> pso_gemv_q6k = nil;
-  id<MTLComputePipelineState> pso_gemv_q80 = nil;
-  id<MTLComputePipelineState> pso_gemv_q40 = nil;
-  id<MTLComputePipelineState> pso_gemv_q50 = nil;
-  id<MTLComputePipelineState> pso_gemv_f16 = nil;
-  id<MTLComputePipelineState> pso_gemv_bf16 = nil;
-  id<MTLComputePipelineState> pso_gemv_f32 = nil;
   id<MTLComputePipelineState> pso_rope_kv = nil;
   id<MTLComputePipelineState> pso_flash_d64 = nil;
   id<MTLComputePipelineState> pso_flash_d128 = nil;
@@ -322,15 +337,6 @@ struct NativeLlmEngine::Impl {
   id<MTLComputePipelineState> pso_rmsnorm_mb = nil;
   id<MTLComputePipelineState> pso_gemm_q4_32 = nil;
   id<MTLComputePipelineState> pso_gate_up_q4_32_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q4k = nil;
-  id<MTLComputePipelineState> pso_gemm_q5k = nil;
-  id<MTLComputePipelineState> pso_gemm_q6k = nil;
-  id<MTLComputePipelineState> pso_gemm_q80 = nil;
-  id<MTLComputePipelineState> pso_gemm_q40 = nil;
-  id<MTLComputePipelineState> pso_gemm_q50 = nil;
-  id<MTLComputePipelineState> pso_gemm_f16 = nil;
-  id<MTLComputePipelineState> pso_gemm_bf16 = nil;
-  id<MTLComputePipelineState> pso_gemm_f32 = nil;
   id<MTLComputePipelineState> pso_rope_kv_mb = nil;
   id<MTLComputePipelineState> pso_prefill_d64 = nil;
   id<MTLComputePipelineState> pso_prefill_d128 = nil;
@@ -487,30 +493,22 @@ struct NativeLlmEngine::Impl {
       }
     }
 
+    for (const auto& raw : kRawFormats) {
+      const uint32_t i = moe_fmt_id(raw.fmt);
+      pso_embed[i] = make_pso([NSString stringWithFormat:@"llm_embed_%s", raw.suffix], err);
+      if (!pso_embed[i]) return false;
+      pso_gemv[i] = make_pso([NSString stringWithFormat:@"llm_gemv_%s", raw.suffix], err);
+      if (!pso_gemv[i]) return false;
+      pso_gemm[i] = make_pso([NSString stringWithFormat:@"llm_gemm_%s_mma32_mb", raw.suffix], err);
+      if (!pso_gemm[i]) return false;
+    }
+
     #define LOAD_PSO(field, name) do { field = make_pso(@name, err); if (!field) return false; } while (0)
-    LOAD_PSO(pso_embed_q4k, "llm_embed_q4_k");
-    LOAD_PSO(pso_embed_q5k, "llm_embed_q5_k");
-    LOAD_PSO(pso_embed_q6k, "llm_embed_q6_k");
-    LOAD_PSO(pso_embed_q80, "llm_embed_q8_0");
-    LOAD_PSO(pso_embed_q40, "llm_embed_q4_0");
-    LOAD_PSO(pso_embed_q50, "llm_embed_q5_0");
-    LOAD_PSO(pso_embed_f16, "llm_embed_f16");
-    LOAD_PSO(pso_embed_bf16, "llm_embed_bf16");
-    LOAD_PSO(pso_embed_f32, "llm_embed_f32");
     LOAD_PSO(pso_rmsnorm, "llm_rmsnorm_f32");
     LOAD_PSO(pso_swiglu, "llm_swiglu_f16");
     LOAD_PSO(pso_gemv_q4_32, "llm_gemv_q4_32");
     LOAD_PSO(pso_gate_up_q4_32, "llm_gate_up_swiglu_q4_32");
-    LOAD_PSO(pso_gemv_q4k, "llm_gemv_q4_k");
     LOAD_PSO(pso_gate_up_q4k, "llm_gate_up_swiglu_q4_k");
-    LOAD_PSO(pso_gemv_q5k, "llm_gemv_q5_k");
-    LOAD_PSO(pso_gemv_q6k, "llm_gemv_q6_k");
-    LOAD_PSO(pso_gemv_q80, "llm_gemv_q8_0");
-    LOAD_PSO(pso_gemv_q40, "llm_gemv_q4_0");
-    LOAD_PSO(pso_gemv_q50, "llm_gemv_q5_0");
-    LOAD_PSO(pso_gemv_f16, "llm_gemv_f16");
-    LOAD_PSO(pso_gemv_bf16, "llm_gemv_bf16");
-    LOAD_PSO(pso_gemv_f32, "llm_gemv_f32");
     LOAD_PSO(pso_rope_kv, "llm_qk_norm_rope_kv_write");
     if (quest) LOAD_PSO(pso_flash_d64, "llm_flash_decode_f16_paged_d64");
     else LOAD_PSO(pso_flash_d64, "llm_flash_decode_f16_d64");
@@ -529,15 +527,6 @@ struct NativeLlmEngine::Impl {
     LOAD_PSO(pso_rmsnorm_mb, "llm_rmsnorm_f32_mb");
     LOAD_PSO(pso_gemm_q4_32, "llm_gemm_q4_32_mma32_mb");
     LOAD_PSO(pso_gate_up_q4_32_mb, "llm_gate_up_swiglu_q4_32_mma32_mb");
-    LOAD_PSO(pso_gemm_q4k, "llm_gemm_q4_k_mma32_mb");
-    LOAD_PSO(pso_gemm_q5k, "llm_gemm_q5_k_mma32_mb");
-    LOAD_PSO(pso_gemm_q6k, "llm_gemm_q6_k_mma32_mb");
-    LOAD_PSO(pso_gemm_q80, "llm_gemm_q8_0_mma32_mb");
-    LOAD_PSO(pso_gemm_q40, "llm_gemm_q4_0_mma32_mb");
-    LOAD_PSO(pso_gemm_q50, "llm_gemm_q5_0_mma32_mb");
-    LOAD_PSO(pso_gemm_f16, "llm_gemm_f16_mma32_mb");
-    LOAD_PSO(pso_gemm_bf16, "llm_gemm_bf16_mma32_mb");
-    LOAD_PSO(pso_gemm_f32, "llm_gemm_f32_mma32_mb");
     LOAD_PSO(pso_rope_kv_mb, "llm_qk_norm_rope_kv_write_mb");
     if (quest) LOAD_PSO(pso_prefill_d64, "llm_flash_prefill_f16_paged_d64");
     else LOAD_PSO(pso_prefill_d64, "llm_flash_prefill_f16_d64");
@@ -699,30 +688,7 @@ struct NativeLlmEngine::Impl {
     }
 
     // Zero-copy raw GGML format
-    switch (t->type) {
-      case GgmlType::Q4_K: out.fmt = WeightFormat::Q4_K; break;
-      case GgmlType::Q5_K: out.fmt = WeightFormat::Q5_K; break;
-      case GgmlType::Q6_K: out.fmt = WeightFormat::Q6_K; break;
-      case GgmlType::Q8_0: out.fmt = WeightFormat::Q8_0; break;
-      case GgmlType::Q4_0: out.fmt = WeightFormat::Q4_0; break;
-      case GgmlType::Q5_0: out.fmt = WeightFormat::Q5_0; break;
-      case GgmlType::F16:  out.fmt = WeightFormat::F16;  break;
-      case GgmlType::BF16: out.fmt = WeightFormat::BF16; break;
-      case GgmlType::F32:  out.fmt = WeightFormat::F32;  break;
-      default:
-        err = "Unsupported weight quant type for " + name + ": " + ggml_type_name(t->type);
-        return false;
-    }
-    if ((out.fmt == WeightFormat::Q4_K || out.fmt == WeightFormat::Q5_K || out.fmt == WeightFormat::Q6_K) &&
-        (out.K % 256u) != 0) {
-      err = "Weight K must be multiple of 256 for K-quant: " + name;
-      return false;
-    }
-    if ((out.fmt == WeightFormat::Q8_0 || out.fmt == WeightFormat::Q4_0 || out.fmt == WeightFormat::Q5_0) &&
-        (out.K % 32u) != 0) {
-      err = "Weight K must be multiple of 32 for 32-element block quant: " + name;
-      return false;
-    }
+    out.fmt = ggml_to_wfmt(t->type);
     if (!map_zerocopy(*t, out.buf, out.offset)) {
       err = "Failed mapping weight tensor: " + name;
       return false;
@@ -795,20 +761,7 @@ struct NativeLlmEngine::Impl {
       return false;
     }
 
-    switch (t->type) {
-      case GgmlType::Q4_K: out.fmt = WeightFormat::Q4_K; break;
-      case GgmlType::Q5_K: out.fmt = WeightFormat::Q5_K; break;
-      case GgmlType::Q6_K: out.fmt = WeightFormat::Q6_K; break;
-      case GgmlType::Q8_0: out.fmt = WeightFormat::Q8_0; break;
-      case GgmlType::Q4_0: out.fmt = WeightFormat::Q4_0; break;
-      case GgmlType::Q5_0: out.fmt = WeightFormat::Q5_0; break;
-      case GgmlType::F16:  out.fmt = WeightFormat::F16;  break;
-      case GgmlType::BF16: out.fmt = WeightFormat::BF16; break;
-      case GgmlType::F32:  out.fmt = WeightFormat::F32;  break;
-      default:
-        err = "Unsupported 3D MoE expert quant type for " + name + ": " + ggml_type_name(t->type);
-        return false;
-    }
+    out.fmt = ggml_to_wfmt(t->type);
     const size_t blk_sz = ggml_type_block_size(t->type);
     const size_t blk_bytes = ggml_type_byte_size(t->type);
     if (blk_sz == 0 || (out.K % blk_sz) != 0) {
@@ -1004,19 +957,7 @@ struct NativeLlmEngine::Impl {
       [enc setBuffer:bb offset:bo atIndex:4];
       [enc setBytes:&gp length:sizeof(gp) atIndex:5];
     } else {
-      id<MTLComputePipelineState> pso = nil;
-      switch (w.fmt) {
-        case WeightFormat::Q4_K: pso = pso_gemv_q4k; break;
-        case WeightFormat::Q5_K: pso = pso_gemv_q5k; break;
-        case WeightFormat::Q6_K: pso = pso_gemv_q6k; break;
-        case WeightFormat::Q8_0: pso = pso_gemv_q80; break;
-        case WeightFormat::Q4_0: pso = pso_gemv_q40; break;
-        case WeightFormat::Q5_0: pso = pso_gemv_q50; break;
-        case WeightFormat::F16:  pso = pso_gemv_f16; break;
-        case WeightFormat::BF16: pso = pso_gemv_bf16; break;
-        case WeightFormat::F32:  pso = pso_gemv_f32; break;
-        default: return;
-      }
+      id<MTLComputePipelineState> pso = pso_gemv[moe_fmt_id(w.fmt)];
       [enc setComputePipelineState:pso];
       [enc setBuffer:w.buf offset:w.offset atIndex:0];
       [enc setBuffer:bx offset:0 atIndex:1];
@@ -1100,19 +1041,7 @@ struct NativeLlmEngine::Impl {
       [enc setBuffer:bb offset:bo atIndex:4];
       [enc setBytes:&gp length:sizeof(gp) atIndex:5];
     } else {
-      id<MTLComputePipelineState> pso = nil;
-      switch (w.fmt) {
-        case WeightFormat::Q4_K: pso = pso_gemm_q4k; break;
-        case WeightFormat::Q5_K: pso = pso_gemm_q5k; break;
-        case WeightFormat::Q6_K: pso = pso_gemm_q6k; break;
-        case WeightFormat::Q8_0: pso = pso_gemm_q80; break;
-        case WeightFormat::Q4_0: pso = pso_gemm_q40; break;
-        case WeightFormat::Q5_0: pso = pso_gemm_q50; break;
-        case WeightFormat::F16:  pso = pso_gemm_f16; break;
-        case WeightFormat::BF16: pso = pso_gemm_bf16; break;
-        case WeightFormat::F32:  pso = pso_gemm_f32; break;
-        default: return;
-      }
+      id<MTLComputePipelineState> pso = pso_gemm[moe_fmt_id(w.fmt)];
       [enc setComputePipelineState:pso];
       [enc setBuffer:w.buf offset:w.offset atIndex:0];
       [enc setBuffer:bx offset:0 atIndex:1];
@@ -1237,19 +1166,7 @@ struct NativeLlmEngine::Impl {
                                bool compute_final_norm, bool compute_logits, bool run_argmax, ExactPrefill* exact = nullptr) {
     // 1. Token embedding -> b_hidden (only on fresh start at layer 0)
     if (start_layer == 0u && !resume_from_moe) {
-      id<MTLComputePipelineState> epso = nil;
-      switch (tok_embd.fmt) {
-        case WeightFormat::Q4_K: epso = pso_embed_q4k; break;
-        case WeightFormat::Q5_K: epso = pso_embed_q5k; break;
-        case WeightFormat::Q6_K: epso = pso_embed_q6k; break;
-        case WeightFormat::Q8_0: epso = pso_embed_q80; break;
-        case WeightFormat::Q4_0: epso = pso_embed_q40; break;
-        case WeightFormat::Q5_0: epso = pso_embed_q50; break;
-        case WeightFormat::F16:  epso = pso_embed_f16; break;
-        case WeightFormat::BF16: epso = pso_embed_bf16; break;
-        case WeightFormat::F32:  epso = pso_embed_f32; break;
-        default: return;
-      }
+      id<MTLComputePipelineState> epso = pso_embed[moe_fmt_id(tok_embd.fmt)];
       [enc setComputePipelineState:epso];
       [enc setBuffer:tok_embd.buf offset:tok_embd.offset atIndex:0];
       [enc setBuffer:b_hidden offset:0 atIndex:1];
@@ -1896,6 +1813,20 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
       return false;
     }
 
+    // Validate every tensor before repacking, mapping or selecting a flash expert pool.
+    for (const auto& t : g.tensors()) {
+      if (ggml_to_wfmt(t.type) == WeightFormat::NONE) {
+        err = "Unsupported weight quant type for " + t.name + ": " + ggml_type_name(t.type);
+        return false;
+      }
+      const size_t block = ggml_type_block_size(t.type);
+      if (!t.n_dims || !t.dims[0] || t.dims[0] > UINT32_MAX || !block ||
+          t.dims[0] % block || !ggml_type_byte_size(t.type) || !t.n_bytes) {
+        err = "Invalid tensor K or block size for " + t.name + ": " + ggml_type_name(t.type);
+        return false;
+      }
+    }
+
     auto arch_u32 = [&](const std::string& suffix, uint32_t fb) -> uint32_t {
       return static_cast<uint32_t>(g.get_u64(c.arch + "." + suffix, fb));
     };
@@ -2116,21 +2047,6 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
       if (!impl_->load_weight("token_embd.weight", opts.repack_q4k, impl_->lm_head, err)) return false;
     }
 
-    auto ggml_to_wfmt = [](GgmlType t) -> WeightFormat {
-      switch (t) {
-        case GgmlType::Q4_K: return WeightFormat::Q4_K;
-        case GgmlType::Q5_K: return WeightFormat::Q5_K;
-        case GgmlType::Q6_K: return WeightFormat::Q6_K;
-        case GgmlType::Q8_0: return WeightFormat::Q8_0;
-        case GgmlType::Q4_0: return WeightFormat::Q4_0;
-        case GgmlType::Q5_0: return WeightFormat::Q5_0;
-        case GgmlType::F16:  return WeightFormat::F16;
-        case GgmlType::BF16: return WeightFormat::BF16;
-        case GgmlType::F32:  return WeightFormat::F32;
-        default:             return WeightFormat::NONE;
-      }
-    };
-
     // Load all layers + allocate FP16 KV caches
     impl_->layers.clear();
     impl_->layers.resize(c.n_layers);
@@ -2188,6 +2104,11 @@ bool NativeLlmEngine::load(const std::string& model_or_path, const LlmLoadOption
           lw.w_down_exps.N = c.hidden_size;
           lw.w_down_exps.n_experts = el.n_experts;
           lw.w_down_exps.expert_stride_bytes = el.down_exp_bytes;
+          if (lw.w_gate_exps.fmt == WeightFormat::NONE || lw.w_up_exps.fmt == WeightFormat::NONE ||
+              lw.w_down_exps.fmt == WeightFormat::NONE) {
+            err = "Unsupported flash expert format at " + pfx;
+            return false;
+          }
         } else {
           if (!impl_->load_expert_weight_3d(pfx + "ffn_gate_exps.weight", c.hidden_size, c.expert_inter_size,
                                             c.expert_count, lw.w_gate_exps, err)) return false;

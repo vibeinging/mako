@@ -67,7 +67,7 @@ struct LlmMoeGateUpParams {
     uint32_t N;                    // expert_inter_size
     uint32_t K;                    // hidden_size
     uint32_t top_k;
-    uint32_t gate_fmt;             // 0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=F16, 5=BF16, 6=F32, 7=Q4_0, 8=Q5_0
+    uint32_t gate_fmt;  // ExpertQuantType ID
     uint32_t up_fmt;
     uint32_t _pad;
     uint64_t gate_expert_stride;   // bytes per expert
@@ -84,7 +84,7 @@ struct LlmGemmParams {
 struct LlmEmbedMbParams {
     uint32_t dim;
     uint32_t B;
-    uint32_t fmt;   // 0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=F16, 5=BF16, 6=F32, 7=Q4_0, 8=Q5_0
+    uint32_t fmt;  // ExpertQuantType ID
     uint32_t _pad;
 };
 
@@ -110,7 +110,7 @@ struct LlmMoeDownParams {
     uint32_t N;                    // hidden_size
     uint32_t K;                    // expert_inter_size
     uint32_t top_k;
-    uint32_t down_fmt;             // 0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=F16, 5=BF16, 6=F32, 7=Q4_0, 8=Q5_0
+    uint32_t down_fmt;  // ExpertQuantType ID
     uint64_t down_expert_stride;   // bytes per expert
 };
 
@@ -176,6 +176,85 @@ inline float dequant_q5_0_lane(device const block_q5_0_raw* blk, uint32_t lane) 
     const uint32_t nib = (lane < 16u) ? uint32_t(b & 0x0Fu) : uint32_t(b >> 4);
     const int q = int(nib | (((qh >> lane) & 1u) << 4)) - 16;
     return float(blk->d) * float(q);
+}
+
+struct block_q4_1_raw { half d, m; uint8_t qs[16]; };
+struct block_q5_1_raw { half d, m; uint8_t qh[4], qs[16]; };
+struct block_q2_K_raw { uint8_t scales[16], qs[64]; half d, dmin; };
+struct block_q3_K_raw { uint8_t hmask[32], qs[64], scales[12]; half d; };
+struct block_iq4_nl_raw { half d; uint8_t qs[16]; };
+struct block_iq4_xs_raw { half d; uint16_t scales_h; uint8_t scales_l[4], qs[128]; };
+static_assert(sizeof(block_q4_1_raw) == 20, "Q4_1 layout");
+static_assert(sizeof(block_q5_1_raw) == 24, "Q5_1 layout");
+static_assert(sizeof(block_q2_K_raw) == 84, "Q2_K layout");
+static_assert(sizeof(block_q3_K_raw) == 110 && alignof(block_q3_K_raw) == 2, "Q3_K layout");
+static_assert(sizeof(block_iq4_nl_raw) == 18, "IQ4_NL layout");
+static_assert(sizeof(block_iq4_xs_raw) == 136, "IQ4_XS layout");
+
+constant int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+inline uint nibble32(device const uint8_t* qs, uint i) {
+    return (qs[i & 15u] >> ((i & 16u) >> 2)) & 15u;
+}
+
+inline float unpack(device const block_q5_0_raw& b, uint i) {
+    return dequant_q5_0_lane(&b, i);
+}
+
+inline float unpack(device const block_q4_1_raw& b, uint i) {
+    return float(b.d) * float(nibble32(b.qs, i)) + float(b.m);
+}
+
+inline float unpack(device const block_q5_1_raw& b, uint i) {
+    const uint high = (b.qh[i >> 3] >> (i & 7u)) & 1u;
+    return float(b.d) * float(nibble32(b.qs, i) | (high << 4)) + float(b.m);
+}
+
+inline uint low2_k(device const uint8_t* qs, uint i) {
+    return (qs[(i >> 7) * 32u + (i & 31u)] >> (2u * ((i >> 5) & 3u))) & 3u;
+}
+
+inline float unpack(device const block_q2_K_raw& b, uint i) {
+    const uint s = b.scales[i >> 4];
+    return float(b.d) * float(s & 15u) * float(low2_k(b.qs, i)) - float(b.dmin) * float(s >> 4);
+}
+
+inline float unpack(device const block_q3_K_raw& b, uint i) {
+    // Odd blocks start two bytes off a word boundary. Gather the scale by byte.
+    const uint sub = i >> 4;
+    const uint lo = (b.scales[sub & 7u] >> (4u * (sub >> 3))) & 15u;
+    const uint hi = (b.scales[8u + (sub & 3u)] >> (2u * (sub >> 2))) & 3u;
+    const int q = int(low2_k(b.qs, i)) - ((b.hmask[i & 31u] & (1u << (i >> 5))) ? 0 : 4);
+    return float(b.d) * float(int(lo | (hi << 4)) - 32) * float(q);
+}
+
+inline float unpack(device const block_iq4_nl_raw& b, uint i) {
+    return float(b.d) * float(kvalues_iq4nl[nibble32(b.qs, i)]);
+}
+
+inline float unpack(device const block_iq4_xs_raw& b, uint i) {
+    const uint sub = i >> 5;
+    const uint lo = (b.scales_l[sub >> 1] >> (4u * (sub & 1u))) & 15u;
+    const uint hi = (b.scales_h >> (2u * sub)) & 3u;
+    const uint code = nibble32(b.qs + 16u * sub, i);
+    return float(b.d) * float(int(lo | (hi << 4)) - 32) * float(kvalues_iq4nl[code]);
+}
+
+template<typename Block, uint Width>
+inline float quant_value(device const Block* w, uint64_t index) {
+    return unpack(w[index / Width], uint(index % Width));
+}
+
+// One SIMD lane visits the same column of each successive 32-element slice.
+template<typename Block, uint Width, typename X>
+inline float quant_dot(device const uint8_t* raw, uint row, uint K, device const X* x, uint lane) {
+    device const Block* w = (device const Block*)raw + uint64_t(row) * (K / Width);
+    float acc = 0.0f;
+    for (uint k = lane; k < K; k += 32u)
+        acc = fma(quant_value<Block, Width>(w, k), float(x[k]), acc);
+    return acc;
 }
 
 inline void get_scale_min_k4(uint32_t j, device const uint8_t* q, thread float& sc, thread float& m) {
@@ -314,18 +393,30 @@ kernel void llm_embed_q4_0(
     y[tid] = half(dequant_q4_0_lane(blk, tid & 31u));
 }
 
-kernel void llm_embed_q5_0(
-    device const block_q5_0_raw* W [[buffer(0)]],
+template<typename Block, uint Width>
+kernel void llm_embed_quant(
+    device const Block* W [[buffer(0)]],
     device half*                 y [[buffer(1)]],
     constant uint32_t&    token_id [[buffer(2)]],
     constant uint32_t&    dim      [[buffer(3)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= dim) return;
-    const uint32_t n_blocks = dim >> 5;
-    device const block_q5_0_raw* blk = W + uint64_t(token_id) * n_blocks + (tid >> 5);
-    y[tid] = half(dequant_q5_0_lane(blk, tid & 31u));
+    y[tid] = half(quant_value<Block, Width>(W, uint64_t(token_id) * dim + tid));
 }
+
+#define INSTANTIATE_EMBED(Name, Block, Width) \
+    template [[host_name(Name)]] kernel void llm_embed_quant<Block, Width>( \
+        device const Block*, device half*, \
+        constant uint&, constant uint&, uint);
+INSTANTIATE_EMBED("llm_embed_q5_0", block_q5_0_raw, 32)
+INSTANTIATE_EMBED("llm_embed_q4_1", block_q4_1_raw, 32)
+INSTANTIATE_EMBED("llm_embed_q5_1", block_q5_1_raw, 32)
+INSTANTIATE_EMBED("llm_embed_q2_k", block_q2_K_raw, 256)
+INSTANTIATE_EMBED("llm_embed_q3_k", block_q3_K_raw, 256)
+INSTANTIATE_EMBED("llm_embed_iq4_nl", block_iq4_nl_raw, 32)
+INSTANTIATE_EMBED("llm_embed_iq4_xs", block_iq4_xs_raw, 256)
+#undef INSTANTIATE_EMBED
 
 kernel void llm_embed_f16(
     device const half* W [[buffer(0)]],
@@ -977,9 +1068,10 @@ kernel void llm_gemv_q4_0(
     }
 }
 
-kernel void llm_gemv_q5_0(
+template<typename Block, uint Width>
+kernel void llm_gemv_quant(
     device const ExpertTrapState* trap [[buffer(30)]],
-    device const block_q5_0_raw* W    [[buffer(0)]],
+    device const Block* W    [[buffer(0)]],
     device const half*           x    [[buffer(1)]],
     device half*                 y    [[buffer(2)]],
     device const float*          bias [[buffer(3)]],
@@ -992,24 +1084,24 @@ kernel void llm_gemv_q5_0(
     const uint32_t row_base = (tg_id * 2u + sg_id) * 4u;
     if (row_base >= p.N) return;
 
-    const uint32_t n_blocks = p.K >> 5;
+    const uint32_t n_blocks = p.K / Width;
     const uint32_t r0 = row_base;
     const uint32_t r1 = min(row_base + 1u, p.N - 1u);
     const uint32_t r2 = min(row_base + 2u, p.N - 1u);
     const uint32_t r3 = min(row_base + 3u, p.N - 1u);
 
-    device const block_q5_0_raw* w0 = W + uint64_t(r0) * n_blocks;
-    device const block_q5_0_raw* w1 = W + uint64_t(r1) * n_blocks;
-    device const block_q5_0_raw* w2 = W + uint64_t(r2) * n_blocks;
-    device const block_q5_0_raw* w3 = W + uint64_t(r3) * n_blocks;
+    device const Block* w0 = W + uint64_t(r0) * n_blocks;
+    device const Block* w1 = W + uint64_t(r1) * n_blocks;
+    device const Block* w2 = W + uint64_t(r2) * n_blocks;
+    device const Block* w3 = W + uint64_t(r3) * n_blocks;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint32_t bi = 0; bi < n_blocks; ++bi) {
-        const float xv = float(x[(bi << 5) + lane]);
-        a0 = fma(dequant_q5_0_lane(w0 + bi, lane), xv, a0);
-        a1 = fma(dequant_q5_0_lane(w1 + bi, lane), xv, a1);
-        a2 = fma(dequant_q5_0_lane(w2 + bi, lane), xv, a2);
-        a3 = fma(dequant_q5_0_lane(w3 + bi, lane), xv, a3);
+    for (uint32_t k = lane; k < p.K; k += 32u) {
+        const float xv = float(x[k]);
+        a0 = fma(quant_value<Block, Width>(w0, k), xv, a0);
+        a1 = fma(quant_value<Block, Width>(w1, k), xv, a1);
+        a2 = fma(quant_value<Block, Width>(w2, k), xv, a2);
+        a3 = fma(quant_value<Block, Width>(w3, k), xv, a3);
     }
 
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
@@ -1030,6 +1122,19 @@ kernel void llm_gemv_q5_0(
         }
     }
 }
+
+#define INSTANTIATE_GEMV(Name, Block, Width) \
+    template [[host_name(Name)]] kernel void llm_gemv_quant<Block, Width>( \
+        device const ExpertTrapState*, device const Block*, device const half*, device half*, device const float*, \
+        constant LlmGemvParams&, uint, uint, uint);
+INSTANTIATE_GEMV("llm_gemv_q5_0", block_q5_0_raw, 32)
+INSTANTIATE_GEMV("llm_gemv_q4_1", block_q4_1_raw, 32)
+INSTANTIATE_GEMV("llm_gemv_q5_1", block_q5_1_raw, 32)
+INSTANTIATE_GEMV("llm_gemv_q2_k", block_q2_K_raw, 256)
+INSTANTIATE_GEMV("llm_gemv_q3_k", block_q3_K_raw, 256)
+INSTANTIATE_GEMV("llm_gemv_iq4_nl", block_iq4_nl_raw, 32)
+INSTANTIATE_GEMV("llm_gemv_iq4_xs", block_iq4_xs_raw, 256)
+#undef INSTANTIATE_GEMV
 
 kernel void llm_gemv_f16(
     device const ExpertTrapState* trap [[buffer(30)]],
@@ -1057,12 +1162,23 @@ kernel void llm_gemv_f16(
     device const half* w3 = W + uint64_t(r3) * p.K;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint32_t k = lane * 4u; k + 3u < p.K; k += 128u) {
-        float4 xv = float4(*(device const half4*)(x + k));
-        a0 += dot(float4(*(device const half4*)(w0 + k)), xv);
-        a1 += dot(float4(*(device const half4*)(w1 + k)), xv);
-        a2 += dot(float4(*(device const half4*)(w2 + k)), xv);
-        a3 += dot(float4(*(device const half4*)(w3 + k)), xv);
+    // Odd FFN widths leave subsequent rows unaligned for vector loads.
+    if ((p.K & 3u) == 0u) {
+        for (uint32_t k = lane * 4u; k + 3u < p.K; k += 128u) {
+            float4 xv = float4(*(device const half4*)(x + k));
+            a0 += dot(float4(*(device const half4*)(w0 + k)), xv);
+            a1 += dot(float4(*(device const half4*)(w1 + k)), xv);
+            a2 += dot(float4(*(device const half4*)(w2 + k)), xv);
+            a3 += dot(float4(*(device const half4*)(w3 + k)), xv);
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            const float xv = float(x[k]);
+            a0 = fma(float(w0[k]), xv, a0);
+            a1 = fma(float(w1[k]), xv, a1);
+            a2 = fma(float(w2[k]), xv, a2);
+            a3 = fma(float(w3[k]), xv, a3);
+        }
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     if (lane == 0) {
@@ -1161,12 +1277,23 @@ kernel void llm_gemv_f32(
     device const float* w3 = W + uint64_t(r3) * p.K;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint32_t k = lane * 4u; k + 3u < p.K; k += 128u) {
-        float4 xv = float4(*(device const half4*)(x + k));
-        a0 += dot(*(device const float4*)(w0 + k), xv);
-        a1 += dot(*(device const float4*)(w1 + k), xv);
-        a2 += dot(*(device const float4*)(w2 + k), xv);
-        a3 += dot(*(device const float4*)(w3 + k), xv);
+    // Odd FFN widths leave subsequent rows unaligned for vector loads.
+    if ((p.K & 3u) == 0u) {
+        for (uint32_t k = lane * 4u; k + 3u < p.K; k += 128u) {
+            float4 xv = float4(*(device const half4*)(x + k));
+            a0 += dot(*(device const float4*)(w0 + k), xv);
+            a1 += dot(*(device const float4*)(w1 + k), xv);
+            a2 += dot(*(device const float4*)(w2 + k), xv);
+            a3 += dot(*(device const float4*)(w3 + k), xv);
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            const float xv = float(x[k]);
+            a0 = fma(float(w0[k]), xv, a0);
+            a1 = fma(float(w1[k]), xv, a1);
+            a2 = fma(float(w2[k]), xv, a2);
+            a3 = fma(float(w3[k]), xv, a3);
+        }
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     if (lane == 0) {
@@ -1599,8 +1726,9 @@ kernel void llm_argmax_stage2(
 
 // ----------------------------------------------------------------------------
 // 7. STANDARD GGUF MoE KERNELS (Qwen3-MoE, Qwen2-MoE, Hybrid Dense+MoE)
-//    Zero CPU round-trips per layer; all 7 weight formats supported:
-//    0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=F16, 5=BF16, 6=F32
+//    Zero CPU round-trips per layer; 15 raw weight formats supported:
+//    0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=F16, 5=BF16, 6=F32, 7=Q4_0, 8=Q5_0
+//    9=Q4_1, 10=Q5_1, 11=Q2_K, 12=Q3_K, 13=IQ4_NL, 14=IQ4_XS
 // ----------------------------------------------------------------------------
 
 // 7A. Single-Threadgroup Router + Softmax + Top-K (+ optional renormalization)
@@ -1691,7 +1819,7 @@ kernel void llm_moe_route_topk(
     }
 }
 
-// Helper: 2-row SIMD dot product against FP16 x across all 7 weight formats
+// Helper: 2-row SIMD dot product against FP16 x across raw weight formats
 inline void moe_dot2_f16x(
     uint32_t fmt, device const uint8_t* W, uint32_t r0, uint32_t r1, uint32_t K,
     device const half* x, uint32_t lane, thread float& a0, thread float& a1
@@ -1793,7 +1921,25 @@ inline void moe_dot2_f16x(
             a0 = fma(dequant_q5_0_lane(w0 + bi, lane), xv, a0);
             a1 = fma(dequant_q5_0_lane(w1 + bi, lane), xv, a1);
         }
-    } else { // F32 (fmt == 6u)
+    } else if (fmt == 9u) {
+        a0 = quant_dot<block_q4_1_raw, 32>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q4_1_raw, 32>(W, r1, K, x, lane);
+    } else if (fmt == 10u) {
+        a0 = quant_dot<block_q5_1_raw, 32>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q5_1_raw, 32>(W, r1, K, x, lane);
+    } else if (fmt == 11u) {
+        a0 = quant_dot<block_q2_K_raw, 256>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q2_K_raw, 256>(W, r1, K, x, lane);
+    } else if (fmt == 12u) {
+        a0 = quant_dot<block_q3_K_raw, 256>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q3_K_raw, 256>(W, r1, K, x, lane);
+    } else if (fmt == 13u) {
+        a0 = quant_dot<block_iq4_nl_raw, 32>(W, r0, K, x, lane);
+        a1 = quant_dot<block_iq4_nl_raw, 32>(W, r1, K, x, lane);
+    } else if (fmt == 14u) {
+        a0 = quant_dot<block_iq4_xs_raw, 256>(W, r0, K, x, lane);
+        a1 = quant_dot<block_iq4_xs_raw, 256>(W, r1, K, x, lane);
+    } else if (fmt == 6u) { // F32
         device const float* base = (device const float*)W;
         device const float* w0 = base + uint64_t(r0) * K;
         device const float* w1 = base + uint64_t(r1) * K;
@@ -1883,7 +2029,7 @@ kernel void llm_moe_gate_up_swiglu(
     }
 }
 
-// Helper: 4-row SIMD dot product against FP32 x across all 7 weight formats
+// Helper: 4-row SIMD dot product against FP32 x across raw weight formats
 inline void moe_dot4_f32x(
     uint32_t fmt, device const uint8_t* W,
     uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t K,
@@ -2018,7 +2164,37 @@ inline void moe_dot4_f32x(
             a2 = fma(dequant_q5_0_lane(w2 + bi, lane), xv, a2);
             a3 = fma(dequant_q5_0_lane(w3 + bi, lane), xv, a3);
         }
-    } else { // F32 (fmt == 6u)
+    } else if (fmt == 9u) {
+        a0 = quant_dot<block_q4_1_raw, 32>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q4_1_raw, 32>(W, r1, K, x, lane);
+        a2 = quant_dot<block_q4_1_raw, 32>(W, r2, K, x, lane);
+        a3 = quant_dot<block_q4_1_raw, 32>(W, r3, K, x, lane);
+    } else if (fmt == 10u) {
+        a0 = quant_dot<block_q5_1_raw, 32>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q5_1_raw, 32>(W, r1, K, x, lane);
+        a2 = quant_dot<block_q5_1_raw, 32>(W, r2, K, x, lane);
+        a3 = quant_dot<block_q5_1_raw, 32>(W, r3, K, x, lane);
+    } else if (fmt == 11u) {
+        a0 = quant_dot<block_q2_K_raw, 256>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q2_K_raw, 256>(W, r1, K, x, lane);
+        a2 = quant_dot<block_q2_K_raw, 256>(W, r2, K, x, lane);
+        a3 = quant_dot<block_q2_K_raw, 256>(W, r3, K, x, lane);
+    } else if (fmt == 12u) {
+        a0 = quant_dot<block_q3_K_raw, 256>(W, r0, K, x, lane);
+        a1 = quant_dot<block_q3_K_raw, 256>(W, r1, K, x, lane);
+        a2 = quant_dot<block_q3_K_raw, 256>(W, r2, K, x, lane);
+        a3 = quant_dot<block_q3_K_raw, 256>(W, r3, K, x, lane);
+    } else if (fmt == 13u) {
+        a0 = quant_dot<block_iq4_nl_raw, 32>(W, r0, K, x, lane);
+        a1 = quant_dot<block_iq4_nl_raw, 32>(W, r1, K, x, lane);
+        a2 = quant_dot<block_iq4_nl_raw, 32>(W, r2, K, x, lane);
+        a3 = quant_dot<block_iq4_nl_raw, 32>(W, r3, K, x, lane);
+    } else if (fmt == 14u) {
+        a0 = quant_dot<block_iq4_xs_raw, 256>(W, r0, K, x, lane);
+        a1 = quant_dot<block_iq4_xs_raw, 256>(W, r1, K, x, lane);
+        a2 = quant_dot<block_iq4_xs_raw, 256>(W, r2, K, x, lane);
+        a3 = quant_dot<block_iq4_xs_raw, 256>(W, r3, K, x, lane);
+    } else if (fmt == 6u) { // F32
         device const float* base = (device const float*)W;
         device const float* w0 = base + uint64_t(r0) * K;
         device const float* w1 = base + uint64_t(r1) * K;
@@ -2124,7 +2300,7 @@ kernel void llm_sigmoid_gate_add(
 //    Supports B = 1..128 tokens per chunk with 32x32 simdgroup_float8x8 MMA!
 // ============================================================================
 
-// 8A. Batched Embedding Lookup (all 9 formats)
+// 8A. Batched Embedding Lookup (all 15 formats)
 //     Grid: ((dim + 127) / 128, B, 1), TG: (128, 1, 1)
 kernel void llm_embed_mb(
     device const ExpertTrapState* trap [[buffer(30)]],
@@ -2205,7 +2381,19 @@ kernel void llm_embed_mb(
         const uint32_t n_blocks = p.dim >> 5;
         device const block_q5_0_raw* blk = (device const block_q5_0_raw*)W + uint64_t(token_id) * n_blocks + (d >> 5);
         val = dequant_q5_0_lane(blk, d & 31u);
-    } else { // F32
+    } else if (p.fmt == 9u) {
+        val = quant_value<block_q4_1_raw, 32>((device const block_q4_1_raw*)W, uint64_t(token_id) * p.dim + d);
+    } else if (p.fmt == 10u) {
+        val = quant_value<block_q5_1_raw, 32>((device const block_q5_1_raw*)W, uint64_t(token_id) * p.dim + d);
+    } else if (p.fmt == 11u) {
+        val = quant_value<block_q2_K_raw, 256>((device const block_q2_K_raw*)W, uint64_t(token_id) * p.dim + d);
+    } else if (p.fmt == 12u) {
+        val = quant_value<block_q3_K_raw, 256>((device const block_q3_K_raw*)W, uint64_t(token_id) * p.dim + d);
+    } else if (p.fmt == 13u) {
+        val = quant_value<block_iq4_nl_raw, 32>((device const block_iq4_nl_raw*)W, uint64_t(token_id) * p.dim + d);
+    } else if (p.fmt == 14u) {
+        val = quant_value<block_iq4_xs_raw, 256>((device const block_iq4_xs_raw*)W, uint64_t(token_id) * p.dim + d);
+    } else if (p.fmt == 6u) { // F32
         val = ((device const float*)W)[uint64_t(token_id) * p.dim + d];
     }
     y[uint64_t(b) * p.dim + d] = half(val);
@@ -2851,10 +3039,11 @@ kernel void llm_gemm_q4_0_mma32_mb(
     llm_mma32_store_epilogue(w_smem, y_tile, bias, row_base, p.N, B, p.flags, tid);
 }
 
-// 8C-7. 32x32 MMA32 Raw Q5_0 GEMM
-kernel void llm_gemm_q5_0_mma32_mb(
+// 8C-7. 32x32 MMA32 packed quant GEMM
+template<typename Block, uint Width>
+kernel void llm_gemm_quant_mma32_mb(
     device const ExpertTrapState* trap [[buffer(30)]],
-    device const block_q5_0_raw* W    [[buffer(0)]],
+    device const Block* W    [[buffer(0)]],
     device const half*           x    [[buffer(1)]],
     device half*                 y    [[buffer(2)]],
     device const float*          bias [[buffer(3)]],
@@ -2889,14 +3078,13 @@ kernel void llm_gemm_q5_0_mma32_mb(
     const uint32_t u_col = (tid & 3u) << 3;
     const uint32_t global_r = min(row_base + u_row, p.N - 1u);
     const bool row_valid = (row_base + u_row) < p.N;
-    device const block_q5_0_raw* w_row = W + uint64_t(global_r) * n_blocks;
+    device const Block* w_row = W + uint64_t(global_r) * (p.K / Width);
     threadgroup float* w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t g = 0u; g < n_blocks; ++g) {
         const uint32_t k0 = g << 5;
         if (row_valid) {
-            device const block_q5_0_raw* blk = w_row + g;
-            for (uint32_t j = 0u; j < 8u; ++j) w_dst[j] = dequant_q5_0_lane(blk, u_col + j);
+            for (uint32_t j = 0u; j < 8u; ++j) w_dst[j] = quant_value<Block, Width>(w_row, k0 + u_col + j);
         } else {
             *(threadgroup float4*)(w_dst + 0u) = float4(0.0f);
             *(threadgroup float4*)(w_dst + 4u) = float4(0.0f);
@@ -2937,6 +3125,19 @@ kernel void llm_gemm_q5_0_mma32_mb(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     llm_mma32_store_epilogue(w_smem, y_tile, bias, row_base, p.N, B, p.flags, tid);
 }
+
+#define INSTANTIATE_GEMM(Name, Block, Width) \
+    template [[host_name(Name)]] kernel void llm_gemm_quant_mma32_mb<Block, Width>( \
+        device const ExpertTrapState*, device const Block*, device const half*, device half*, device const float*, \
+        constant LlmGemmParams&, uint2, uint, uint);
+INSTANTIATE_GEMM("llm_gemm_q5_0_mma32_mb", block_q5_0_raw, 32)
+INSTANTIATE_GEMM("llm_gemm_q4_1_mma32_mb", block_q4_1_raw, 32)
+INSTANTIATE_GEMM("llm_gemm_q5_1_mma32_mb", block_q5_1_raw, 32)
+INSTANTIATE_GEMM("llm_gemm_q2_k_mma32_mb", block_q2_K_raw, 256)
+INSTANTIATE_GEMM("llm_gemm_q3_k_mma32_mb", block_q3_K_raw, 256)
+INSTANTIATE_GEMM("llm_gemm_iq4_nl_mma32_mb", block_iq4_nl_raw, 32)
+INSTANTIATE_GEMM("llm_gemm_iq4_xs_mma32_mb", block_iq4_xs_raw, 256)
+#undef INSTANTIATE_GEMM
 
 // 8C-8. 32x32 MMA32 F16 GEMM
 kernel void llm_gemm_f16_mma32_mb(
@@ -2979,7 +3180,7 @@ kernel void llm_gemm_f16_mma32_mb(
     threadgroup float* w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t k0 = 0u; k0 < p.K; k0 += 32u) {
-        if (row_valid && (k0 + u_col + 7u < p.K)) {
+        if (row_valid && (p.K & 3u) == 0u && (k0 + u_col + 7u < p.K)) {
             *(threadgroup float4*)(w_dst + 0u) = float4(*(device const half4*)(w_row + k0 + u_col + 0u));
             *(threadgroup float4*)(w_dst + 4u) = float4(*(device const half4*)(w_row + k0 + u_col + 4u));
         } else {
@@ -3146,7 +3347,7 @@ kernel void llm_gemm_f32_mma32_mb(
     threadgroup float* w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t k0 = 0u; k0 < p.K; k0 += 32u) {
-        if (row_valid && (k0 + u_col + 7u < p.K)) {
+        if (row_valid && (p.K & 3u) == 0u && (k0 + u_col + 7u < p.K)) {
             *(threadgroup float4*)(w_dst + 0u) = *(device const float4*)(w_row + k0 + u_col + 0u);
             *(threadgroup float4*)(w_dst + 4u) = *(device const float4*)(w_row + k0 + u_col + 4u);
         } else {

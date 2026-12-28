@@ -1,3 +1,4 @@
+namespace mdock { class ExpertProfile; }  // Forward declaration for the frozen SoftMoeManager API.
 #include "md_expert.h"
 #import <Metal/Metal.h>
 #include <mach/mach.h>
@@ -236,6 +237,12 @@ bool expert_quant_fmt(GgmlType t, uint32_t& fmt) {
     case GgmlType::F32:  fmt = static_cast<uint32_t>(ExpertQuantType::F32);  break;
     case GgmlType::Q4_0: fmt = static_cast<uint32_t>(ExpertQuantType::Q4_0); break;
     case GgmlType::Q5_0: fmt = static_cast<uint32_t>(ExpertQuantType::Q5_0); break;
+    case GgmlType::Q4_1: fmt = static_cast<uint32_t>(ExpertQuantType::Q4_1); break;
+    case GgmlType::Q5_1: fmt = static_cast<uint32_t>(ExpertQuantType::Q5_1); break;
+    case GgmlType::Q2_K: fmt = static_cast<uint32_t>(ExpertQuantType::Q2_K); break;
+    case GgmlType::Q3_K: fmt = static_cast<uint32_t>(ExpertQuantType::Q3_K); break;
+    case GgmlType::IQ4_NL: fmt = static_cast<uint32_t>(ExpertQuantType::IQ4_NL); break;
+    case GgmlType::IQ4_XS: fmt = static_cast<uint32_t>(ExpertQuantType::IQ4_XS); break;
     default:
       return false;
   }
@@ -305,9 +312,12 @@ bool inspect_qwen4_expert_layout(const GgufFile& g, ExpertModelLayout& out, std:
       a.hidden_dim = r->dims[0];
       a.moe_inter_dim = gate->dims[1];
     }
+    auto routed_format = [](GgmlType type, uint32_t& fmt) {
+      return type != GgmlType::F16 && type != GgmlType::BF16 && type != GgmlType::F32 &&
+             expert_quant_fmt(type, fmt);
+    };
     if (r->dims[0] != a.hidden_dim || r->dims[0] % ggml_type_block_size(r->type) || gate->type != up->type ||
-        !expert_quant_fmt(x.gu_type, x.gu_fmt) || !expert_quant_fmt(x.down_type, x.down_fmt) ||
-        x.gu_fmt > 3u || x.down_fmt > 3u)
+        !routed_format(x.gu_type, x.gu_fmt) || !routed_format(x.down_type, x.down_fmt))
       return fail(err, "Unsupported expert type or router shape at " + p);
     x.up_fmt = x.gu_fmt;
     for (auto t : {gate, up, down}) {
@@ -2229,5 +2239,469 @@ bool prune_qwen4_gguf(const PruneOptions& opts, const ExpertProfile& profile, Pr
   if (!file.publish(dest, false)) return fail(err, "Failed to publish GGUF");
   if (progress) progress("done", 1);
   return true;
+}
+}  // namespace mdock
+
+namespace mdock {
+namespace {
+constexpr uint64_t kExternalQ2MinFree = 12 * GiB;
+constexpr uint64_t kInternalQ2MinFree = 24 * GiB;
+
+bool has_q2_space(const fs::path& dir, uint64_t minimum) {
+  std::error_code ec;
+  const auto space = fs::space(dir, ec);
+  return !ec && space.available != uintmax_t(-1) && space.available >= minimum;
+}
+
+bool load_cancelled(const std::atomic<bool>* flag) {
+  return flag && flag->load(std::memory_order_acquire);
+}
+}  // namespace
+
+std::string resolve_q2_cache_path(uint64_t fp, const std::string& source_gguf_path) {
+  const auto filename = hex_id(fp) + ".q2cache";
+  auto dir = env("MAKO_Q2_CACHE_DIR");
+  if (dir.empty()) {
+    if (!source_gguf_path.empty() && is_external_volume_path(source_gguf_path)) {
+      const auto parent = fs::path(source_gguf_path).parent_path() / ".mako_cache";
+      const auto candidate = parent / filename;
+      struct stat st{};
+      // Reading an existing cache needs no additional disk space.
+      if ((!stat(candidate.c_str(), &st) && S_ISREG(st.st_mode)) ||
+          (!private_dir(parent).empty() && has_q2_space(parent, kExternalQ2MinFree)))
+        return candidate.string();
+    }
+    dir = env("MAKO_L2_CACHE_DIR");
+  }
+  if (dir == "off") return {};
+  if (dir.empty() && !env("HOME").empty()) dir = env("HOME") + "/Library/Caches/Mako/hot_experts";
+  dir = private_dir(dir);
+  return dir.empty() ? "" : (fs::path(dir) / filename).string();
+}
+
+namespace {
+struct Q2Header {
+  char magic[4] = {'M', 'K', 'Q', '2'};
+  uint32_t version = 1;
+  uint64_t fingerprint = 0, source_file_size = 0;
+  uint32_t n_trunk_layers = 0, hidden_dim = 0, moe_inter_dim = 0;
+  uint32_t layer_experts[kMaxTrunkExpertLayers] = {};
+  uint32_t reserved = 0;  // Explicit alignment keeps the checksum deterministic.
+  double qerr_frob2[kMaxTrunkExpertLayers][kMaxExpertsPerLayer] = {};
+  uint64_t header_checksum = 0;
+
+  uint64_t hash() const { return fnv(this, offsetof(Q2Header, header_checksum)); }
+};
+static_assert(sizeof(Q2Header) == 131376);
+
+struct SoftItem {
+  uint32_t layer, eid;
+  double score = 0;
+  bool hot = false;
+};
+
+using Sizes = std::array<uint64_t, 3>;
+Sizes source_offsets(const ExpertLayerLayout& l, uint32_t e) {
+  return {l.gate_file_off + e * l.gate_exp_bytes, l.up_file_off + e * l.up_exp_bytes,
+          l.down_file_off + e * l.down_exp_bytes};
+}
+
+struct Q2Store {
+  std::unique_ptr<Q2Header> header = std::make_unique<Q2Header>();
+  Fd cache;
+  TempFile temp;
+  int body_fd = -1;
+  std::vector<std::vector<uint8_t>> memory;
+  uint64_t matrix_bytes = 0;
+
+  uint64_t offset(size_t i) const { return sizeof(Q2Header) + i * 3 * matrix_bytes; }
+
+  bool hit(const std::string& path, size_t count) {
+    if (path.empty()) return false;
+    cache.fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st{};
+    auto candidate = std::make_unique<Q2Header>();
+    if (cache.fd < 0 || fstat(cache.fd, &st) || !S_ISREG(st.st_mode) ||
+        uint64_t(st.st_size) != offset(count) || !read_all(cache.fd, candidate.get(), sizeof(Q2Header), 0) ||
+        std::memcmp(candidate.get(), header.get(), offsetof(Q2Header, qerr_frob2)) ||
+        candidate->hash() != candidate->header_checksum) return false;
+    for (const auto& row : candidate->qerr_frob2)
+      for (double qerr : row)
+        if (!std::isfinite(qerr) || qerr < 0) return false;
+    header = std::move(candidate);
+    body_fd = cache.fd;
+    return true;
+  }
+
+  bool transcode(int source, const ExpertModelLayout& layout, const std::vector<SoftItem>& items,
+                 const std::string& path, std::string& err, const SoftMoeProgressFn& on_progress,
+                 const std::atomic<bool>* cancel_flag) {
+    const auto layers = layout.n_trunk_layers;
+    if (on_progress) on_progress("soft_moe_transcode", 0u, layers);
+    if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+    const auto override_dir = env("MAKO_Q2_CACHE_DIR");
+    bool can_persist = !path.empty() && override_dir != "off";
+    if (can_persist && override_dir.empty()) {
+      // The cache file may not exist yet. Query its directory for the mount type.
+      const auto parent = fs::path(path).parent_path();
+      const auto minimum = is_external_volume_path(parent.string()) ? kExternalQ2MinFree : kInternalQ2MinFree;
+      can_persist = has_q2_space(parent, minimum);
+    }
+    const bool persist = can_persist && temp.create(path);
+    if (!persist) memory.resize(items.size());
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false}, cancelled{false};
+    std::atomic<uint32_t> done_experts{0}, last_reported_layer{0};
+    std::mutex progress_mutex;
+    auto report = [&] {
+      const auto done = done_experts.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint32_t completed = uint64_t(done) * layers / items.size();
+      if (completed <= last_reported_layer.load(std::memory_order_relaxed)) return;
+      std::lock_guard lock(progress_mutex);
+      // Workers can reach the lock out of order. Emit each boundary exactly once.
+      auto last = last_reported_layer.load(std::memory_order_relaxed);
+      while (last < completed && !load_cancelled(cancel_flag)) {
+        last_reported_layer.store(++last, std::memory_order_relaxed);
+        on_progress("soft_moe_transcode", last, layers);
+      }
+    };
+    auto worker = [&] {
+      try {
+        std::vector<uint8_t> raw, packed;
+        std::array<float, 256> values, decoded;
+        while (!failed.load()) {
+          if (load_cancelled(cancel_flag)) {
+            cancelled = true;
+            return;
+          }
+          const size_t i = next.fetch_add(1);
+          if (i >= items.size()) return;
+          const auto& item = items[i];
+          const auto& l = layout.layers[item.layer];
+          const auto offsets = source_offsets(l, item.eid);
+          const GgmlType types[] = {l.gu_type, l.up_type, l.down_type};
+          const Sizes sizes{l.gate_exp_bytes, l.up_exp_bytes, l.down_exp_bytes};
+          auto& output = persist ? packed : memory[i];
+          output.resize(matrix_bytes * 3);
+          double error = 0;
+          for (unsigned k = 0; k < 3; ++k) {
+            auto dst = output.data() + k * matrix_bytes;
+            // A native Q2 matrix is already the optimal lossless cold copy.
+            const bool identity = types[k] == GgmlType::Q2_K;
+            if (!identity) raw.resize(sizes[k]);
+            if (!read_all(source, identity ? dst : raw.data(), sizes[k], offsets[k])) {
+              failed = true;
+              return;
+            }
+            if (identity) continue;
+            const auto stride = expert_row_bytes(types[k], 256);
+            // Each row consists of independent 256-weight superblocks.
+            for (size_t b = 0; b < matrix_bytes / 84; ++b) {
+              if (!ggml_dequantize_row_f32(types[k], raw.data() + b * stride, values.data(), 256)) {
+                failed = true;
+                return;
+              }
+              for (float v : values) {
+                if (!std::isfinite(v)) { failed = true; return; }
+              }
+              ggml_quantize_row_q2_k(values.data(), dst + b * 84, 256);
+              if (!ggml_dequantize_row_f32(GgmlType::Q2_K, dst + b * 84, decoded.data(), 256)) {
+                failed = true;
+                return;
+              }
+              for (size_t j = 0; j < values.size(); ++j) {
+                const double diff = double(values[j]) - decoded[j];
+                error += diff * diff;
+              }
+            }
+          }
+          header->qerr_frob2[item.layer][item.eid] = error;
+          if (persist && !pwrite_all(temp.fd, output.data(), output.size(), offset(i))) {
+            failed = true;
+            return;
+          }
+          if (on_progress) report();
+        }
+      } catch (const std::exception&) {
+        failed = true;
+      }
+    };
+    std::vector<std::thread> threads;
+    const unsigned n = std::min<unsigned>(items.size(), std::clamp(std::thread::hardware_concurrency(), 1u, 12u));
+    threads.reserve(n);
+    try {
+      for (unsigned i = 0; i < n; ++i) threads.emplace_back(worker);
+    } catch (const std::system_error&) {
+      failed = true;
+    }
+    for (auto& t : threads) t.join();
+    if (cancelled || load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+    if (failed) return fail(err, "SoftMoE Q2 transcode failed (source data, I/O or worker error)");
+    if (persist) {
+      body_fd = temp.fd;
+      header->header_checksum = header->hash();
+      // A failed publish still leaves a complete private body for this load.
+      if (pwrite_all(temp.fd, header.get(), sizeof(Q2Header), 0)) temp.publish(path, true);
+    }
+    return true;
+  }
+};
+
+uint64_t soft_random(uint32_t seed, uint32_t layer, uint32_t eid) {
+  uint64_t x = (uint64_t(seed) << 32) | (layer << 8) | eid;
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+void select_native(std::vector<SoftItem>& items, const ExpertModelLayout& layout, const Q2Header& header,
+                   uint64_t budget, uint64_t cold_bytes, SoftMoePolicy policy,
+                   const ExpertProfile* profile, uint32_t seed) {
+  if (policy == SoftMoePolicy::UNIFORM_Q2) return;
+  uint64_t extra = budget > items.size() * cold_bytes ? budget - items.size() * cold_bytes : 0;
+  const auto obs_tokens = profile && profile->model_fingerprint() == layout.model_fingerprint
+                              ? profile->observed_tokens() : 0u;
+  const double alpha = std::min(1.0, double(obs_tokens) / 2048.0);
+  const bool observed = policy == SoftMoePolicy::HYBRID ? obs_tokens > 0 : profile && profile->observed_tokens();
+  std::vector<size_t> order(items.size());
+  std::iota(order.begin(), order.end(), 0);
+  auto higher = [&](size_t a, size_t b) {
+    if (items[a].score != items[b].score) return items[a].score > items[b].score;
+    return a < b;
+  };
+  auto upgrade = [&](size_t i) {
+    auto& item = items[i];
+    const auto delta = layout.layers[item.layer].total_exp_bytes - cold_bytes;
+    if (!item.hot && delta <= extra) {
+      item.hot = true;
+      extra -= delta;
+    }
+  };
+  size_t first = 0;
+  for (uint32_t l = 0; l < layout.n_trunk_layers; ++l) {
+    const auto& layer = layout.layers[l];
+    const double cost = std::max<uint64_t>(1, layer.total_exp_bytes - cold_bytes);
+    std::array<double, kMaxExpertsPerLayer> sal{};
+    double sum = 0, qerr_sum = 0;
+    for (uint32_t e = 0; e < layer.n_experts; ++e) {
+      if (policy == SoftMoePolicy::HYBRID) qerr_sum += header.qerr_frob2[l][e];
+      const double s = observed ? profile->saliency(l, e) : 0;
+      sal[e] = std::isfinite(s) && s > 0 ? s : 0;
+      sum += sal[e];
+    }
+    if (!sum) {
+      for (uint32_t e = 0; e < layer.n_experts; ++e) {
+        const float s = layer.structural_prior[e];
+        sal[e] = std::isfinite(s) && s > 0 ? s : 0;
+        sum += sal[e];
+      }
+    }
+    for (uint32_t e = 0; e < layer.n_experts; ++e) {
+      const double norm = sum ? sal[e] / sum : 1.0 / layer.n_experts;
+      double score = header.qerr_frob2[l][e] / cost;
+      if (policy == SoftMoePolicy::RANDOM) score = double(soft_random(seed, l, e));
+      if (policy == SoftMoePolicy::REAP_SALIENCY) score = norm / cost;
+      if (policy == SoftMoePolicy::HYBRID) {
+        const double qerr_norm = qerr_sum > 0 ? header.qerr_frob2[l][e] / qerr_sum : 1.0 / layer.n_experts;
+        score = ((1.0 - alpha) * qerr_norm + alpha * (0.85 * norm + 0.15 * qerr_norm)) / cost;
+      }
+      items[first + e].score = score;
+    }
+    auto begin = order.begin() + first;
+    const auto floor = std::min(8u, layer.n_experts);
+    std::partial_sort(begin, begin + floor, begin + layer.n_experts, higher);
+    for (unsigned j = 0; j < floor; ++j) upgrade(begin[j]);
+    first += layer.n_experts;
+  }
+  std::sort(order.begin(), order.end(), higher);
+  for (size_t i : order) upgrade(i);
+}
+
+struct SoftPool {
+  id<MTLBuffer> parts[3] = {};
+  bool allocate(id<MTLDevice> device, uint32_t count, Sizes sizes) {
+    for (unsigned k = 0; k < 3; ++k) {
+      const uint64_t length = std::max<uint64_t>(16, count * sizes[k]);
+      if (length > device.maxBufferLength) return false;
+      parts[k] = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+      if (!parts[k]) return false;
+    }
+    return true;
+  }
+};
+}  // namespace
+
+struct SoftMoeManager::Impl {
+  SoftMoeStats stats;
+  id<MTLBuffer> table = nil;
+  SoftPool native[kMaxExpertBuckets], cold;
+};
+
+SoftMoeManager::SoftMoeManager() = default;
+SoftMoeManager::~SoftMoeManager() = default;
+void SoftMoeManager::shutdown() { impl_.reset(); }
+bool SoftMoeManager::active() const { return impl_ && impl_->stats.active; }
+const SoftMoeStats& SoftMoeManager::stats() const {
+  static const SoftMoeStats empty;
+  return impl_ ? impl_->stats : empty;
+}
+void* SoftMoeManager::entry_table_buf() const {
+  return impl_ ? (__bridge void*)impl_->table : nullptr;
+}
+void* SoftMoeManager::native_bucket_gate_buf(uint32_t bid) const {
+  return impl_ && bid < kMaxExpertBuckets ? (__bridge void*)impl_->native[bid].parts[0] : nullptr;
+}
+void* SoftMoeManager::native_bucket_up_buf(uint32_t bid) const {
+  return impl_ && bid < kMaxExpertBuckets ? (__bridge void*)impl_->native[bid].parts[1] : nullptr;
+}
+void* SoftMoeManager::native_bucket_down_buf(uint32_t bid) const {
+  return impl_ && bid < kMaxExpertBuckets ? (__bridge void*)impl_->native[bid].parts[2] : nullptr;
+}
+void* SoftMoeManager::cold_q2_gate_buf() const {
+  return impl_ ? (__bridge void*)impl_->cold.parts[0] : nullptr;
+}
+void* SoftMoeManager::cold_q2_up_buf() const {
+  return impl_ ? (__bridge void*)impl_->cold.parts[1] : nullptr;
+}
+void* SoftMoeManager::cold_q2_down_buf() const {
+  return impl_ ? (__bridge void*)impl_->cold.parts[2] : nullptr;
+}
+
+bool SoftMoeManager::init(void* mtl_device, const std::string& path, const ExpertModelLayout& layout,
+                          uint64_t budget, SoftMoePolicy policy, const ExpertProfile* profile,
+                          std::string& err, uint32_t seed, const SoftMoeProgressFn& on_progress,
+                          const std::atomic<bool>* cancel_flag) try {
+  shutdown();
+  err.clear();
+  if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+  const auto h = layout.hidden_dim, inter = layout.moe_inter_dim;
+  if (!mtl_device || !h || !inter || h % 256 || inter % 256 ||
+      !layout.n_trunk_layers || layout.n_trunk_layers > kMaxTrunkExpertLayers ||
+      layout.n_trunk_layers > layout.layers.size() || layout.buckets.size() > kMaxExpertBuckets ||
+      policy > SoftMoePolicy::QUANT_ERR)
+    return fail(err, "Invalid SoftMoE device, policy or Q2_K geometry");
+  Fd source;
+  source.fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  struct stat st{};
+  if (source.fd < 0 || fstat(source.fd, &st) || !S_ISREG(st.st_mode) ||
+      uint64_t(st.st_size) != layout.file_size)
+    return fail(err, "Missing or changed SoftMoE source file");
+
+  auto p = std::make_unique<Impl>();
+  auto& stats = p->stats;
+  stats.policy = soft_moe_policy_name(policy);
+  Q2Store store;
+  store.header->fingerprint = layout.model_fingerprint;
+  store.header->source_file_size = layout.file_size;
+  store.header->n_trunk_layers = layout.n_trunk_layers;
+  store.header->hidden_dim = h;
+  store.header->moe_inter_dim = inter;
+  const uint64_t matrix = store.matrix_bytes = expert_row_bytes(GgmlType::Q2_K, h) * inter;
+  std::vector<SoftItem> items;
+  for (unsigned i = 0; i < layout.n_trunk_layers; ++i) {
+    const auto& l = layout.layers[i];
+    if (l.is_mtp || l.layer_idx != i || !l.n_experts || l.n_experts > kMaxExpertsPerLayer ||
+        l.bucket_id >= layout.buckets.size())
+      return fail(err, "Invalid SoftMoE trunk layer");
+    const auto& b = layout.buckets[l.bucket_id];
+    uint32_t gu, down;
+    // The frozen entry ABI has one shared format for gate and up.
+    if (l.gu_type != l.up_type || !expert_quant_fmt(l.gu_type, gu) || !expert_quant_fmt(l.down_type, down) ||
+        b.bucket_id != l.bucket_id || b.total_exp_bytes != l.total_exp_bytes ||
+        gu != l.gu_fmt || down != l.down_fmt || gu != b.gu_fmt || down != b.down_fmt ||
+        b.gate_exp_bytes != l.gate_exp_bytes || b.up_exp_bytes != l.up_exp_bytes ||
+        b.down_exp_bytes != l.down_exp_bytes)
+      return fail(err, "Inconsistent SoftMoE expert bucket");
+    auto valid = [&](uint64_t off, uint64_t size, uint64_t stride, uint32_t rows) {
+      return off <= layout.file_size && size <= (layout.file_size - off) / l.n_experts &&
+             size % rows == 0 && size / rows == stride;
+    };
+    const auto gate_row = expert_row_bytes(l.gu_type, h);
+    if (!valid(l.gate_file_off, l.gate_exp_bytes, gate_row, inter) ||
+        !valid(l.up_file_off, l.up_exp_bytes, gate_row, inter) ||
+        !valid(l.down_file_off, l.down_exp_bytes, expert_row_bytes(l.down_type, inter), h) ||
+        l.gate_exp_bytes > (layout.file_size - l.down_exp_bytes) / 2 ||
+        l.total_exp_bytes != 2 * l.gate_exp_bytes + l.down_exp_bytes ||
+        l.total_exp_bytes > (layout.file_size - stats.orig_routed_bytes) / l.n_experts)
+      return fail(err, "Invalid SoftMoE expert offsets or byte counts");
+    stats.orig_routed_bytes += l.total_exp_bytes * l.n_experts;
+    store.header->layer_experts[i] = l.n_experts;
+    for (unsigned e = 0; e < l.n_experts; ++e) items.push_back({i, e});
+  }
+  stats.total_experts = items.size();
+  const auto cache_path = resolve_q2_cache_path(layout.model_fingerprint, path);
+  stats.q2cache_hit = store.hit(cache_path, items.size());
+  if (!stats.q2cache_hit) {
+    auto start = std::chrono::steady_clock::now();
+    if (!store.transcode(source.fd, layout, items, cache_path, err, on_progress, cancel_flag)) return false;
+    stats.transcode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  }
+  if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+  if (on_progress) on_progress("soft_moe_bind", 0u, layout.n_trunk_layers);
+  if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+  select_native(items, layout, *store.header, budget, matrix * 3, policy, profile, seed);
+  auto device = (__bridge id<MTLDevice>)mtl_device;
+  p->table = [device newBufferWithLength:kL2KeyCount * sizeof(SoftExpertEntry)
+                                options:MTLResourceStorageModeShared];
+  if (!p->table) return fail(err, "Failed to allocate SoftMoE entry table");
+  auto entries = static_cast<SoftExpertEntry*>(p->table.contents);
+  std::fill_n(entries, kL2KeyCount, SoftExpertEntry{});
+  uint32_t counts[kMaxExpertBuckets] = {};
+  constexpr auto q2 = uint8_t(ExpertQuantType::Q2_K);
+  double eliminated = 0;
+  for (const auto& item : items) {
+    const auto& l = layout.layers[item.layer];
+    const double error = store.header->qerr_frob2[item.layer][item.eid];
+    stats.total_qerr_frob2 += error;
+    auto& entry = entries[item.layer * kMaxExpertsPerLayer + item.eid];
+    if (item.hot) {
+      entry = {counts[l.bucket_id]++, 0, uint8_t(l.gu_fmt), uint8_t(l.down_fmt)};
+      ++stats.hot_native_experts;
+      stats.hot_native_bytes += l.total_exp_bytes;
+      eliminated += error;
+    } else {
+      entry = {stats.cold_q2_experts++, 1, q2, q2};
+      stats.cold_q2_bytes += 3 * matrix;
+    }
+  }
+  if (stats.total_qerr_frob2 > 0) stats.retained_qerr_fraction = eliminated / stats.total_qerr_frob2;
+  for (size_t i = 0; i < layout.buckets.size(); ++i) {
+    if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+    const auto& b = layout.buckets[i];
+    if (!p->native[i].allocate(device, counts[i], {b.gate_exp_bytes, b.up_exp_bytes, b.down_exp_bytes}))
+      return fail(err, "Failed to allocate native SoftMoE pool");
+  }
+  if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+  if (!p->cold.allocate(device, stats.cold_q2_experts, {matrix, matrix, matrix}))
+    return fail(err, "Failed to allocate Q2_K SoftMoE pool");
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+    const auto& item = items[i];
+    const auto& l = layout.layers[item.layer];
+    const auto slot = entries[item.layer * kMaxExpertsPerLayer + item.eid].slot;
+    const auto offsets = source_offsets(l, item.eid);
+    const Sizes sizes{l.gate_exp_bytes, l.up_exp_bytes, l.down_exp_bytes};
+    auto& pool = item.hot ? p->native[l.bucket_id] : p->cold;
+    for (unsigned k = 0; k < 3; ++k) {
+      const auto bytes = item.hot ? sizes[k] : matrix;
+      auto dst = static_cast<uint8_t*>(pool.parts[k].contents) + slot * bytes;
+      if (!item.hot && store.body_fd < 0) {
+        std::memcpy(dst, store.memory[i].data() + k * matrix, matrix);
+      } else if (!read_all(item.hot ? source.fd : store.body_fd, dst, bytes,
+                           item.hot ? offsets[k] : store.offset(i) + k * matrix)) {
+        return fail(err, "Failed to populate SoftMoE pool");
+      }
+    }
+    if (store.body_fd < 0) std::vector<uint8_t>().swap(store.memory[i]);
+    if (on_progress && item.eid + 1 == l.n_experts)
+      on_progress("soft_moe_bind", item.layer + 1, layout.n_trunk_layers);
+  }
+  if (load_cancelled(cancel_flag)) return fail(err, "model load cancelled");
+  stats.active = true;
+  impl_ = std::move(p);
+  return true;
+} catch (const std::exception& ex) {
+  return fail(err, std::string("SoftMoE initialization failed: ") + ex.what());
 }
 }  // namespace mdock

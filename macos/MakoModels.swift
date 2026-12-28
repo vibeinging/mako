@@ -459,12 +459,43 @@ struct NativeFlashKVItem: Codable, Equatable {
     }
 }
 
+struct NativeSoftMoEItem: Codable, Equatable {
+    var active: Bool?
+    var policy: String?
+    var totalExperts: UInt32?
+    var hotNativeExperts: UInt32?
+    var coldQ2Experts: UInt32?
+    var hotNativeBytes: UInt64?
+    var coldQ2Bytes: UInt64?
+    var origRoutedBytes: UInt64?
+    var q2CacheHit: Bool?
+    var transcodeMS: Double?
+    var totalQerrFrob2: Double?
+    var retainedQerrFraction: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case active, policy
+        case totalExperts = "total_experts"
+        case hotNativeExperts = "hot_native_experts"
+        case coldQ2Experts = "cold_q2_experts"
+        case hotNativeBytes = "hot_native_bytes"
+        case coldQ2Bytes = "cold_q2_bytes"
+        case origRoutedBytes = "orig_routed_bytes"
+        case q2CacheHit = "q2cache_hit"
+        case transcodeMS = "transcode_ms"
+        case totalQerrFrob2 = "total_qerr_frob2"
+        case retainedQerrFraction = "retained_qerr_fraction"
+    }
+}
+
 struct NativeEngineStatusItem: Codable, Equatable {
     var kvMode: String?
     var kvQuant: String?
     var kvRefreshInterval: Int?
     var persistPrefixDisk: Bool?
     var flashKV: NativeFlashKVItem?
+    var softMoePolicy: String?
+    var softMoe: NativeSoftMoEItem?
     var memoryMode: String?
     var memoryBudgetBytes: UInt64?
     var expertCache: NativeExpertCacheItem?
@@ -501,6 +532,8 @@ struct NativeEngineStatusItem: Codable, Equatable {
         case persistPrefixDisk = "persist_prefix_disk"
         case flashKV = "flash_kv"
         case ok, engine, arch, busy, warming, slim
+        case softMoePolicy = "soft_moe_policy"
+        case softMoe = "soft_moe"
         case memoryMode = "memory_mode"
         case memoryBudgetBytes = "memory_budget_bytes"
         case expertCache = "expert_cache"

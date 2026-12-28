@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-var Version = "0.8.0"
+var Version = "0.9.0"
 
 type Server struct {
 	Store          *Store

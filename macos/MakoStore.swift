@@ -786,20 +786,23 @@ final class MakoStore: ObservableObject {
         }
     }
 
-    func setMemoryPolicy(mode: String, budgetGiB: Double = 0, reloadIfLoaded: Bool = true) async {
+    func setMemoryPolicy(mode: String, budgetGiB: Double = 0, softMoePolicy: String? = nil, reloadIfLoaded: Bool = true) async {
         guard nativeBusyAction == nil else { return }
         nativeBusyAction = "autopilot"
         defer { nativeBusyAction = nil }
-        let budgetBytes = mode == "budget" ? UInt64(max(1.0, budgetGiB) * 1024 * 1024 * 1024) : 0
+        let usesBudget = (mode == "budget" || mode == "soft_moe") && budgetGiB > 0
+        let budgetBytes = usesBudget ? UInt64(budgetGiB * 1024 * 1024 * 1024) : 0
+        var body: [String: Any] = [
+            "memory_mode": mode,
+            "memory_budget_bytes": budgetBytes,
+            "reload_if_loaded": reloadIfLoaded,
+        ]
+        if let softMoePolicy { body["soft_moe_policy"] = softMoePolicy }
         do {
             let _: NativeEngineStatusItem = try await apiRequest(
                 "native/autopilot",
                 method: "POST",
-                jsonBody: [
-                    "memory_mode": mode,
-                    "memory_budget_bytes": budgetBytes,
-                    "reload_if_loaded": reloadIfLoaded,
-                ],
+                jsonBody: body,
                 timeout: 900
             )
             await refreshAll()

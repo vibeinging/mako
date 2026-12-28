@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+namespace mdock { class ExpertProfile; }
 #include "md_qwen4.h"
 
 namespace {
@@ -93,6 +94,26 @@ int main(int argc, char** argv) {
       if (!ok) { std::fprintf(stderr, "Invalid value for %s\n", a.c_str()); return 2; }
     }
     else if (a == "--force-dynamic-moe") opts.force_dynamic_moe = true;
+    else if (a == "--soft-moe-policy" || a == "--soft-moe-seed" || a == "--prefill-prec") {
+      if (++i >= argc || !argv[i][0]) {
+        std::fprintf(stderr, "Missing value for %s\n", a.c_str());
+        return 2;
+      }
+      bool ok;
+      if (a == "--soft-moe-policy") {
+        ok = mdock::parse_soft_moe_policy(argv[i], opts.soft_moe_policy);
+      } else if (a == "--prefill-prec") {
+        ok = mdock::parse_qwen4_prefill_precision(argv[i], opts.prefill_precision);
+      } else {
+        const char* end = argv[i] + std::strlen(argv[i]);
+        const auto result = std::from_chars(argv[i], end, opts.soft_moe_seed);
+        ok = result.ec == std::errc{} && result.ptr == end;
+      }
+      if (!ok) {
+        std::fprintf(stderr, "Invalid value for %s\n", a.c_str());
+        return 2;
+      }
+    }
     else if (a == "--memory-mode" || a == "--memory-budget-gib" || a == "--calibrate") {
       if (++i >= argc || !argv[i][0]) {
         std::fprintf(stderr, "Missing value for %s\n", a.c_str());
@@ -100,8 +121,8 @@ int main(int argc, char** argv) {
       }
       if (a == "--memory-mode") {
         const std::string mode = argv[i];
-        if (mode != "auto" && mode != "full" && mode != "budget") {
-          std::fprintf(stderr, "Expected --memory-mode auto|full|budget\n");
+        if (mode != "auto" && mode != "full" && mode != "budget" && mode != "soft_moe") {
+          std::fprintf(stderr, "Expected --memory-mode auto|full|budget|soft_moe\n");
           return 2;
         }
         opts.memory_mode = mdock::parse_expert_memory_mode(mode);
@@ -170,6 +191,17 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto& st0 = engine->stats();
+  std::fprintf(stderr, "[Prefill] precision=%s mpp_active=%d\n",
+               st0.prefill_precision.c_str(), st0.mpp_active);
+  const auto& soft = st0.soft_moe;
+  if (soft.active) {
+    std::fprintf(stderr, "[SoftMoE] policy=%s seed=%u total=%u native=%u q2=%u native_bytes=%llu "
+                 "q2_bytes=%llu cache_hit=%d transcode_ms=%.2f retained_qerr_fraction=%.6f\n",
+                 soft.policy.c_str(), opts.soft_moe_seed, soft.total_experts, soft.hot_native_experts,
+                 soft.cold_q2_experts, (unsigned long long)soft.hot_native_bytes,
+                 (unsigned long long)soft.cold_q2_bytes, soft.q2cache_hit, soft.transcode_ms,
+                 soft.retained_qerr_fraction);
+  }
   std::fprintf(stderr,
                "[Mako Native Qwen4-35B-A3B] load=%.1f ms (shader=%.1f ms hit=%s, repack=%.1f ms, dflash=%s, mtp=%s)\n"
                "  GPU ZeroCopy=%.2f GiB | Repacked Q4_32=%.2f GiB | CPU PLE mmap=%.2f GiB (0 GPU RAM!) | State+KV=%.1f MiB\n",

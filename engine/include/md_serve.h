@@ -193,6 +193,7 @@ struct EngineStatus {
   LastStats last_stats;
   std::string memory_mode = "auto";
   uint64_t memory_budget_bytes = 0;
+  std::string soft_moe_policy = "hybrid";
   bool enable_expert_profile = true;
   uint32_t idle_unload_sec = 0;
   std::string kv_mode = "auto";
@@ -200,6 +201,7 @@ struct EngineStatus {
   uint32_t kv_refresh_interval = 16;
   bool persist_prefix_disk = true;
   ExpertCacheStats expert_cache;
+  SoftMoeStats soft_moe;
   FlashKvStats flash_kv;
   SlimReadiness slim;
   uint64_t model_fingerprint = 0;
@@ -287,6 +289,7 @@ struct ServeConfig {
   std::string preload_model;
   std::string memory_mode = "auto";
   uint64_t memory_budget_bytes = 0;
+  std::string soft_moe_policy = "hybrid";
   bool enable_expert_profile = true;
   uint32_t idle_unload_sec = 0;
   std::string kv_mode = "auto";

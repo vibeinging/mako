@@ -123,6 +123,41 @@ func (o nativeKVOptions) valid() bool {
 		(o.MaxSeqLen == nil || *o.MaxSeqLen == 0 || (*o.MaxSeqLen >= 256 && *o.MaxSeqLen <= 262144))
 }
 
+type NativeSoftMoEStatus struct {
+	Active               bool    `json:"active"`
+	Policy               string  `json:"policy"`
+	TotalExperts         uint32  `json:"total_experts"`
+	HotNativeExperts     uint32  `json:"hot_native_experts"`
+	ColdQ2Experts        uint32  `json:"cold_q2_experts"`
+	HotNativeBytes       uint64  `json:"hot_native_bytes"`
+	ColdQ2Bytes          uint64  `json:"cold_q2_bytes"`
+	OrigRoutedBytes      uint64  `json:"orig_routed_bytes"`
+	Q2CacheHit           bool    `json:"q2cache_hit"`
+	TranscodeMS          float64 `json:"transcode_ms"`
+	TotalQerrFrob2       float64 `json:"total_qerr_frob2"`
+	RetainedQerrFraction float64 `json:"retained_qerr_fraction"`
+}
+
+type nativeMemoryOptions struct {
+	MemoryMode        string  `json:"memory_mode,omitempty"`
+	MemoryBudgetBytes *uint64 `json:"memory_budget_bytes,omitempty"`
+	SoftMoEPolicy     string  `json:"soft_moe_policy,omitempty"`
+}
+
+func (o nativeMemoryOptions) validMemory() bool {
+	switch o.MemoryMode {
+	case "", "auto", "full", "budget", "soft_moe":
+	default:
+		return false
+	}
+	switch o.SoftMoEPolicy {
+	case "", "hybrid", "uniform_q2", "random", "reap", "qerr":
+		return true
+	default:
+		return false
+	}
+}
+
 // NativeEngineStatus mirrors GET /health & GET /v1/engine/status from md_serve.
 type NativeEngineStatus struct {
 	KVMode            string                  `json:"kv_mode"`
@@ -132,6 +167,8 @@ type NativeEngineStatus struct {
 	FlashKV           NativeFlashKVStatus     `json:"flash_kv"`
 	MemoryMode        string                  `json:"memory_mode"`
 	MemoryBudgetBytes uint64                  `json:"memory_budget_bytes"`
+	SoftMoEPolicy     string                  `json:"soft_moe_policy,omitempty"`
+	SoftMoE           NativeSoftMoEStatus     `json:"soft_moe"`
 	ExpertCache       NativeExpertCacheStatus `json:"expert_cache"`
 	Slim              NativeSlimStatus        `json:"slim"`
 	OK                bool                    `json:"ok"`
@@ -546,9 +583,8 @@ func (s *Server) handleNativeAPI(w http.ResponseWriter, r *http.Request, sub str
 	case sub == "autopilot" && r.Method == "POST":
 		var in struct {
 			nativeKVOptions
-			MemoryMode        string  `json:"memory_mode,omitempty"`
-			MemoryBudgetBytes *uint64 `json:"memory_budget_bytes,omitempty"`
-			ReloadIfLoaded    bool    `json:"reload_if_loaded"`
+			nativeMemoryOptions
+			ReloadIfLoaded bool `json:"reload_if_loaded"`
 		}
 		if err := decode(w, r, &in); err != nil {
 			problem(w, 400, err.Error())
@@ -558,16 +594,16 @@ func (s *Server) handleNativeAPI(w http.ResponseWriter, r *http.Request, sub str
 			problem(w, 400, "请检查 KV 缓存设置和上下文长度")
 			return
 		}
+		if !in.validMemory() {
+			problem(w, 400, "请检查内存模式和软分层策略")
+			return
+		}
 		if in.MemoryMode == "" {
-			if in.nativeKVOptions == (nativeKVOptions{}) || in.MemoryBudgetBytes != nil {
+			if (in.nativeKVOptions == (nativeKVOptions{}) && in.SoftMoEPolicy == "") || in.MemoryBudgetBytes != nil {
 				problem(w, 400, "请选择有效的内存模式")
 				return
 			}
 		} else {
-			if in.MemoryMode != "auto" && in.MemoryMode != "full" && in.MemoryMode != "budget" {
-				problem(w, 400, "请选择有效的内存模式")
-				return
-			}
 			// Preserve the legacy three-field payload, including an explicit zero budget.
 			if in.MemoryBudgetBytes == nil {
 				in.MemoryBudgetBytes = new(uint64)
@@ -819,10 +855,9 @@ func (s *Server) handleNativeBootstrap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Model               string  `json:"model"`
-		MemoryMode          string  `json:"memory_mode,omitempty"`
-		MemoryBudgetBytes   *uint64 `json:"memory_budget_bytes,omitempty"`
-		EnableExpertProfile *bool   `json:"enable_expert_profile,omitempty"`
+		Model string `json:"model"`
+		nativeMemoryOptions
+		EnableExpertProfile *bool `json:"enable_expert_profile,omitempty"`
 		nativeKVOptions
 		EnableMTP *bool `json:"enable_mtp,omitempty"`
 	}
@@ -833,6 +868,10 @@ func (s *Server) handleNativeLoad(w http.ResponseWriter, r *http.Request) {
 	in.Model = strings.TrimSpace(in.Model)
 	if in.Model == "" {
 		problem(w, 400, "请指定要加载的本机模型 ID")
+		return
+	}
+	if !in.validMemory() {
+		problem(w, 400, "请检查内存模式和软分层策略")
 		return
 	}
 	if !in.valid() {

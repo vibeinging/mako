@@ -29,6 +29,7 @@
 
 #include "md_dflash2.h"
 #include "md_gguf.h"
+namespace mdock { class ExpertProfile; }
 #include "md_qwen4.h"
 
 namespace mdock {
@@ -280,37 +281,16 @@ inline void dequant_ple_row(const uint8_t* src, GgmlType type, float* dst, uint3
   std::memcpy(dst, src, size_t(n_elems) * sizeof(float));
 }
 
-inline bool tok_embd_quant_fmt(GgmlType t, uint32_t& out_fmt) {
-  switch (t) {
-    case GgmlType::Q4_K: out_fmt = 0u; return true;
-    case GgmlType::Q5_K: out_fmt = 1u; return true;
-    case GgmlType::Q6_K: out_fmt = 2u; return true;
-    case GgmlType::Q8_0: out_fmt = 3u; return true;
-    case GgmlType::F16:  out_fmt = 4u; return true;
-    case GgmlType::BF16: out_fmt = 5u; return true;
-    case GgmlType::F32:  out_fmt = 6u; return true;
-    default: return false;
-  }
-}
-
-inline bool moe_quant_fmt(GgmlType t, uint32_t& out_fmt) {
-  switch (t) {
-    case GgmlType::Q4_K: out_fmt = 0u; return true;
-    case GgmlType::Q5_K: out_fmt = 1u; return true;
-    case GgmlType::Q6_K: out_fmt = 2u; return true;
-    case GgmlType::Q8_0: out_fmt = 3u; return true;
-    default: return false;
-  }
-}
-
 struct BufSlice {
   id<MTLBuffer> buf = nil;
   NSUInteger off = 0;
 };
 
-enum class Q4eFmt { NONE, Q4_32, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32 };
+enum class Q4eFmt { NONE, Q4_32, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32, PACKED };
 
 struct Q4eMat {
+  uint32_t quant_id = 0;
+  bool keep_fp32 = false;
   Q4eFmt fmt = Q4eFmt::NONE;
   uint32_t N = 0;
   uint32_t K = 0;
@@ -976,6 +956,14 @@ struct Qwen4Engine::Impl {
   ExpertCacheManager expert_cache;
   std::string profile_path;
   bool dynamic_moe = false;
+  bool soft_moe_active = false;
+  SoftMoeManager soft_moe;
+  // [Q4_32, Q4_K, Q5_K, Q6_K, Q8_0][32/64 rows][strict/configured]
+  id<MTLComputePipelineState> dense_mma[5][2][2] = {};
+  id<MTLComputePipelineState> pso_quant = nil;
+  id<MTLComputePipelineState> pso_mpp[3] = {};
+  id<MTLComputePipelineState> pso_pool_gate[2] = {}, pso_pool_down[2] = {};
+  id<MTLComputePipelineState> pso_pool_gate_mma16 = nil, pso_pool_down_mma16 = nil;
   bool profiling = false;
   bool profile_dirty = false;
   uint32_t window = kMaxTrunkExpertLayers;
@@ -1042,8 +1030,8 @@ struct Qwen4Engine::Impl {
   id<MTLComputePipelineState> pso_flash_reduce = nil;
   id<MTLComputePipelineState> pso_moe_logits = nil;
   id<MTLComputePipelineState> pso_moe_topk = nil;
-  id<MTLComputePipelineState> pso_moe_gate_up[4] = {};
-  id<MTLComputePipelineState> pso_moe_down[4] = {};
+  id<MTLComputePipelineState> pso_moe_gate_up[kNumExpertQuantTypes] = {};
+  id<MTLComputePipelineState> pso_moe_down[kNumExpertQuantTypes] = {};
   id<MTLComputePipelineState> pso_argmax1 = nil;
   id<MTLComputePipelineState> pso_argmax2 = nil;
   id<MTLComputePipelineState> pso_mtp_prep = nil;
@@ -1059,30 +1047,20 @@ struct Qwen4Engine::Impl {
   // Batched M=B Prefill + SLC-Coalesced MoE + Simdgroup MMA PSOs
   id<MTLComputePipelineState> pso_gemm_q4_32_mb = nil;
   id<MTLComputePipelineState> pso_gemm_q4_32_2row_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q4_32_mma_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q4_32_mma32_mb = nil;
   id<MTLComputePipelineState> pso_gemm_q4k_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q4k_mma_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q4k_mma32_mb = nil;
   id<MTLComputePipelineState> pso_gemm_q5k_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q5k_mma_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q5k_mma32_mb = nil;
   id<MTLComputePipelineState> pso_gemm_q6k_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q6k_mma_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q6k_mma32_mb = nil;
   id<MTLComputePipelineState> pso_gemm_q8_0_2row_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q8_0_mma_mb = nil;
-  id<MTLComputePipelineState> pso_gemm_q8_0_mma32_mb = nil;
   id<MTLComputePipelineState> pso_gemm_bf16_mb = nil;
   id<MTLComputePipelineState> pso_gemm_f16_mb = nil;
   id<MTLComputePipelineState> pso_gemm_f32_mb = nil;
   id<MTLComputePipelineState> pso_moe_logits_mb = nil;
   id<MTLComputePipelineState> pso_moe_logits_mma_mb = nil;
   id<MTLComputePipelineState> pso_moe_topk_mb = nil;
-  id<MTLComputePipelineState> pso_moe_gate_up_slc_mb[4] = {};
-  id<MTLComputePipelineState> pso_moe_gate_up_mma16_mb[4] = {};
-  id<MTLComputePipelineState> pso_moe_down_grp_mb[4] = {};
-  id<MTLComputePipelineState> pso_moe_down_mma16_mb[4] = {};
+  id<MTLComputePipelineState> pso_moe_gate_up_slc_mb[kNumExpertQuantTypes] = {};
+  id<MTLComputePipelineState> pso_moe_gate_up_mma16_mb[kNumExpertQuantTypes] = {};
+  id<MTLComputePipelineState> pso_moe_down_grp_mb[kNumExpertQuantTypes] = {};
+  id<MTLComputePipelineState> pso_moe_down_mma16_mb[kNumExpertQuantTypes] = {};
   id<MTLComputePipelineState> pso_moe_down_reduce9_mb = nil;
   id<MTLComputePipelineState> pso_tap_hc_mean_mb = nil;
   id<MTLComputePipelineState> pso_tap_cur_mb = nil;
@@ -1250,6 +1228,35 @@ struct Qwen4Engine::Impl {
       return false;
     }
 
+    auto precision = opts.prefill_precision;
+    const char* env = std::getenv("MAKO_PREFILL_PREC");
+    if ((env && *env && !parse_qwen4_prefill_precision(env, precision)) ||
+        static_cast<uint32_t>(precision) > static_cast<uint32_t>(Qwen4PrefillPrecision::MPP)) {
+      err = "Invalid prefill precision";
+      return false;
+    }
+    stats.prefill_precision = qwen4_prefill_precision_name(precision);
+    if (precision == Qwen4PrefillPrecision::MPP) {
+      copts.languageVersion = (MTLLanguageVersion)((4 << 16) | 0);
+      NSString* msl = [@"#define Q4E_MPP 1\n" stringByAppendingString:
+          [NSString stringWithUTF8String:src.c_str()]];
+      id<MTLLibrary> mpp = [device newLibraryWithSource:msl options:copts error:&nsErr];
+      if (!mpp) {
+        err = nsErr ? nsErr.localizedDescription.UTF8String : "MPP library compilation failed";
+        return false;
+      }
+      NSArray<NSString*>* names = @[@"q4e_mpp_q4_32", @"q4e_mpp_q4k", @"q4e_mpp_q6k"];
+      for (NSUInteger i = 0; i < names.count; ++i) {
+        id<MTLFunction> fn = [mpp newFunctionWithName:names[i]];
+        if (!fn) { err = "Missing MPP kernel: " + std::string(names[i].UTF8String); return false; }
+        pso_mpp[i] = [device newComputePipelineStateWithFunction:fn error:&nsErr];
+        if (!pso_mpp[i]) {
+          err = nsErr ? nsErr.localizedDescription.UTF8String : "MPP pipeline compilation failed";
+          return false;
+        }
+      }
+      stats.mpp_active = true;
+    }
     std::string dev_name = [[device name] UTF8String];
     std::string vcache;
     if (!opts.cache_path.empty()) {
@@ -1269,6 +1276,35 @@ struct Qwen4Engine::Impl {
     }
 
     #define LP(f, n) do { f = make_pso(@n, err); if (!f) return false; } while (0)
+    LP(pso_quant, "q4e_gemm_quant_mb");
+    LP(pso_pool_gate[0], "q4e_moe_gate_up_soft");
+    LP(pso_pool_gate[1], "q4e_moe_gate_up_soft_slc_mb");
+    LP(pso_pool_down[0], "q4e_moe_down_reduce_soft");
+    LP(pso_pool_down[1], "q4e_moe_down_soft_grp_mb");
+    for (uint32_t f = 4; f < kNumExpertQuantTypes; ++f) {
+      pso_moe_gate_up[f] = pso_pool_gate[0];
+      pso_moe_gate_up_slc_mb[f] = pso_pool_gate[1];
+      pso_moe_down[f] = pso_pool_down[0];
+      pso_moe_down_grp_mb[f] = pso_pool_down[1];
+    }
+    NSString* suffix = precision == Qwen4PrefillPrecision::FP32 ? @"_mb" :
+        precision == Qwen4PrefillPrecision::FP16_ACT ? @"_fp16act_mb" : @"_fp16smem_mb";
+    pso_pool_gate_mma16 = make_pso([@"q4e_moe_gate_up_soft_mma16" stringByAppendingString:suffix], err);
+    if (!pso_pool_gate_mma16) return false;
+    pso_pool_down_mma16 = make_pso([@"q4e_moe_down_soft_mma16" stringByAppendingString:suffix], err);
+    if (!pso_pool_down_mma16) return false;
+    NSArray<NSString*>* formats = @[@"q4_32", @"q4k", @"q5k", @"q6k", @"q8_0"];
+    for (NSUInteger i = 0; i < formats.count; ++i) {
+      for (unsigned wide = 0; wide < 2; ++wide) {
+        NSString* base = [NSString stringWithFormat:@"q4e_gemm_%@_mma%@", formats[i], wide ? @"" : @"32"];
+        auto& pair = dense_mma[i][wide];
+        pair[0] = make_pso([base stringByAppendingString:@"_mb"], err);
+        if (!pair[0]) return false;
+        pair[1] = precision == Qwen4PrefillPrecision::FP32 ? pair[0] :
+            make_pso([base stringByAppendingString:suffix], err);
+        if (!pair[1]) return false;
+      }
+    }
     LP(pso_embed_hc, "q4e_embed_hc_init_q4k");
     LP(pso_embed_hc_mb, "q4e_embed_hc_init_mb");
     LP(pso_hc_norm, "q4e_hc_norm");
@@ -1312,20 +1348,10 @@ struct Qwen4Engine::Impl {
     LP(pso_gdn_step_db, "q4e_gdn_step_norm_db");
     LP(pso_gemm_q4_32_mb, "q4e_gemm_q4_32_mb");
     LP(pso_gemm_q4_32_2row_mb, "q4e_gemm_q4_32_2row_mb");
-    LP(pso_gemm_q4_32_mma_mb, "q4e_gemm_q4_32_mma_mb");
-    LP(pso_gemm_q4_32_mma32_mb, "q4e_gemm_q4_32_mma32_mb");
     LP(pso_gemm_q4k_mb, "q4e_gemm_q4k_mb");
-    LP(pso_gemm_q4k_mma_mb, "q4e_gemm_q4k_mma_mb");
-    LP(pso_gemm_q4k_mma32_mb, "q4e_gemm_q4k_mma32_mb");
     LP(pso_gemm_q5k_mb, "q4e_gemm_q5k_mb");
-    LP(pso_gemm_q5k_mma_mb, "q4e_gemm_q5k_mma_mb");
-    LP(pso_gemm_q5k_mma32_mb, "q4e_gemm_q5k_mma32_mb");
     LP(pso_gemm_q6k_mb, "q4e_gemm_q6k_mb");
-    LP(pso_gemm_q6k_mma_mb, "q4e_gemm_q6k_mma_mb");
-    LP(pso_gemm_q6k_mma32_mb, "q4e_gemm_q6k_mma32_mb");
     LP(pso_gemm_q8_0_2row_mb, "q4e_gemm_q8_0_2row_mb");
-    LP(pso_gemm_q8_0_mma_mb, "q4e_gemm_q8_0_mma_mb");
-    LP(pso_gemm_q8_0_mma32_mb, "q4e_gemm_q8_0_mma32_mb");
     LP(pso_gemm_bf16_mb, "q4e_gemm_bf16_mb");
     LP(pso_gemm_f16_mb, "q4e_gemm_f16_mb");
     LP(pso_gemm_f32_mb, "q4e_gemm_f32_mb");
@@ -1349,18 +1375,18 @@ struct Qwen4Engine::Impl {
     LP(pso_moe_gate_up_slc_mb[1], "q4e_moe_gate_up_q5k_slc_mb");
     LP(pso_moe_gate_up_slc_mb[2], "q4e_moe_gate_up_q6k_slc_mb");
     LP(pso_moe_gate_up_slc_mb[3], "q4e_moe_gate_up_q8_0_slc_mb");
-    LP(pso_moe_gate_up_mma16_mb[0], "q4e_moe_gate_up_q4k_mma16_mb");
-    LP(pso_moe_gate_up_mma16_mb[1], "q4e_moe_gate_up_q5k_mma16_mb");
-    LP(pso_moe_gate_up_mma16_mb[2], "q4e_moe_gate_up_q6k_mma16_mb");
-    LP(pso_moe_gate_up_mma16_mb[3], "q4e_moe_gate_up_q8_0_mma16_mb");
     LP(pso_moe_down_grp_mb[0], "q4e_moe_down_q4k_grp_mb");
     LP(pso_moe_down_grp_mb[1], "q4e_moe_down_q5k_grp_mb");
     LP(pso_moe_down_grp_mb[2], "q4e_moe_down_q6k_grp_mb");
     LP(pso_moe_down_grp_mb[3], "q4e_moe_down_q8_0_grp_mb");
-    LP(pso_moe_down_mma16_mb[0], "q4e_moe_down_q4k_mma16_mb");
-    LP(pso_moe_down_mma16_mb[1], "q4e_moe_down_q5k_mma16_mb");
-    LP(pso_moe_down_mma16_mb[2], "q4e_moe_down_q6k_mma16_mb");
-    LP(pso_moe_down_mma16_mb[3], "q4e_moe_down_q8_0_mma16_mb");
+    for (unsigned f = 0; f < 4; ++f) {
+      NSString* gate_name = [NSString stringWithFormat:@"q4e_moe_gate_up_%@_mma16%@", formats[f+1], suffix];
+      NSString* down_name = [NSString stringWithFormat:@"q4e_moe_down_%@_mma16%@", formats[f+1], suffix];
+      pso_moe_gate_up_mma16_mb[f] = make_pso(gate_name, err);
+      if (!pso_moe_gate_up_mma16_mb[f]) return false;
+      pso_moe_down_mma16_mb[f] = make_pso(down_name, err);
+      if (!pso_moe_down_mma16_mb[f]) return false;
+    }
     LP(pso_moe_down_reduce9_mb, "q4e_moe_down_reduce9_mb");
     LP(pso_tap_hc_mean_mb, "q4e_tap_hc_mean_mb");
     LP(pso_tap_cur_mb, "q4e_tap_cur_mb");
@@ -1546,6 +1572,13 @@ struct Qwen4Engine::Impl {
   bool load_mat(const std::string& name, bool allow_repack, Q4eMat& out, std::string& err) {
     const GgufTensorInfo* t = gguf.find_tensor(name);
     if (!t) { err = "Missing matrix: " + name; return false; }
+    if (!expert_quant_fmt(t->type, out.quant_id) || out.quant_id >= kNumExpertQuantTypes ||
+        t->n_dims != 2 || !t->dims[0] || !t->dims[1] || t->dims[0] > UINT32_MAX ||
+        t->dims[1] > UINT32_MAX || !expert_row_bytes(t->type, t->dims[0])) {
+      err = "Unsupported matrix format or geometry: " + name;
+      return false;
+    }
+    out.keep_fp32 = name == "output.weight" || name.find(".indexer.") != std::string::npos;
     out.K = static_cast<uint32_t>(t->dims[0]);
     out.N = static_cast<uint32_t>(t->dims[1]);
 
@@ -1620,6 +1653,12 @@ struct Qwen4Engine::Impl {
         if ((out.K % 32u) != 0u) { err = "Q8_0 K must be multiple of 32: " + name; return false; }
         out.fmt = Q4eFmt::Q8_0;
         break;
+      case GgmlType::Q4_0: case GgmlType::Q5_0:
+      case GgmlType::Q4_1: case GgmlType::Q5_1:
+      case GgmlType::Q2_K: case GgmlType::Q3_K:
+      case GgmlType::IQ4_NL: case GgmlType::IQ4_XS:
+        out.fmt = Q4eFmt::PACKED;
+        break;
       case GgmlType::BF16: out.fmt = Q4eFmt::BF16; break;
       case GgmlType::F16:  out.fmt = Q4eFmt::F16;  break;
       case GgmlType::F32:  out.fmt = Q4eFmt::F32;  break;
@@ -1639,9 +1678,24 @@ struct Qwen4Engine::Impl {
     ple_accel.fill_batch(keys, count, dst_base);
   }
 
+  void enc_packed(id<MTLComputeCommandEncoder> enc, const Q4eMat& m,
+                  id<MTLBuffer> bx, NSUInteger xoff, id<MTLBuffer> by, NSUInteger yoff,
+                  uint32_t B, float scale, uint32_t flags) {
+    const Q4eGemmParams gp{m.N, m.K, B, scale, flags};
+    [enc setComputePipelineState:pso_quant];
+    [enc setBuffer:m.raw.buf offset:m.raw.off atIndex:0];
+    [enc setBuffer:bx offset:xoff atIndex:1];
+    [enc setBuffer:by offset:yoff atIndex:2];
+    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+    [enc setBytes:&m.quant_id length:sizeof(m.quant_id) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((m.N + 3u) / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  }
+
   void enc_mat(id<MTLComputeCommandEncoder> enc, const Q4eMat& m,
                id<MTLBuffer> bx, NSUInteger xoff, id<MTLBuffer> by, NSUInteger yoff = 0,
                float scale = 1.0f, uint32_t flags = 0u) {
+    if (m.fmt == Q4eFmt::PACKED)
+      return enc_packed(enc, m, bx, xoff, by, yoff, 1, scale, flags);
     if (m.fmt == Q4eFmt::BF16 || m.fmt == Q4eFmt::F16 || m.fmt == Q4eFmt::F32) {
       Q4eGemmParams gp{m.N, m.K, 1u, scale, flags};
       id<MTLComputePipelineState> pso = (m.fmt == Q4eFmt::BF16) ? pso_gemm_bf16_mb
@@ -1664,7 +1718,7 @@ struct Qwen4Engine::Impl {
       [enc setBuffer:by offset:yoff atIndex:3];
       [enc setBytes:&gp length:sizeof(gp) atIndex:4];
     } else {
-      id<MTLComputePipelineState> pso = pso_gemv_q4k;
+      id<MTLComputePipelineState> pso = (m.fmt == Q4eFmt::Q4_K) ? pso_gemv_q4k : nil;
       if (m.fmt == Q4eFmt::Q5_K)      pso = pso_gemv_q5k;
       else if (m.fmt == Q4eFmt::Q6_K) pso = pso_gemv_q6k;
       else if (m.fmt == Q4eFmt::Q8_0) pso = pso_gemv_q8_0;
@@ -1681,6 +1735,8 @@ struct Qwen4Engine::Impl {
   void enc_mat_m2(id<MTLComputeCommandEncoder> enc, const Q4eMat& m,
                   id<MTLBuffer> bx, NSUInteger xoff, id<MTLBuffer> by, NSUInteger yoff = 0,
                   float scale = 1.0f, uint32_t flags = 0u) {
+    if (m.fmt == Q4eFmt::PACKED)
+      return enc_packed(enc, m, bx, xoff, by, yoff, 2, scale, flags);
     if (m.fmt == Q4eFmt::BF16 || m.fmt == Q4eFmt::F16 || m.fmt == Q4eFmt::F32) {
       Q4eGemmParams gp{m.N, m.K, 2u, scale, flags};
       id<MTLComputePipelineState> pso = (m.fmt == Q4eFmt::BF16) ? pso_gemm_bf16_mb
@@ -1703,7 +1759,7 @@ struct Qwen4Engine::Impl {
       [enc setBuffer:by offset:yoff atIndex:3];
       [enc setBytes:&gp length:sizeof(gp) atIndex:4];
     } else {
-      id<MTLComputePipelineState> pso = pso_gemv_q4k_m2;
+      id<MTLComputePipelineState> pso = (m.fmt == Q4eFmt::Q4_K) ? pso_gemv_q4k_m2 : nil;
       if (m.fmt == Q4eFmt::Q5_K)      pso = pso_gemv_q5k_m2;
       else if (m.fmt == Q4eFmt::Q6_K) pso = pso_gemv_q6k_m2;
       else if (m.fmt == Q4eFmt::Q8_0) pso = pso_gemv_q8_0_m2;
@@ -1720,6 +1776,8 @@ struct Qwen4Engine::Impl {
   void enc_mat_mb(id<MTLComputeCommandEncoder> enc, const Q4eMat& m,
                   id<MTLBuffer> bx, NSUInteger xoff, id<MTLBuffer> by, NSUInteger yoff,
                   uint32_t B, float scale = 1.0f, uint32_t flags = 0u) {
+    if (m.fmt == Q4eFmt::PACKED)
+      return enc_packed(enc, m, bx, xoff, by, yoff, B, scale, flags);
     if (B <= 1u) {
       enc_mat(enc, m, bx, xoff, by, yoff, scale, flags);
       return;
@@ -1748,19 +1806,25 @@ struct Qwen4Engine::Impl {
       const bool use_64 = (m.N >= 2048u);
       const uint32_t gx = use_64 ? ((m.N + 63u) / 64u) : ((m.N + 31u) / 32u);
       const uint32_t gy = (B + 31u) / 32u;
-      if (m.fmt == Q4eFmt::Q4_32) {
-        [enc setComputePipelineState:(use_64 ? pso_gemm_q4_32_mma_mb : pso_gemm_q4_32_mma32_mb)];
+      const bool repacked = m.fmt == Q4eFmt::Q4_32;
+      const uint32_t index = repacked ? 0u : m.quant_id + 1u;
+      if (stats.mpp_active && use_64 && !m.keep_fp32 &&
+          (repacked || m.fmt == Q4eFmt::Q4_K || m.fmt == Q4eFmt::Q6_K)) {
+        [enc setComputePipelineState:pso_mpp[repacked ? 0 : (m.fmt == Q4eFmt::Q4_K ? 1 : 2)]];
+        [enc setBuffer:(repacked ? m.qs : m.raw.buf) offset:(repacked ? 0 : m.raw.off) atIndex:0];
+        [enc setBuffer:bx offset:xoff atIndex:1];
+        [enc setBuffer:by offset:yoff atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc setBuffer:(repacked ? m.pr : m.raw.buf) offset:0 atIndex:4];
+      } else if (repacked) {
+        [enc setComputePipelineState:dense_mma[index][use_64][!m.keep_fp32]];
         [enc setBuffer:m.qs offset:0 atIndex:0];
         [enc setBuffer:m.pr offset:0 atIndex:1];
         [enc setBuffer:bx offset:xoff atIndex:2];
         [enc setBuffer:by offset:yoff atIndex:3];
         [enc setBytes:&gp length:sizeof(gp) atIndex:4];
       } else {
-        id<MTLComputePipelineState> pso = use_64 ? pso_gemm_q4k_mma_mb : pso_gemm_q4k_mma32_mb;
-        if (m.fmt == Q4eFmt::Q8_0)      pso = use_64 ? pso_gemm_q8_0_mma_mb : pso_gemm_q8_0_mma32_mb;
-        else if (m.fmt == Q4eFmt::Q5_K) pso = use_64 ? pso_gemm_q5k_mma_mb  : pso_gemm_q5k_mma32_mb;
-        else if (m.fmt == Q4eFmt::Q6_K) pso = use_64 ? pso_gemm_q6k_mma_mb  : pso_gemm_q6k_mma32_mb;
-        [enc setComputePipelineState:pso];
+        [enc setComputePipelineState:dense_mma[index][use_64][!m.keep_fp32]];
         [enc setBuffer:m.raw.buf offset:m.raw.off atIndex:0];
         [enc setBuffer:bx offset:xoff atIndex:1];
         [enc setBuffer:by offset:yoff atIndex:2];
@@ -1798,7 +1862,7 @@ struct Qwen4Engine::Impl {
       [enc dispatchThreadgroups:MTLSizeMake((m.N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
       return;
     }
-    id<MTLComputePipelineState> pso = pso_gemm_q4k_mb;
+    id<MTLComputePipelineState> pso = (m.fmt == Q4eFmt::Q4_K) ? pso_gemm_q4k_mb : nil;
     if (m.fmt == Q4eFmt::Q5_K)      pso = pso_gemm_q5k_mb;
     else if (m.fmt == Q4eFmt::Q6_K) pso = pso_gemm_q6k_mb;
     else if (m.fmt == Q4eFmt::BF16) pso = pso_gemm_bf16_mb;
@@ -1933,11 +1997,85 @@ struct Qwen4Engine::Impl {
 
   // Resolve on each encode because pressure trimming replaces bucket buffers.
   std::array<BufSlice, 3> routed_weights(const Q4eLayer& lw) const {
+    if (soft_moe_active && lw.layer_idx < n_layers)
+      return {BufSlice{(__bridge id<MTLBuffer>)soft_moe.native_bucket_gate_buf(lw.bucket_id)},
+              BufSlice{(__bridge id<MTLBuffer>)soft_moe.native_bucket_up_buf(lw.bucket_id)},
+              BufSlice{(__bridge id<MTLBuffer>)soft_moe.native_bucket_down_buf(lw.bucket_id)}};
     if (!dynamic_moe || lw.layer_idx >= n_layers)
       return {lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps};
     return {BufSlice{(__bridge id<MTLBuffer>)expert_cache.bucket_gate_buf(lw.bucket_id)},
             BufSlice{(__bridge id<MTLBuffer>)expert_cache.bucket_up_buf(lw.bucket_id)},
             BufSlice{(__bridge id<MTLBuffer>)expert_cache.bucket_down_buf(lw.bucket_id)}};
+  }
+
+  bool use_pool_kernel(const Q4eLayer& lw) const {
+    return (soft_moe_active && lw.layer_idx < n_layers) ||
+        lw.moe_exps_gu_fmt >= 4 || lw.moe_exps_down_fmt >= 4 ||
+        lw.moe_shexp_gu_fmt >= 4 || lw.moe_shexp_down_fmt >= 4;
+  }
+
+  // Extended native formats share the dual-pool kernels with table lookup disabled.
+  // The router and weighted reduction retain their original FP32 paths.
+  void enc_pool(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw, uint32_t B, NSUInteger off) {
+    const bool dual = soft_moe_active && lw.layer_idx < n_layers;
+    const bool batch = B > 1;
+    const auto [gate, up, down] = routed_weights(lw);
+    const uint32_t params[] = {dual, lw.moe_exps_gu_fmt, lw.moe_exps_down_fmt,
+                               lw.moe_shexp_gu_fmt, lw.moe_shexp_down_fmt};
+    id<MTLBuffer> entries = dual ? (__bridge id<MTLBuffer>)soft_moe.entry_table_buf() : b_identity;
+    const NSUInteger base = dual ? lw.layer_idx * kMaxExpertsPerLayer * sizeof(SoftExpertEntry) : 0;
+    id<MTLBuffer> ids = batch ? b_moe_sched : b_moe_ids;
+    const bool hot = B >= 16u;
+    const uint32_t hot_y = hot ? std::min(1024u, ((B + 15u) >> 4) +
+        std::min(256u, (8u * B) / moe_hot_thresh) + ((8u * B) >> 4) + 4u) : 0u;
+    auto dispatch = [&](uint32_t index, uint32_t width, uint32_t height) {
+      const MTLSize threads = MTLSizeMake(index < 2 ? 64 : 128, 1, 1);
+      if (hot && use_moe_indirect) {
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect
+                            indirectBufferOffset:index * 12u threadsPerThreadgroup:threads];
+      } else {
+        [enc dispatchThreadgroups:MTLSizeMake(width, height, 1) threadsPerThreadgroup:threads];
+      }
+    };
+    [enc setComputePipelineState:pso_pool_gate[batch]];
+    [enc setBuffer:b_cur offset:off atIndex:0];
+    [enc setBuffer:gate.buf offset:gate.off atIndex:1];
+    [enc setBuffer:up.buf offset:up.off atIndex:2];
+    [enc setBuffer:lw.ffn_gate_shexp.buf offset:lw.ffn_gate_shexp.off atIndex:3];
+    [enc setBuffer:lw.ffn_up_shexp.buf offset:lw.ffn_up_shexp.off atIndex:4];
+    [enc setBuffer:ids offset:0 atIndex:5];
+    [enc setBuffer:b_moe_act offset:0 atIndex:6];
+    [enc setBytes:params length:sizeof(params) atIndex:7];
+    [enc setBuffer:entries offset:base atIndex:8];
+    [enc setBuffer:(dual ? (__bridge id<MTLBuffer>)soft_moe.cold_q2_gate_buf() : gate.buf) offset:0 atIndex:9];
+    [enc setBuffer:(dual ? (__bridge id<MTLBuffer>)soft_moe.cold_q2_up_buf() : up.buf) offset:0 atIndex:10];
+    dispatch(0, 128, hot ? 256 : 9 * B);
+    if (hot) {
+      // Both gate pipelines share the input, weight, output and entry bindings.
+      [enc setComputePipelineState:pso_pool_gate_mma16];
+      [enc setBuffer:b_moe_hot_tiles offset:0 atIndex:5];
+      [enc setBuffer:b_moe_hot_ts offset:0 atIndex:11];
+      dispatch(2, 16, hot_y);
+    }
+
+    [enc setComputePipelineState:pso_pool_down[batch]];
+    [enc setBuffer:b_moe_act offset:0 atIndex:0];
+    [enc setBuffer:down.buf offset:down.off atIndex:1];
+    [enc setBuffer:lw.ffn_down_shexp.buf offset:lw.ffn_down_shexp.off atIndex:2];
+    [enc setBuffer:ids offset:0 atIndex:3];
+    [enc setBuffer:b_moe_wts offset:0 atIndex:4];
+    [enc setBuffer:b_sh_gate offset:0 atIndex:5];
+    [enc setBuffer:(batch ? b_moe_down_partial : b_cur) offset:off atIndex:6];
+    [enc setBytes:params length:sizeof(params) atIndex:7];
+    [enc setBuffer:entries offset:base atIndex:8];
+    [enc setBuffer:(dual ? (__bridge id<MTLBuffer>)soft_moe.cold_q2_down_buf() : down.buf) offset:0 atIndex:9];
+    dispatch(1, batch ? 512 : 256, hot ? 256 : (batch ? 9 * B : 1));
+    if (hot) {
+      [enc setComputePipelineState:pso_pool_down_mma16];
+      [enc setBuffer:b_moe_hot_tiles offset:0 atIndex:3];
+      [enc setBuffer:b_moe_hot_ts offset:0 atIndex:4];
+      dispatch(3, 32, hot_y);
+    }
   }
 
   void enc_moe_single(id<MTLComputeCommandEncoder> enc, const Q4eLayer& lw,
@@ -1959,6 +2097,7 @@ struct Qwen4Engine::Impl {
       bind_router(enc, lw);
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
+    if (use_pool_kernel(lw)) return enc_pool(enc, lw, 1, cur_off);
     const auto [gate, up, down] = routed_weights(lw);
 
     if (lw.moe_exps_gu_fmt == lw.moe_shexp_gu_fmt) {
@@ -2058,7 +2197,9 @@ struct Qwen4Engine::Impl {
     }
     const auto [gate, up, down] = routed_weights(lw);
 
-    if (hot_enable == 0u) {
+    if (use_pool_kernel(lw)) {
+      enc_pool(enc, lw, B, 0);
+    } else if (hot_enable == 0u) {
       const uint32_t n_sh_grp = (B + 3u) / 4u; // eid_key==0 always occupies gate_up_sched[0 .. n_sh_grp-1]
 
       // Grouped Unique-Expert 2-Row/SG Gate+Up+SiLU (deduplicates shared & colliding experts!)
@@ -2139,9 +2280,9 @@ struct Qwen4Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(512, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
       }
     } else {
-      // Hybrid Full-FP32 Prefill MoE (16 <= B <= 512, full residency):
+      // Hybrid Prefill MoE (16 <= B <= 512, full residency):
       //   - Cold routed experts (cnt < hot_thresh): zero-smem TG=64 slc_mb / grp_mb (<= 256 groups max)
-      //   - Hot routed experts (cnt >= hot_thresh) + Shared Expert: pre-tiled z=1 32x16 / 64x16 Full-FP32 MMA16
+      //   - Hot routed experts (cnt >= hot_thresh) + Shared Expert: pre-tiled z=1 32x16 / 64x16 MMA16 with FP32 accumulation
       const uint32_t cold_y = 256u;
       const uint32_t n_sh_hot = (B + 15u) >> 4;
       const uint32_t total_hot_y = std::min<uint32_t>(
@@ -2551,7 +2692,7 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> table = (__bridge id<MTLBuffer>)expert_cache.slot_table_buf();
     const auto* slots = static_cast<const int32_t*>(table.contents) + trap.miss_layer * kMaxExpertsPerLayer;
     const uint32_t capacity = expert_cache.bucket_capacity_slots(lw.bucket_id);
-    const bool hot_enable = (trap.batch_size >= 16u);
+    const bool hot_enable = trap.batch_size >= 16u;
     return remap_experts(trap.batch_size, lw.n_experts, slots, capacity,
                          static_cast<uint32_t*>(b_moe_ids.contents),
                          static_cast<uint32_t*>(b_moe_sched.contents), err,
@@ -3920,7 +4061,7 @@ struct Qwen4Engine::Impl {
   bool load_moe_weights(const std::string& pfx, Q4eLayer& lw, std::string& err) {
     if (!load_f32_vec(pfx + "ffn_gate_inp.weight", lw.ffn_gate_inp, err)) return false;
     if (!load_f32_vec(pfx + "ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp, err)) return false;
-    if (!dynamic_moe || lw.layer_idx >= n_layers) {
+    if ((!dynamic_moe && !soft_moe_active) || lw.layer_idx >= n_layers) {
       if (!map_raw(pfx + "ffn_gate_exps.weight", lw.ffn_gate_exps, err)) return false;
       if (!map_raw(pfx + "ffn_up_exps.weight", lw.ffn_up_exps, err)) return false;
       if (!map_raw(pfx + "ffn_down_exps.weight", lw.ffn_down_exps, err)) return false;
@@ -3942,6 +4083,10 @@ struct Qwen4Engine::Impl {
     const auto* router = gguf.find_tensor(pfx + "ffn_gate_inp.weight");
     if (!router || router->n_dims != 2 || router->dims[0] != 2048 ||
         router->dims[1] < 8 || router->dims[1] > kMaxExpertsPerLayer ||
+        t_gsh->n_dims != 2 || t_ush->n_dims != 2 || t_dsh->n_dims != 2 ||
+        t_gsh->dims[0] != 2048 || t_gsh->dims[1] != 512 ||
+        t_ush->dims[0] != 2048 || t_ush->dims[1] != 512 ||
+        t_dsh->dims[0] != 512 || t_dsh->dims[1] != 2048 ||
         t_gex->n_dims != 3 || t_uex->n_dims != 3 || t_dex->n_dims != 3 ||
         t_gex->dims[2] != router->dims[1] || t_uex->dims[2] != router->dims[1] ||
         t_dex->dims[2] != router->dims[1]) {
@@ -3967,19 +4112,19 @@ struct Qwen4Engine::Impl {
             ggml_type_name(t_gsh->type) + " vs " + ggml_type_name(t_ush->type);
       return false;
     }
-    if (!moe_quant_fmt(t_gex->type, lw.moe_exps_gu_fmt)) {
+    if (!expert_quant_fmt(t_gex->type, lw.moe_exps_gu_fmt)) {
       err = "Unsupported ffn_gate/up_exps quant type for " + pfx + ": " + ggml_type_name(t_gex->type);
       return false;
     }
-    if (!moe_quant_fmt(t_gsh->type, lw.moe_shexp_gu_fmt)) {
+    if (!expert_quant_fmt(t_gsh->type, lw.moe_shexp_gu_fmt)) {
       err = "Unsupported ffn_gate/up_shexp quant type for " + pfx + ": " + ggml_type_name(t_gsh->type);
       return false;
     }
-    if (!moe_quant_fmt(t_dex->type, lw.moe_exps_down_fmt)) {
+    if (!expert_quant_fmt(t_dex->type, lw.moe_exps_down_fmt)) {
       err = "Unsupported ffn_down_exps quant type for " + pfx + ": " + ggml_type_name(t_dex->type);
       return false;
     }
-    if (!moe_quant_fmt(t_dsh->type, lw.moe_shexp_down_fmt)) {
+    if (!expert_quant_fmt(t_dsh->type, lw.moe_shexp_down_fmt)) {
       err = "Unsupported ffn_down_shexp quant type for " + pfx + ": " + ggml_type_name(t_dsh->type);
       return false;
     }
@@ -4013,6 +4158,10 @@ Qwen4Engine::Qwen4Engine() : impl_(new Impl()) {}
 Qwen4Engine::~Qwen4Engine() {
   if (impl_->profile_dirty) impl_->profile.flush_if_needed(impl_->profile_path, true);
   delete impl_;
+}
+
+SoftMoeStats Qwen4Engine::soft_moe_stats() const {
+  return impl_->stats.soft_moe;
 }
 
 ExpertCacheStats Qwen4Engine::expert_cache_stats() const {
@@ -4241,6 +4390,12 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
 
     std::vector<std::string> blobs;
     if (!resolve_ollama_model_blobs(model_or_path, blobs, err)) return false;
+    std::vector<std::string> shards;
+    std::string shard_err;
+    if (blobs.empty() || !resolve_gguf_split_shards(blobs[0], shards, shard_err)) {
+      err = blobs.empty() ? "Missing primary GGUF" : shard_err;
+      return false;
+    }
     if (!impl_->gguf.open(blobs[0], err)) return false;
     if (opts.stage_cb) opts.stage_cb("gguf_meta", 0u, 0u);
 
@@ -4291,8 +4446,29 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       }
     }
     if (layout.has_external_ple && !impl_->external_ple.open(layout.external_ple_path, err)) return false;
-    const auto& ple_file = layout.has_external_ple ? impl_->external_ple : g;
+    bool external = layout.has_external_ple;
+    if (!external && !g.find_tensor("per_layer_token_embd.weight")) {
+      const auto shard_count = shards.size();
+      shards.insert(shards.end(), blobs.begin() + 1, blobs.end());
+      for (size_t i = 1; i < shards.size(); ++i) {
+        if (!impl_->external_ple.open(shards[i], shard_err)) {
+          if (i < shard_count) { err = shard_err; return false; }
+          continue; // Auxiliary Ollama blobs can contain non-GGUF data.
+        }
+        if (impl_->external_ple.find_tensor("per_layer_token_embd.weight")) {
+          external = true;
+          break;
+        }
+        impl_->external_ple.close();
+      }
+    }
+    const auto& ple_file = external ? impl_->external_ple : g;
     const auto* pt = ple_file.find_tensor("per_layer_token_embd.weight");
+    if (!pt && (g.metadata().contains("qwen4exp.ple.layer_multipliers") ||
+                g.metadata().contains("qwen4exp.ple.head_offsets") || g.find_tensor("blk.1.ple_key.weight"))) {
+      err = "Missing required per_layer_token_embd.weight in GGUF shards";
+      return false;
+    }
     if (layout.has_external_ple && (!pt || pt->file_offset != layout.external_ple_offset ||
         pt->n_bytes != layout.external_ple_bytes || pt->file_offset > ple_file.file_size() ||
         pt->n_bytes > ple_file.file_size() - pt->file_offset)) {
@@ -4302,7 +4478,9 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
 
     // Setup lazy CPU mmap PLE table (13.11 GiB — ZERO GPU memory!)
     if (pt) {
-      if (pt->n_dims != 2 || pt->dims[0] != 128u || !pt->dims[1]) {
+      if (pt->n_dims != 2 || pt->dims[0] != 128u || !pt->dims[1] ||
+          !pt->n_bytes || pt->file_offset > ple_file.file_size() ||
+          pt->n_bytes > ple_file.file_size() - pt->file_offset || !ple_file.tensor_data(*pt)) {
         err = "Invalid PLE table dimensions";
         return false;
       }
@@ -4337,6 +4515,17 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
       g.get_u64_array("qwen4exp.ple.layer_multipliers", impl_->ple_mult);
       g.get_u64_array("qwen4exp.ple.head_offsets", impl_->ple_offsets);
       g.get_u64_array("qwen4exp.ple.head_vocab_sizes", impl_->ple_vocabs);
+      if (impl_->ple_mult.size() < 3 || impl_->ple_offsets.size() < 16 || impl_->ple_vocabs.size() < 16) {
+        err = "Incomplete Qwen4 PLE lookup metadata";
+        return false;
+      }
+      for (size_t head = 0; head < 16; ++head) {
+        const auto off = impl_->ple_offsets[head], count = impl_->ple_vocabs[head];
+        if (!count || off >= pt->dims[1] || count > pt->dims[1] - off) {
+          err = "Invalid Qwen4 PLE head range";
+          return false;
+        }
+      }
       impl_->ple_accel.init(ple_file.path(), impl_->ple_table_ptr, impl_->ple_table_type,
                             impl_->ple_table_row_bytes, impl_->ple_table_rows,
                             pt->file_offset, pt->n_bytes, impl_->ple_eos_id,
@@ -4349,7 +4538,9 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     // so cold external-drive tensors are read sequentially at full bus bandwidth before NoCopy/repack.
     const auto* emb_t = g.find_tensor("token_embd.weight");
     if (!emb_t) { err = "Missing token_embd.weight"; return false; }
-    if (!tok_embd_quant_fmt(emb_t->type, impl_->tok_embd_fmt)) {
+    if (emb_t->n_dims != 2 || emb_t->dims[0] != 2048 || !emb_t->dims[1] ||
+        emb_t->dims[1] > UINT32_MAX || !expert_row_bytes(emb_t->type, 2048) ||
+        !expert_quant_fmt(emb_t->type, impl_->tok_embd_fmt)) {
       err = std::string("Unsupported token_embd.weight type: ") + ggml_type_name(emb_t->type);
       return false;
     }
@@ -4458,7 +4649,15 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         + 30ull * impl_->num_state_slots * (3u * 8192u + 32u * 128u * 128u) * 4u;
     auto budget_layout = layout;
     if (!will_load_mtp) budget_layout.mtp_expert_bytes = 0;
-    auto expert_budget = [&](uint64_t bytes_per_layer) {
+    const bool soft = opts.memory_mode == ExpertMemoryMode::SOFT_MOE;
+    auto expert_budget = [&](uint64_t bytes_per_layer) -> uint64_t {
+      if (soft) {
+        impl_->dynamic_moe = false;
+        const uint64_t fixed = budget_layout.dense_gpu_bytes + budget_layout.mtp_expert_bytes +
+            fixed_runtime + (10ull + will_load_mtp) * bytes_per_layer;
+        return opts.memory_budget_bytes ? opts.memory_budget_bytes - std::min(opts.memory_budget_bytes, fixed)
+                                        : layout.routed_expert_bytes * 3u / 4u;
+      }
       return compute_autopilot_expert_budget(budget_layout,
           fixed_runtime + (10ull + will_load_mtp) * bytes_per_layer,
           opts.memory_mode, opts.memory_budget_bytes, impl_->dynamic_moe);
@@ -4466,7 +4665,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     impl_->phys_seq = std::min(impl_->max_seq, 65536u);
     uint64_t pool = expert_budget(2368ull * impl_->phys_seq);
     using Tier = QsaTieredKvManager;
-    if (Tier::should_activate(impl_->kv_config, impl_->max_seq, impl_->dynamic_moe || opts.force_dynamic_moe,
+    if (Tier::should_activate(impl_->kv_config, impl_->max_seq, impl_->dynamic_moe || (!soft && opts.force_dynamic_moe),
                               opts.memory_budget_bytes)) {
       if (impl_->n_layers != 40u) { err = "Flash-KV requires 40 Qwen4 trunk layers"; return false; }
       impl_->tier = std::make_unique<Tier>();
@@ -4488,7 +4687,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     } else {
       impl_->max_seq = impl_->phys_seq;
     }
-    if (opts.force_dynamic_moe) {
+    if (!soft && opts.force_dynamic_moe) {
       impl_->dynamic_moe = true;
       if (!opts.memory_budget_bytes) pool = std::min<uint64_t>(pool, 1ull << 30);
     }
@@ -4506,7 +4705,7 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
         if (t.n_bytes == 0 || t.name == "per_layer_token_embd.weight") continue;
         const bool is_mtp_tensor = t.name.starts_with(mtp_pfx);
         if (!will_load_mtp && is_mtp_tensor) continue;
-        if (impl_->dynamic_moe && !is_mtp_tensor &&
+        if ((soft || impl_->dynamic_moe) && !is_mtp_tensor &&
             (t.name.ends_with(".ffn_gate_exps.weight") ||
              t.name.ends_with(".ffn_up_exps.weight") ||
              t.name.ends_with(".ffn_down_exps.weight"))) {
@@ -4545,6 +4744,27 @@ bool Qwen4Engine::load(const std::string& model_or_path, const Qwen4LoadOptions&
     if (!impl_->load_mat("output_hc_up.weight", opts.repack_q4k_dense, impl_->out_hc_up, err)) return false;
     if (!impl_->load_mat("output.weight", false, impl_->lm_head, err)) return false;
 
+    if (soft) {
+      auto& manager = impl_->soft_moe;
+      if (!manager.init((__bridge void*)impl_->device, blobs[0], layout, pool, opts.soft_moe_policy,
+                        impl_->profiling ? &impl_->profile : nullptr, err, opts.soft_moe_seed,
+                        opts.stage_cb, opts.cancel_flag)) return false;
+      auto retain = [&](void* ptr) {
+        if (!ptr) { err = "Missing SoftMoE pool buffer"; return false; }
+        impl_->residency_allocs.push_back((__bridge id<MTLBuffer>)ptr);
+        return true;
+      };
+      if (!retain(manager.entry_table_buf()) || !retain(manager.cold_q2_gate_buf()) ||
+          !retain(manager.cold_q2_up_buf()) || !retain(manager.cold_q2_down_buf())) return false;
+      for (const auto& bucket : layout.buckets) {
+        const uint32_t bid = bucket.bucket_id;
+        if (!retain(manager.native_bucket_gate_buf(bid)) || !retain(manager.native_bucket_up_buf(bid)) ||
+            !retain(manager.native_bucket_down_buf(bid))) return false;
+      }
+      impl_->soft_moe_active = true;
+      impl_->stats.soft_moe = manager.stats();
+      if (opts.stage_cb) opts.stage_cb("metal_bind", 0u, total_bind_layers);
+    }
     if (impl_->dynamic_moe &&
         !impl_->expert_cache.init((__bridge void*)impl_->device, blobs[0], layout, pool,
                                   impl_->profiling ? &impl_->profile : nullptr, err)) return false;
@@ -6142,6 +6362,357 @@ int main() {
     auto buffer = [&](NSUInteger bytes) {
       return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     };
+    std::printf("Metal device: %s\n", device.name.UTF8String);
+    double max_mpp = 0, max_pool = 0, max_hot = 0;
+    auto compare = [](double got, double expected, double& peak) {
+      const double diff = std::abs(got - expected);
+      if (!(diff < 1e-3)) {
+        std::fprintf(stderr, "GPU %.9g CPU %.9g abs error %.9g\n", got, expected, diff);
+        std::abort();
+      }
+      peak = std::max(peak, diff);
+    };
+    // Compare every output, including partial tiles, to the independent GGML CPU reader.
+    {
+      using namespace mdock;
+      auto opts = [MTLCompileOptions new];
+      opts.languageVersion = (MTLLanguageVersion)(4 << 16);
+      auto mpp = [device newLibraryWithSource:[@"#define Q4E_MPP 1\n" stringByAppendingString:src]
+                                      options:opts error:&error];
+      if (!mpp) { NSLog(@"%@", error); return 1; }
+      constexpr uint32_t N = 131, K = 512, B = 35;
+      auto in = buffer(B * K * 4), out = buffer(B * N * 4), stop = buffer(sizeof(ExpertTrapState));
+      auto* input = static_cast<float*>(in.contents);
+      std::mt19937 rng(42);
+      for (uint32_t i = 0; i < B * K; ++i) input[i] = (int(rng() % 101) - 50) / 79.f;
+      for (auto type : {GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::Q2_K, GgmlType::Q3_K,
+                        GgmlType::IQ4_NL, GgmlType::IQ4_XS, GgmlType::Q4_K, GgmlType::Q6_K,
+                        GgmlType::Q5_K, GgmlType::Q8_0, GgmlType::Q4_0}) {
+        const bool repack = type == GgmlType::Q4_0; // Exercise the separate Q4_32 nibble layout.
+        const auto bytes = ggml_type_byte_size(type);
+        auto raw = buffer(N * expert_row_bytes(type, K)), pr = buffer(N * K / 8);
+        auto* data = static_cast<uint8_t*>(raw.contents);
+        std::vector<float> cpu(N * K);
+        uint32_t fmt;
+        assert(expert_quant_fmt(type, fmt));
+        for (size_t i = 0; i < raw.length; ++i) data[i] = rng() & 255;
+        if (repack) {
+          auto* scales = static_cast<f16*>(pr.contents);
+          for (uint32_t i = 0; i < N * K / 32; ++i) {
+            scales[2*i] = f16(0.013f);
+            scales[2*i+1] = f16(-0.093f);
+          }
+          for (uint32_t i = 0; i < N * K; ++i)
+            cpu[i] = float(scales[0]) * ((data[i/2] >> (4*(i%2))) & 15) + float(scales[1]);
+        } else {
+          for (size_t i = 0; i < raw.length; i += bytes) {
+            const size_t off = fmt == 11 ? 80 : fmt == 12 ? 108 : fmt == 2 ? 208 : 0;
+            const f16 d = f16(0.00073f);
+            std::memcpy(data + i + off, &d, 2);
+            if (fmt == 0 || fmt == 1 || fmt == 9 || fmt == 10 || fmt == 11)
+              std::memcpy(data + i + off + 2, &d, 2);
+          }
+          assert(ggml_dequantize_row_f32(type, data, cpu.data(), cpu.size()));
+        }
+        auto check = [&](NSString* name, uint32_t batch, uint32_t width, bool round_x, bool round_w) {
+          std::memset(out.contents, 0xff, out.length);
+          const bool use_mpp = [name hasPrefix:@"q4e_mpp_"];
+          auto fn = [(use_mpp ? mpp : lib) newFunctionWithName:name];
+          assert(fn);
+          auto state = [device newComputePipelineStateWithFunction:fn error:nil];
+          assert(state);
+          auto cb = [queue commandBuffer];
+          auto enc = [cb computeCommandEncoder];
+          [enc setComputePipelineState:state];
+          [enc setBuffer:stop offset:0 atIndex:30];
+          [enc setBuffer:raw offset:0 atIndex:0];
+          const unsigned shift = repack && !use_mpp;
+          if (repack) [enc setBuffer:pr offset:0 atIndex:(use_mpp ? 4 : 1)];
+          [enc setBuffer:in offset:0 atIndex:1+shift];
+          [enc setBuffer:out offset:0 atIndex:2+shift];
+          Q4eGemmParams p{N, K, batch, 0.25f, 1u};
+          [enc setBytes:&p length:sizeof(p) atIndex:3+shift];
+          if (width == 4) [enc setBytes:&fmt length:4 atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake((N+width-1)/width, width == 4 ? batch : (batch+31)/32, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [enc endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          assert(cb.status == MTLCommandBufferStatusCompleted);
+          for (unsigned b = 0; b < batch; ++b) for (unsigned n = 0; n < N; ++n) {
+            double sum = 0;
+            for (unsigned k = 0; k < K; ++k) {
+              float a = input[b*K+k], w = cpu[n*K+k];
+              sum += double(round_x ? float(f16(a)) : a) * (round_w ? float(f16(w)) : w);
+            }
+            sum *= p.scale;
+            sum /= 1.0 + std::exp(-sum);
+            const float got = static_cast<float*>(out.contents)[b*N+n];
+            if (use_mpp) compare(got, sum, max_mpp);
+            if (!(std::abs(got-sum) < 0.0002 * (1 + std::abs(sum)))) {
+              NSLog(@"%@ [%u,%u] %.8g expected %.8g", name, b, n, got, sum);
+              std::abort();
+            }
+          }
+        };
+        if (fmt >= 9) {
+          for (uint32_t batch : {1u, 2u, B}) check(@"q4e_gemm_quant_mb", batch, 4, false, false);
+        } else {
+          NSString* tag = repack ? @"q4_32" : (@[@"q4k", @"q5k", @"q6k", @"q8_0"])[fmt];
+          for (uint32_t width : {32u, 64u}) {
+            NSString* prefix = [NSString stringWithFormat:@"q4e_gemm_%@_mma%@", tag, width == 32 ? @"32" : @""];
+            check([prefix stringByAppendingString:@"_mb"], B, width, false, false);
+            check([prefix stringByAppendingString:@"_fp16act_mb"], B, width, true, false);
+            check([prefix stringByAppendingString:@"_fp16smem_mb"], B, width, true, true);
+          }
+          if (!repack) {
+            // One partial hot tile, testing both sides of the 8-column split.
+            constexpr unsigned count = 13;
+            auto tokens = buffer(count * 4);
+            for (unsigned b = 0; b < count; ++b)
+              static_cast<unsigned*>(tokens.contents)[b] = (b << 4) | (b % 8);
+            const uint32_t tile[] = {(count << 16) | 1u, 0, 0, 0};
+            const uint32_t base = 0, mask = 1;
+            auto a = buffer(count * 9 * 2048 * 4), y = buffer(a.length);
+            auto* ax = static_cast<float*>(a.contents);
+            for (unsigned i = 0; i < a.length / 4; ++i) ax[i] = input[i % (K*B)] / 8;
+            for (NSString* suffix in @[@"_mb", @"_fp16act_mb", @"_fp16smem_mb"]) {
+              for (bool gate_up : {false, true}) {
+                NSString* name = [NSString stringWithFormat:@"q4e_moe_%@_%@_mma16%@",
+                                  gate_up ? @"gate_up" : @"down", tag, suffix];
+                std::memset(y.contents, 0xff, y.length);
+                auto cb = [queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pipeline(name)];
+                [enc setBuffer:stop offset:0 atIndex:30];
+                [enc setBuffer:a offset:0 atIndex:0];
+                const unsigned idx = gate_up ? 5 : 3;
+                for (unsigned j = 1; j < idx; ++j) [enc setBuffer:raw offset:0 atIndex:j];
+                [enc setBytes:tile length:sizeof(tile) atIndex:idx];
+                [enc setBuffer:tokens offset:0 atIndex:idx+1];
+                [enc setBuffer:y offset:0 atIndex:idx+2];
+                [enc setBytes:&base length:4 atIndex:idx+3];
+                [enc setBytes:&mask length:4 atIndex:idx+4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                const unsigned cols = gate_up ? 2048 : 512;
+                const bool rx = ![suffix isEqualToString:@"_mb"], rw = [suffix isEqualToString:@"_fp16smem_mb"];
+                for (unsigned b = 0; b < count; ++b) {
+                  const unsigned slot = b*9 + b%8;
+                  for (unsigned r = 0; r < (gate_up ? 32u : 64u); ++r) {
+                    double sum = 0;
+                    for (unsigned k = 0; k < cols; ++k) {
+                      float v = ax[(gate_up ? b : slot)*cols+k], w = cpu[r*cols+k];
+                      sum += double(rx ? float(f16(v)) : v) * (rw ? float(f16(w)) : w);
+                    }
+                    if (gate_up) sum *= sum / (1 + std::exp(-sum));
+                    const float got = static_cast<float*>(y.contents)[slot*(gate_up ? 512 : 2048)+r];
+                    assert(std::abs(got-sum) < 0.0002 * (1 + std::abs(sum)));
+                  }
+                }
+              }
+            }
+          }
+          if (repack || fmt == 0 || fmt == 2)
+            check([@"q4e_mpp_" stringByAppendingString:tag], B, 64, true, true);
+        }
+      }
+    }
+    // Nonzero table offset, physical slot 1 and logical key 256. Repeat
+    // eight distinct rows so the CPU reference stays small even at B=512.
+    for (unsigned seed : {73u, 137u, 251u}) @autoreleasepool {
+      using namespace mdock;
+      auto entries = buffer(512 * sizeof(SoftExpertEntry));
+      auto* map = static_cast<SoftExpertEntry*>(entries.contents) + 256;
+      std::mt19937 rng(seed);
+      double sample_peak = 0;
+      struct Matrix {
+        id<MTLBuffer> data;
+        std::vector<float> cpu;
+      };
+      auto matrix = [&](GgmlType type, unsigned k) {
+        const size_t bytes = ggml_type_byte_size(type);
+        const size_t tile = 8 * expert_row_bytes(type, k);
+        const size_t stride = (2048 * 512 / (8*k)) * tile;
+        Matrix w{buffer(2 * stride), std::vector<float>(8*k)};
+        auto* dst = static_cast<uint8_t*>(w.data.contents) + stride;
+        for (size_t i = 0; i < tile; ++i) dst[i] = rng() & 255;
+        for (size_t i = 0; i < tile; i += bytes) {
+          const unsigned off = type == GgmlType::Q2_K ? 80 : type == GgmlType::Q6_K ? 208 :
+                               type == GgmlType::Q3_K ? 108 : 0;
+          // Keep dequantized magnitudes comparable across the different codebooks.
+          const f16 d = f16(type == GgmlType::Q2_K || type == GgmlType::Q4_1 ||
+                            type == GgmlType::Q5_1 ? 0.001f :
+                            type == GgmlType::Q8_0 || type == GgmlType::IQ4_NL ||
+                            type == GgmlType::Q3_K ? 0.0002f : 0.00001f);
+          std::memcpy(dst+i+off, &d, 2);
+          if (type == GgmlType::Q4_K || type == GgmlType::Q5_K || type == GgmlType::Q2_K ||
+              type == GgmlType::Q4_1 || type == GgmlType::Q5_1)
+            std::memcpy(dst+i+off+2, &d, 2);
+        }
+        assert(ggml_dequantize_row_f32(type, dst, w.cpu.data(), w.cpu.size()));
+        for (size_t pos = tile; pos < stride; pos += tile) std::memcpy(dst+pos, dst, tile);
+        return w;
+      };
+      auto shared_w = buffer(2048*512*4);
+      std::fill_n(static_cast<float*>(shared_w.contents), 2048*512, 3.f/2048);
+      const Matrix cold[] = {matrix(GgmlType::Q2_K, 2048), matrix(GgmlType::Q2_K, 2048),
+                             matrix(GgmlType::Q2_K, 512)};
+      auto input = buffer(512*2048*4), act = buffer(512*9*512*4), output = buffer(512*9*2048*4);
+      auto stop = buffer(sizeof(ExpertTrapState)), sched = buffer(512*9*16);
+      auto wt = buffer(512*8*4), sh = buffer(512*4);
+      std::fill_n(static_cast<float*>(wt.contents), 512*8, 0.125f);
+      std::fill_n(static_cast<float*>(sh.contents), 512, 0.5f);
+      auto* values = static_cast<float*>(input.contents);
+      for (unsigned i = 0; i < 4*2048; ++i) values[i] = (int(rng()%201)-99)/127.f;
+      for (unsigned i = 4*2048; i < 512*2048; ++i) values[i] = values[i%(4*2048)];
+      for (auto type : {GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q5_K, GgmlType::Q8_0,
+                        GgmlType::Q3_K, GgmlType::IQ4_NL, GgmlType::IQ4_XS, GgmlType::Q4_1,
+                        GgmlType::Q5_1}) {
+        // Cross the K formats to catch accidental use of gu_fmt in down and vice versa.
+        const auto down_type = type == GgmlType::Q4_K ? GgmlType::Q6_K :
+                               type == GgmlType::Q6_K ? GgmlType::Q4_K : type;
+        uint32_t native_fmt, down_fmt;
+        assert(expert_quant_fmt(type, native_fmt) && expert_quant_fmt(down_type, down_fmt));
+        const uint32_t params[] = {1, native_fmt, down_fmt, 6, 6};
+        const Matrix native[] = {matrix(type, 2048), matrix(type, 2048), matrix(down_type, 512)};
+        auto hot_ts = buffer(512*9*4), indirect = buffer(12*4);
+        // The empty suffix keeps the original single-token and grouped tests.
+        for (NSString* suffix in @[@"", @"_mb", @"_fp16act_mb", @"_fp16smem_mb"]) {
+          const bool hot = suffix.length != 0;
+          if (hot && native_fmt > 3 && type != GgmlType::Q3_K) continue;
+          const bool half_weights = [suffix isEqualToString:@"_fp16smem_mb"];
+          const bool half_inputs = half_weights || [suffix isEqualToString:@"_fp16act_mb"];
+          auto round_input = [half_inputs](double v) { return half_inputs ? double(f16(v)) : v; };
+          double& peak = hot ? sample_peak : max_pool;
+          double activation[4][3][8] = {}, expected[4][3][8] = {};
+          for (unsigned b = 0; b < 4; ++b) {
+            for (unsigned pool = 0; pool < 3; ++pool) {
+              auto weight = [&](unsigned which, unsigned i) {
+                const float v = pool == 2 ? 3.f/2048 : (pool ? cold : native)[which].cpu[i];
+                return half_weights ? float(f16(v)) : v;
+              };
+              for (unsigned r = 0; r < 8; ++r) {
+                double g = 0, u = 0;
+                for (unsigned k = 0; k < 2048; ++k) {
+                  g += weight(0, r*2048+k) * round_input(values[b*2048+k]);
+                  u += weight(1, r*2048+k) * round_input(values[b*2048+k]);
+                }
+                activation[b][pool][r] = g*u / (1 + std::exp(-g));
+              }
+              for (unsigned r = 0; r < 8; ++r)
+                for (unsigned k = 0; k < 512; ++k)
+                  expected[b][pool][r] += weight(2, r*512+k) * round_input(activation[b][pool][k%8]);
+            }
+          }
+          const std::vector<unsigned> batches = hot ? std::vector<unsigned>{16, 33, 512}
+                                                    : std::vector<unsigned>{1, 2, 3, 5, 512};
+          for (unsigned B : batches) @autoreleasepool {
+            if (B == 512 && native_fmt > 3) continue;
+            std::memset(act.contents, 0xff, act.length);
+            const bool mb = B > 1;
+            auto* schedule = static_cast<uint32_t*>(sched.contents);
+            std::memset(schedule, 0, sched.length);
+            std::memset(output.contents, 0xff, output.length);
+            unsigned groups = 0;
+            for (unsigned slot = 0; slot < 9; ++slot) {
+              const unsigned eid = slot == 7 ? 255 : slot;
+              const uint8_t fmt = slot % 2 ? 11 : native_fmt;
+              if (slot < 8) map[eid] = {1, uint16_t(slot%2), fmt, uint8_t(slot%2 ? 11 : down_fmt)};
+              if (!mb) {
+                if (slot < 8) schedule[slot] = eid;
+                continue;
+              }
+              const unsigned tile_size = hot ? 16 : 4;
+              for (unsigned b = 0; b < B; b += tile_size) {
+                const unsigned count = std::min(tile_size, B-b);
+                auto* group = schedule + 4*groups++;
+                group[0] = (count << 16) | (slot == 8 ? 0 : eid+1);
+                if (hot) {
+                  group[1] = slot*B + b;
+                  for (unsigned j = 0; j < count; ++j)
+                    static_cast<uint32_t*>(hot_ts.contents)[group[1]+j] = ((b+j) << 4) | slot;
+                  continue;
+                }
+                for (unsigned j = 0; j < count; ++j)
+                  group[1+j/2] |= (((b+j) << 4) | slot) << (16*(j%2));
+              }
+            }
+            auto cb = [queue commandBuffer];
+            auto enc = [cb computeCommandEncoder];
+            auto gate = hot ? [@"q4e_moe_gate_up_soft_mma16" stringByAppendingString:suffix]
+                            : (mb ? @"q4e_moe_gate_up_soft_slc_mb" : @"q4e_moe_gate_up_soft");
+            auto down = hot ? [@"q4e_moe_down_soft_mma16" stringByAppendingString:suffix]
+                            : (mb ? @"q4e_moe_down_soft_grp_mb" : @"q4e_moe_down_reduce_soft");
+            [enc setComputePipelineState:pipeline(gate)];
+            [enc setBuffer:stop offset:0 atIndex:30];
+            [enc setBuffer:input offset:0 atIndex:0];
+            [enc setBuffer:native[0].data offset:0 atIndex:1];
+            [enc setBuffer:native[1].data offset:0 atIndex:2];
+            [enc setBuffer:shared_w offset:0 atIndex:3];
+            [enc setBuffer:shared_w offset:0 atIndex:4];
+            [enc setBuffer:sched offset:0 atIndex:5];
+            [enc setBuffer:act offset:0 atIndex:6];
+            [enc setBytes:params length:sizeof(params) atIndex:7];
+            [enc setBuffer:entries offset:256*sizeof(SoftExpertEntry) atIndex:8];
+            [enc setBuffer:cold[0].data offset:0 atIndex:9];
+            [enc setBuffer:cold[1].data offset:0 atIndex:10];
+            const unsigned args[12] = {0,0,0, 0,0,0, 16,groups,1, 32,groups,1};
+            std::memcpy(indirect.contents, args, sizeof(args));
+            auto dispatch = [&](unsigned index, unsigned width, unsigned height) {
+              if (hot && B != 33) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:index*12
+                                      threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+              } else {
+                // Include a zero-count tail tile in the direct dispatch.
+                [enc dispatchThreadgroups:MTLSizeMake(hot ? args[index*3] : width, hot ? groups+1 : height, 1)
+                    threadsPerThreadgroup:MTLSizeMake(hot ? 128 : 64,1,1)];
+              }
+            };
+            if (hot) [enc setBuffer:hot_ts offset:0 atIndex:11];
+            dispatch(2, 128, 9*B);
+            [enc setComputePipelineState:pipeline(down)];
+            [enc setBuffer:native[2].data offset:0 atIndex:1];
+            [enc setBuffer:cold[2].data offset:0 atIndex:9];
+            [enc setBuffer:act offset:0 atIndex:0];
+            [enc setBuffer:shared_w offset:0 atIndex:2];
+            [enc setBuffer:sched offset:0 atIndex:3];
+            [enc setBuffer:(hot ? hot_ts : wt) offset:0 atIndex:4];
+            [enc setBuffer:sh offset:0 atIndex:5];
+            [enc setBuffer:output offset:0 atIndex:6];
+            dispatch(3, mb ? 512 : 256, mb ? 9*B : 1);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            for (unsigned b = 0; b < B; ++b) {
+              double total[8] = {};
+              for (unsigned slot = 0; slot < 9; ++slot) {
+                const unsigned pool = slot == 8 ? 2 : slot%2;
+                const unsigned index = b*9+slot;
+                for (unsigned r = 0; r < 8; ++r)
+                  total[r] += expected[b%4][pool][r] * (slot == 8 ? 0.5 : 0.125);
+                for (unsigned n = 0; n < 512; ++n)
+                  compare(static_cast<float*>(act.contents)[index*512+n], activation[b%4][pool][n%8], peak);
+                if (mb) for (unsigned n = 0; n < 2048; ++n)
+                  compare(static_cast<float*>(output.contents)[index*2048+n], expected[b%4][pool][n%8], peak);
+              }
+              if (!mb) for (unsigned n = 0; n < 2048; ++n)
+                compare(static_cast<float*>(output.contents)[n], total[n%8], peak);
+            }
+          }
+        }
+      }
+      assert(max_pool < 1e-5);
+      max_hot = std::max(max_hot, sample_peak);
+      std::printf("Soft-MoE MMA16 seed %u max absolute error %.9g\n", seed, sample_peak);
+    }
+    std::printf("Soft-MoE MMA16 B=16,33,512 all precisions max absolute error %.9g\n", max_hot);
+    std::printf("max absolute error: MPP %.9g, dual pool %.9g\n", max_mpp, max_pool);
+    std::puts("Qwen4 quant, mixed precision, MPP and dual-pool GPU parity passed");
     constexpr uint32_t kMaxTestB = 128u;
     auto logits = buffer(kMaxTestB * 256u * 4u), ids = buffer(kMaxTestB * 8u * 4u);
     auto weights = buffer(kMaxTestB * 8u * 4u);

@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -20,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <strings.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,6 +56,13 @@ const char* ggml_type_name(GgmlType t) {
     case GgmlType::IQ4_XS: return "IQ4_XS";
     case GgmlType::IQ1_M: return "IQ1_M";
     case GgmlType::MXFP4: return "MXFP4";
+    case GgmlType::I8: return "I8";
+    case GgmlType::I16: return "I16";
+    case GgmlType::I32: return "I32";
+    case GgmlType::I64: return "I64";
+    case GgmlType::F64: return "F64";
+    case GgmlType::TQ1_0: return "TQ1_0";
+    case GgmlType::TQ2_0: return "TQ2_0";
     default: return "OTHER";
   }
 }
@@ -75,7 +85,7 @@ size_t ggml_type_block_size(GgmlType t) {
     case GgmlType::Q8_1:
     case GgmlType::IQ4_NL:
     case GgmlType::MXFP4: return 32;
-    default: return 256; // K-quants & IQ 256-superblocks
+    default: return ggml_type_byte_size(t) ? 256 : 0;
   }
 }
 
@@ -98,6 +108,15 @@ size_t ggml_type_byte_size(GgmlType t) {
     case GgmlType::Q8_K: return 292;
     case GgmlType::IQ4_NL: return 18;
     case GgmlType::IQ4_XS: return 136;
+    case GgmlType::IQ2_XXS: return 66;
+    case GgmlType::IQ2_XS: return 74;
+    case GgmlType::IQ3_XXS: return 98;
+    case GgmlType::IQ1_S: return 50;
+    case GgmlType::IQ3_S: return 110;
+    case GgmlType::IQ2_S: return 82;
+    case GgmlType::IQ1_M: return 56;
+    case GgmlType::TQ1_0: return 54;
+    case GgmlType::TQ2_0: return 66;
     case GgmlType::MXFP4: return 17;
     case GgmlType::I8: return 1;
     case GgmlType::I16: return 2;
@@ -105,6 +124,196 @@ size_t ggml_type_byte_size(GgmlType t) {
     case GgmlType::I64:
     case GgmlType::F64: return 8;
     default: return 0;
+  }
+}
+
+namespace {
+// GGUF is little endian. A Q3_K block need not start on a word boundary.
+template <typename T>
+T load_scalar(const uint8_t* p) {
+  T value;
+  std::memcpy(&value, p, sizeof value);
+  return value;
+}
+float load_half(const uint8_t* p) { return load_scalar<_Float16>(p); }
+constexpr int8_t iq4_values[] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                 1, 13, 25, 38, 53, 69, 89, 113};
+}  // namespace
+
+bool ggml_dequantize_row_f32(GgmlType t, const void* src, float* dst, uint64_t count) {
+  const size_t block = ggml_type_block_size(t), bytes = ggml_type_byte_size(t);
+  if (!src || !dst || !block || !count || count % block || count > SIZE_MAX / sizeof(float)) return false;
+  auto p = static_cast<const uint8_t*>(src);
+  if (t == GgmlType::F32) {
+    std::memmove(dst, p, count * sizeof(float));
+    return true;
+  }
+  for (; count; count -= block, p += bytes, dst += block) {
+    switch (t) {
+      case GgmlType::F16: *dst = load_half(p); break;
+      case GgmlType::BF16: *dst = std::bit_cast<float>(uint32_t(load_scalar<uint16_t>(p)) << 16); break;
+      case GgmlType::Q8_0:
+        for (int i = 0; i < 32; ++i) dst[i] = load_half(p) * int8_t(p[2 + i]);
+        break;
+      case GgmlType::Q4_0:
+      case GgmlType::Q4_1:
+      case GgmlType::Q5_0:
+      case GgmlType::Q5_1: {
+        const bool five = t == GgmlType::Q5_0 || t == GgmlType::Q5_1;
+        const bool affine = t == GgmlType::Q4_1 || t == GgmlType::Q5_1;
+        const float d = load_half(p), m = affine ? load_half(p + 2) : 0;
+        const int bias = affine ? 0 : (five ? 16 : 8);
+        const auto q = p + bytes - 16;
+        const uint32_t high = five ? load_scalar<uint32_t>(q - 4) : 0;
+        for (int i = 0; i < 32; ++i) {
+          const int v = ((q[i % 16] >> (4 * (i / 16))) & 15) | (((high >> i) & 1) << 4);
+          dst[i] = d * (v - bias) + m;
+        }
+        break;
+      }
+      case GgmlType::IQ4_NL:
+      case GgmlType::IQ4_XS: {
+        const bool xs = t == GgmlType::IQ4_XS;
+        const auto q = p + (xs ? 8 : 2);
+        for (int g = 0; g < (xs ? 8 : 1); ++g) {
+          float d = load_half(p);
+          if (xs) {
+            int scale = (p[4 + g / 2] >> (4 * (g % 2))) & 15;
+            scale |= ((load_scalar<uint16_t>(p + 2) >> (2 * g)) & 3) << 4;
+            d *= scale - 32;
+          }
+          for (int j = 0; j < 16; ++j) {
+            const auto v = q[g * 16 + j];
+            dst[g * 32 + j] = d * iq4_values[v & 15];
+            dst[g * 32 + j + 16] = d * iq4_values[v >> 4];
+          }
+        }
+        break;
+      }
+      case GgmlType::Q2_K:
+      case GgmlType::Q3_K: {
+        const bool q3 = t == GgmlType::Q3_K;
+        const auto s = p + (q3 ? 96 : 0);
+        for (int g = 0; g < 16; ++g) {
+          const int lane = (g % 2) * 16;
+          const auto q = p + (q3 ? 32 : 16) + (g / 8) * 32 + lane;
+          const int shift = (g / 2 % 4) * 2;
+          if (q3) {
+            const int lo = (s[g % 8] >> (4 * (g / 8))) & 15;
+            const int hi = (s[8 + g % 4] >> (2 * (g / 4))) & 3;
+            const float d = load_half(p + 108) * (lo + 16 * hi - 32);
+            for (int j = 0; j < 16; ++j) {
+              const int sign = (p[lane + j] & (1 << (g / 2))) ? 0 : 4;
+              dst[g * 16 + j] = d * (((q[j] >> shift) & 3) - sign);
+            }
+          } else {
+            const float d = load_half(p + 80) * (s[g] & 15), m = load_half(p + 82) * (s[g] >> 4);
+            for (int j = 0; j < 16; ++j) dst[g * 16 + j] = d * ((q[j] >> shift) & 3) - m;
+          }
+        }
+        break;
+      }
+      case GgmlType::Q4_K:
+      case GgmlType::Q5_K: {
+        const auto s = p + 4;
+        const auto q = p + bytes - 128;
+        for (int g = 0; g < 8; ++g) {
+          const int scale = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
+          const int min = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+          const float d = load_half(p) * scale, m = load_half(p + 2) * min;
+          for (int j = 0; j < 32; ++j) {
+            int v = (q[(g / 2) * 32 + j] >> (4 * (g % 2))) & 15;
+            if (t == GgmlType::Q5_K) v |= ((p[16 + j] >> g) & 1) << 4;
+            dst[g * 32 + j] = d * v - m;
+          }
+        }
+        break;
+      }
+      case GgmlType::Q6_K:
+        for (int i = 0; i < 256; ++i) {
+          const int g = i / 32 % 4, j = i % 32;
+          const int lo = (p[i / 128 * 64 + g % 2 * 32 + j] >> (4 * (g / 2))) & 15;
+          const int hi = (p[128 + i / 128 * 32 + j] >> (2 * g)) & 3;
+          dst[i] = load_half(p + 208) * int8_t(p[192 + i / 16]) * (lo + 16 * hi - 32);
+        }
+        break;
+      default: return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+// Fit x ~= scale * code - min for 16 weights. As in GGML Q2_K, use |x|
+// weights and select the affine fit with least weighted absolute error.
+void fit_q2_group(const float* x, float& scale, float& min) {
+  const auto [low, high] = std::minmax_element(x, x + 16);
+  min = std::max(0.f, -*low);
+  const float range = *high + min;
+  scale = range / 3.f;
+  if (range == 0) return;
+  float sw = 0, sx = 0, best = 0;
+  for (int i = 0; i < 16; ++i) {
+    const float w = std::abs(x[i]);
+    sw += w;
+    sx += w * x[i];
+    best += w * std::abs(scale * std::nearbyint((x[i] + min) * (3.f / range)) - min - x[i]);
+  }
+  const float base = min;
+  for (int step = 0; step <= 15 && best > 0; ++step) {
+    const float inv = (2.5f + step * 0.1f) / range;
+    float codes[16], sq = 0, sqq = 0, sxq = 0;
+    for (int i = 0; i < 16; ++i) {
+      const float q = codes[i] = std::min(3.f, std::nearbyint(inv * (x[i] + base)));
+      const float wq = std::abs(x[i]) * q;
+      sq += wq;
+      sqq += wq * q;
+      sxq += wq * x[i];
+    }
+    const float det = sw * sqq - sq * sq;
+    if (!(det > 0)) continue;
+    float d = (sw * sxq - sq * sx) / det;
+    float m = (sq * sxq - sqq * sx) / det;
+    if (m < 0) { m = 0; d = sxq / sqq; }
+    float error = 0;
+    for (int i = 0; i < 16; ++i) error += std::abs(x[i]) * std::abs(d * codes[i] - m - x[i]);
+    if (error < best && d >= 0) { best = error; scale = d; min = m; }
+  }
+}
+}  // namespace
+
+void ggml_quantize_row_q2_k(const float* src, void* dst, uint64_t count) {
+  if (!src || !dst || count % 256) return;
+  auto p = static_cast<uint8_t*>(dst);
+  for (; count; count -= 256, src += 256, p += 84) {
+    // Avoid converting non-finite codes to integers in this void API.
+    for (int i = 0; i < 256; ++i)
+      if (!std::isfinite(src[i])) return;
+    float scales[16], mins[16];
+    for (int g = 0; g < 16; ++g) fit_q2_group(src + 16 * g, scales[g], mins[g]);
+    std::memset(p, 0, 84);
+    auto pack = [&](const float* values, int shift, int offset) {
+      const float peak = *std::max_element(values, values + 16);
+      const _Float16 d = std::min(65504.f, peak / 15);
+      std::memcpy(p + offset, &d, sizeof d);
+      if (peak > 0) {
+        for (int g = 0; g < 16; ++g) {
+          const float ratio = values[g] == peak ? 1.f : values[g] / peak;
+          p[g] |= int(std::nearbyint(15.f * ratio)) << shift;
+        }
+      }
+      return float(d);
+    };
+    const float d = pack(scales, 0, 80), m = pack(mins, 4, 82);
+    // Recompute codes with the stored FP16 scales, including constant groups.
+    for (int g = 0; g < 16; ++g) {
+      const float step = d * (p[g] & 15), bias = m * (p[g] >> 4);
+      if (!step) continue;
+      for (int j = 0; j < 16; ++j) {
+        const float q = std::nearbyint((src[16 * g + j] + bias) / step);
+        p[16 + g / 8 * 32 + g % 2 * 16 + j] |= int(std::clamp(q, 0.f, 3.f)) << (2 * (g / 2 % 4));
+      }
+    }
   }
 }
 
@@ -1076,6 +1285,52 @@ static bool has_gguf_extension(const std::filesystem::path& p) {
   return ext == ".gguf";
 }
 
+namespace {
+constexpr size_t split_suffix_length = sizeof("-00001-of-00002.gguf") - 1;
+bool split_suffix(const std::string& path, unsigned& index, unsigned& count) {
+  if (path.size() < split_suffix_length) return false;
+  const auto tail = std::string_view(path).substr(path.size() - split_suffix_length);
+  if (tail[0] != '-' || tail.substr(6, 4) != "-of-" || strcasecmp(path.data() + path.size() - 5, ".gguf"))
+    return false;
+  index = count = 0;
+  for (int i = 0; i < 5; ++i) {
+    unsigned a = tail[1 + i] - '0', b = tail[10 + i] - '0';
+    if (a > 9 || b > 9) return false;
+    index = index * 10 + a;
+    count = count * 10 + b;
+  }
+  return true;
+}
+}  // namespace
+
+bool resolve_gguf_split_shards(const std::string& path, std::vector<std::string>& out, std::string& err) {
+  err.clear();
+  out.clear();
+  unsigned index, count;
+  if (!split_suffix(path, index, count)) {
+    out.push_back(path);
+    return true;
+  }
+  if (!index || index > count) {
+    err = "Invalid GGUF shard index: " + path;
+    return false;
+  }
+  std::string sibling = path;
+  for (unsigned i = 1; i <= count; ++i) {
+    char digits[6];
+    snprintf(digits, sizeof digits, "%05u", i);
+    sibling.replace(path.size() - split_suffix_length + 1, 5, digits);
+    struct stat st{};
+    if (stat(sibling.c_str(), &st) || !S_ISREG(st.st_mode)) {
+      err = "Missing GGUF shard: " + sibling;
+      out.clear();
+      return false;
+    }
+    out.push_back(sibling);
+  }
+  return true;
+}
+
 std::vector<LocalModelInfo> list_local_gguf_models() {
   namespace fs = std::filesystem;
   std::vector<LocalModelInfo> results;
@@ -1085,6 +1340,8 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
   auto add_candidate = [&](const std::string& id, const std::string& blob_path, const std::string& source) {
     if (id.empty() || blob_path.empty()) return;
     if (seen_ids.count(id)) return;
+    unsigned index, count;
+    if (split_suffix(blob_path, index, count) && index != 1) return;
     if (!can_read_external_path_bounded(blob_path)) return;
 
     std::error_code ec;
@@ -1092,11 +1349,16 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
     std::string blob_key = ec ? blob_path : canon.string();
     if (seen_blobs.count(blob_key)) return;
 
-    struct stat st {};
-    if (stat(blob_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
-
     GgufFile g;
     std::string err;
+    std::vector<std::string> shards;
+    if (!resolve_gguf_split_shards(blob_path, shards, err)) return;
+    uint64_t total = 0;
+    for (const auto& shard : shards) {
+      struct stat st{};
+      if (stat(shard.c_str(), &st) || !S_ISREG(st.st_mode) || uint64_t(st.st_size) > UINT64_MAX - total) return;
+      total += st.st_size;
+    }
     if (!g.open(blob_path, err)) return;
 
     LocalModelInfo info;
@@ -1107,7 +1369,7 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
     info.size_label = g.get_string("general.size_label", "");
     info.blob_path = blob_path;
     info.source = source;
-    info.size_bytes = static_cast<uint64_t>(st.st_size);
+    info.size_bytes = total;
     info.supported = is_supported_arch(info.arch);
     info.external_volume = is_external_volume_path(blob_path);
 

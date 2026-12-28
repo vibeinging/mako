@@ -16,7 +16,16 @@
 #include <thread>
 #include <vector>
 
+// The frozen md_expert.h references ExpertProfile before its definition.
+namespace mdock { class ExpertProfile; }
+
 #include "md_serve.h"
+
+#ifdef MD_SERVE_MOCK_ONLY
+namespace mdock {
+json::Value test_load_stage_snapshot(EngineStatus&, const char*, uint32_t, uint32_t);
+}
+#endif
 
 namespace {
 
@@ -265,7 +274,7 @@ void test_think_splitter_plain_text_with_angle_brackets() {
 void test_path_resolution() {
   namespace fs = std::filesystem;
   const std::string tmp_root =
-      "/tmp/md_serve_path_test_" + std::to_string(static_cast<int>(::getpid()));
+      "/tmp/v09b_s2_serve_path_test_" + std::to_string(static_cast<int>(::getpid()));
   fs::remove_all(tmp_root);
 
   // Explicit shader dir
@@ -1048,10 +1057,71 @@ struct EngineClient {
   }
 };
 
-void test_kv_environment_defaults() {
+void test_content_parts() {
+  std::atomic<int> calls{0};
+  mdock::ServeConfig cfg;
+  cfg.port = 0;
+  cfg.chat_handler = [&](const mdock::ChatRequest& req, const std::atomic<bool>&, bool& thinking,
+                         const auto& emit, mdock::ChatCompletionStats&, std::string&) {
+    ++calls;
+    thinking = false;
+    return req.messages.size() == 1 && req.messages.front().content == "123" && emit("1");
+  };
+  mdock::ServeServer server(cfg);
+  std::string err;
+  CHECK(server.start(err), "start content parts server");
+  EngineClient c{server.bound_port(), 0, {}};
+  auto post = [&](const std::string& parts) {
+    return c.request("POST", "/v1/chat/completions",
+                     R"({"model":"test","stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"1"},)"
+                     + parts + "]}]}");
+  };
+  auto rejected = [&](const std::string& part, const std::string& reason) {
+    if (!post(part) || c.status != 400) return false;
+    const auto* error = c.json.get("error");
+    return error && error->get("message") && error->get("message")->as_string() == reason &&
+           error->get("type") && error->get("type")->as_string() == "invalid_request_error";
+  };
+  const char* media_error =
+      "image/audio content blocks are not supported by text-only models without an active vision projector";
+  for (const std::string type : {"image_url", "input_image", "image", "input_audio", "audio_url", "video_url"}) {
+    CHECK(rejected(R"({"type":")" + type + R"(","text":"2"})", media_error), "reject media types");
+    CHECK(rejected(R"({"type":"text","text":"2",")" + type + R"(":null})", media_error), "reject media keys");
+  }
+  CHECK(rejected(R"({"text":"2","image":{}})", media_error), "reject untyped image");
+  CHECK(rejected(R"({"type":"other","text":"2"})", "unsupported message content part type: other"),
+        "reject unknown type");
+  CHECK(rejected("null", "each content part must be an object"), "reject non-object");
+  CHECK(rejected(R"({"type":0,"text":"2"})", "message content part type must be a string"), "reject numeric type");
+  for (const char* part : {"{}", R"({"type":"text"})", R"({"text":0})"})
+    CHECK(rejected(part, "message content part text must be a string"), "reject malformed text");
+  CHECK(calls == 0, "invalid parts never reach inference");
+  for (int i = 1; i <= 2; ++i) {
+    CHECK(post(R"({"type":"input_text","text":"2"},{"text":"3"})") && c.status == 200 && calls == i,
+          "concatenate typed and untyped text once per request");
+  }
+}
+
+void test_soft_moe_load_progress() {
+  mdock::EngineStatus st;
+  for (const char* phase : {"soft_moe_transcode", "soft_moe_bind"}) {
+    for (uint32_t done : {0u, 17u, 40u}) {
+      const auto j = mdock::test_load_stage_snapshot(st, phase, done, 40);
+      CHECK(j.get("load_subphase") && j.get("load_subphase")->as_string() == phase, "load phase");
+      CHECK(j.get("load_done_layers") && j.get("load_done_layers")->as_int(-1) == done, "done layers");
+      CHECK(j.get("load_total_layers") && j.get("load_total_layers")->as_int() == 40, "total layers");
+    }
+  }
+  const auto j = mdock::test_load_stage_snapshot(st, nullptr, 0, 0);
+  CHECK(!j.get("load_subphase") && !j.get("load_done_layers") && !j.get("load_total_layers"),
+        "idle status omits load progress");
+}
+
+void test_engine_environment_defaults() {
   // Run before starting any HTTP workers and restore the process environment.
   const std::vector<std::string> names = {
-      "MAKO_KV_MODE", "MAKO_KV_QUANT", "MAKO_KV_REFRESH_INTERVAL", "MAKO_KV_PERSIST_DISK"};
+      "MAKO_KV_MODE", "MAKO_KV_QUANT", "MAKO_KV_REFRESH_INTERVAL", "MAKO_KV_PERSIST_DISK",
+      "MAKO_SOFT_MOE_POLICY"};
   std::vector<std::pair<bool, std::string>> saved;
   for (const auto& name : names) {
     const char* value = std::getenv(name.c_str());
@@ -1062,16 +1132,16 @@ void test_kv_environment_defaults() {
     mdock::ServeServer server(mdock::ServeConfig{});
     return server.status();
   };
-  const auto valid = defaults({"Flash-KV", "Q8", "1", "off"});
-  const auto invalid = defaults({"unknown", "unknown", "12x", "unknown"});
+  const auto valid = defaults({"Flash-KV", "Q8", "1", "off", "QERR"});
+  const auto invalid = defaults({"unknown", "unknown", "12x", "unknown", "unknown"});
   for (size_t i = 0; i < names.size(); ++i) {
     if (saved[i].first) ::setenv(names[i].c_str(), saved[i].second.c_str(), 1);
     else ::unsetenv(names[i].c_str());
   }
   CHECK(valid.kv_mode == "flash_kv" && valid.kv_quant == "q8_0" && valid.kv_refresh_interval == 1 &&
-        !valid.persist_prefix_disk, "environment defaults");
+        !valid.persist_prefix_disk && valid.soft_moe_policy == "qerr", "environment defaults");
   CHECK(invalid.kv_mode == "auto" && invalid.kv_quant == "fp16" && invalid.kv_refresh_interval == 16 &&
-        invalid.persist_prefix_disk, "invalid environment values ignored");
+        invalid.persist_prefix_disk && invalid.soft_moe_policy == "hybrid", "invalid environment values ignored");
 }
 
 void test_autopilot_defaults_and_reload() {
@@ -1179,6 +1249,40 @@ void test_autopilot_defaults_and_reload() {
   CHECK(c.request("GET", "/v1/engine/status") && c.json.get("memory_mode")->as_string() == "budget" &&
         c.json.get("memory_budget_bytes")->as_int() == 8589934592LL && server.status().enable_expert_profile,
         "defaults survive unload");
+
+  for (const std::string policy : {"uniform_q2", "random", "reap", "qerr", "hybrid"}) {
+    CHECK(c.request("POST", path, R"({"memory_mode":"soft_moe","soft_moe_policy":")" + policy + R"("})") &&
+          c.status == 200 && server.status().soft_moe_policy == policy, "accept SoftMoE policies");
+  }
+  const std::string load = "/v1/engine/load";
+  CHECK(c.request("POST", load, R"({"model":"test","memory_mode":"soft_moe","soft_moe_policy":"q2"})") &&
+        c.status == 200 && server.status().soft_moe_policy == "uniform_q2", "load normalizes policy");
+  for (const auto& endpoint : {path, load}) {
+    for (const auto* bad : {R"({"model":"test","soft_moe_policy":"bad","memory_mode":"full"})",
+                            R"({"model":"test","soft_moe_policy":null})",
+                            R"({"model":"test","soft_moe_policy":1})",
+                            R"({"model":"test","memory_mode":"unknown","soft_moe_policy":"random"})"}) {
+      CHECK(c.request("POST", endpoint, bad) && c.status == 400, "reject invalid mode or policy");
+    }
+  }
+  CHECK(c.request("POST", load, R"({"model":"absent","memory_mode":"full","soft_moe_policy":"random"})") &&
+        c.status == 404, "failed load with policy override");
+  CHECK(c.request("POST", path, R"({"reload_if_loaded":true})") && c.status == 200, "reload with preserved defaults");
+  CHECK(c.request("GET", "/v1/engine/status") && c.status == 200 &&
+        c.json.get("memory_mode") && c.json.get("memory_mode")->as_string() == "soft_moe" &&
+        c.json.get("soft_moe_policy") && c.json.get("soft_moe_policy")->as_string() == "uniform_q2",
+        "invalid updates and failed load preserve policy and mode");
+  const auto* sm = c.json.get("soft_moe");
+  CHECK(sm && sm->is_object() && sm->obj.size() == 12, "complete SoftMoE stats");
+  CHECK(sm->get("policy") && sm->get("policy")->is_string(), "runtime policy");
+  for (auto key : {"active", "q2cache_hit"})
+    CHECK(sm->get(key) && sm->get(key)->is_bool() && !sm->get(key)->b, "mock SoftMoE inactive");
+  for (auto key : {"total_experts", "hot_native_experts", "cold_q2_experts", "hot_native_bytes",
+                   "cold_q2_bytes", "orig_routed_bytes", "transcode_ms", "total_qerr_frob2", "retained_qerr_fraction"})
+    CHECK(sm->get(key) && sm->get(key)->is_number() && sm->get(key)->as_double(-1) == 0, "mock SoftMoE counters");
+  CHECK(c.request("POST", "/v1/engine/unload") && c.status == 200 &&
+        server.status().soft_moe_policy == "uniform_q2" && !server.status().soft_moe.active,
+        "unload retains configured policy");
 }
 
 void test_prune_lifecycle() {
@@ -1308,11 +1412,12 @@ void test_idle_unload_watchdog() {
 }  // namespace
 
 int main() {
-  char home[] = "/tmp/md_serve_test.XXXXXX";
+  char home[] = "/tmp/v09b_s2_serve_test.XXXXXX";
   if (!::mkdtemp(home) || ::setenv("HOME", home, 1) != 0 ||
       ::setenv("MAKO_DATA_DIR", home, 1) != 0 || ::setenv("MAKO_MODELS_DIR", home, 1) != 0) return 1;
 #ifdef MD_SERVE_MOCK_ONLY
-  RUN_TEST(test_kv_environment_defaults);
+  RUN_TEST(test_engine_environment_defaults);
+  RUN_TEST(test_soft_moe_load_progress);
 #endif
   RUN_TEST(test_json_parser_and_writer);
   RUN_TEST(test_think_splitter_starts_in_think_byte_by_byte);
@@ -1326,6 +1431,7 @@ int main() {
   RUN_TEST(test_tool_call_parser_qwen3_hermes_json);
   RUN_TEST(test_loopback_tool_calling_http_and_sse);
 #ifdef MD_SERVE_MOCK_ONLY
+  RUN_TEST(test_content_parts);
   RUN_TEST(test_autopilot_defaults_and_reload);
   RUN_TEST(test_prune_lifecycle);
   RUN_TEST(test_embeddings_endpoint_float_base64_and_errors);

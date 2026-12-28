@@ -17,6 +17,7 @@
 
 #include "md_embed.h"
 #include "md_gguf.h"
+namespace mdock { class ExpertProfile; }  // Used by SoftMoeManager before its definition in md_expert.h.
 #include "md_llm.h"
 #include "md_tokenizer.h"
 
@@ -410,7 +411,7 @@ struct CpuTransformer {
     }
   }
 
-  std::vector<float> forward(uint32_t token_id, uint32_t pos) {
+  std::vector<float> forward(uint32_t token_id, uint32_t pos, std::vector<float>* hidden = nullptr) {
     std::vector<float> h(tok_embd.begin() + uint64_t(token_id) * H,
                          tok_embd.begin() + uint64_t(token_id + 1) * H);
     std::vector<float> xn(H), q(n_heads * D), k(n_kv_heads * D), v(n_kv_heads * D), ao(n_heads * D);
@@ -526,17 +527,315 @@ struct CpuTransformer {
     }
 
     rmsnorm(h, out_norm, eps, xn);
+    if (hidden) *hidden = xn;
     std::vector<float> logits(vocab);
     matvec(lm_head, vocab, H, xn, nullptr, false, logits);
     return logits;
   }
 };
 
+// Keep tests independent of the application's binary archive and build directory.
+mdock::LlmLoadOptions test_load_options() {
+  mdock::LlmLoadOptions opts;
+  opts.cache_path.clear();
+  if (const char* dir = std::getenv("MAKO_SHADER_DIR"); dir && *dir)
+    opts.shader_path = (std::filesystem::path(dir) / "md_llm_kernels.metal").string();
+  return opts;
+}
+
+bool write_moe_fixture(const std::string& path, const CpuTransformer& mcpu,
+                       std::vector<TensorEntry>& ments) {
+  GgufWriter w;
+  w.put<uint32_t>(0x46554747u);
+  w.put<uint32_t>(3u);
+  w.put<uint64_t>(ments.size());
+  w.put<uint64_t>(19u);  // kv count
+
+  std::vector<std::string> vocab_strs(mcpu.vocab);
+  std::vector<int32_t> tok_types(mcpu.vocab, 1);
+  for (uint32_t i = 0; i < mcpu.vocab; ++i) vocab_strs[i] = "m" + std::to_string(i);
+  vocab_strs[0] = "<|endoftext|>"; tok_types[0] = 3;
+
+  for (uint32_t i = 1; i <= 26 && i < mcpu.vocab; ++i) vocab_strs[i] = std::string(1, char('a' + i - 1));
+
+  w.kv_str("general.architecture", "qwen3moe");
+  w.kv_str("general.name", "Synthetic-Qwen3MoE");
+  w.kv_u32("general.alignment", 32u);
+  w.kv_u32("qwen3moe.block_count", mcpu.n_layers);
+  w.kv_u32("qwen3moe.embedding_length", mcpu.H);
+  w.kv_u32("qwen3moe.attention.head_count", mcpu.n_heads);
+  w.kv_u32("qwen3moe.attention.head_count_kv", mcpu.n_kv_heads);
+  w.kv_u32("qwen3moe.attention.key_length", mcpu.D);
+  w.kv_u32("qwen3moe.context_length", mcpu.max_seq);
+  w.kv_f32("qwen3moe.rope.freq_base", mcpu.freq_base);
+  w.kv_f32("qwen3moe.attention.layer_norm_rms_epsilon", mcpu.eps);
+  w.kv_u32("qwen3moe.expert_count", mcpu.n_experts);
+  w.kv_u32("qwen3moe.expert_used_count", mcpu.top_k);
+  w.kv_u32("qwen3moe.expert_feed_forward_length", mcpu.expert_I);
+  w.kv_bool("qwen3moe.norm_top_k_prob", true);
+  w.kv_str("tokenizer.ggml.model", "gpt2");
+  w.kv_str_array("tokenizer.ggml.tokens", vocab_strs);
+  w.kv_i32_array("tokenizer.ggml.token_type", tok_types);
+  w.kv_u32("tokenizer.ggml.eos_token_id", 0u);
+
+  uint64_t cur_off = 0;
+  for (auto& e : ments) {
+    cur_off = (cur_off + 31ULL) & ~31ULL;
+    e.rel_off = cur_off;
+    cur_off += e.data.size();
+    w.put_str(e.name);
+    w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
+    for (uint64_t d : e.dims) w.put<uint64_t>(d);
+    w.put<uint32_t>(static_cast<uint32_t>(e.type));
+    w.put<uint64_t>(e.rel_off);
+  }
+  w.align(32u);
+  const size_t data_base = w.buf.size();
+  for (const auto& e : ments) {
+    while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
+    w.put_bytes(e.data.data(), e.data.size());
+  }
+  std::ofstream ofs(path, std::ios::binary);
+  ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
+  return ofs.good();
+}
+
+// Reference decoder for synthetic fixtures. Read packed words with memcpy since
+// consecutive Q3_K blocks alternate between 0 and 2 modulo 4 byte offsets.
+void reference_block(mdock::GgmlType type, const uint8_t* p, float* dst) {
+  using T = mdock::GgmlType;
+  constexpr int levels[] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                            1, 13, 25, 38, 53, 69, 89, 113};
+  auto scale = [&](size_t offset) {
+    f16 h;
+    std::memcpy(&h, p + offset, sizeof(h));
+    return float(h);
+  };
+  if (type == T::Q4_1 || type == T::Q5_1) {
+    uint32_t high = 0;
+    if (type == T::Q5_1) std::memcpy(&high, p + 4, sizeof(high));
+    const auto* q = p + (type == T::Q5_1 ? 8 : 4);
+    for (int j = 0; j < 16; ++j) {
+      dst[j] = scale(0) * ((q[j] & 15) | (((high >> j) & 1) << 4)) + scale(2);
+      dst[j + 16] = scale(0) * ((q[j] >> 4) | ((high >> (j + 12)) & 16)) + scale(2);
+    }
+  } else if (type == T::IQ4_NL || type == T::IQ4_XS) {
+    const bool xs = type == T::IQ4_XS;
+    const auto* q = p + (xs ? 8 : 2);
+    for (int group = 0; group < (xs ? 8 : 1); ++group, q += 16) {
+      float d = scale(0);
+      if (xs) {
+        const int low = (p[4 + group / 2] >> (4 * (group % 2))) & 15;
+        const int high = (p[2 + group / 4] >> (2 * (group % 4))) & 3;
+        d *= low + 16 * high - 32;
+      }
+      for (int j = 0; j < 16; ++j) {
+        dst[32 * group + j] = d * levels[q[j] & 15];
+        dst[32 * group + j + 16] = d * levels[q[j] >> 4];
+      }
+    }
+  } else {
+    const bool q3 = type == T::Q3_K;
+    float d[16], m[16] = {};
+    if (q3) {
+      uint32_t words[3];
+      std::memcpy(words, p + 96, sizeof(words));
+      for (int g = 0; g < 4; ++g) {
+        const uint32_t lo = (words[g % 2] >> (4 * (g / 2))) & 0x0f0f0f0fu;
+        const uint32_t hi = (words[2] >> (2 * g)) & 0x03030303u;
+        for (int j = 0; j < 4; ++j)
+          d[g * 4 + j] = scale(108) * (int(((lo | (hi << 4)) >> (8 * j)) & 63) - 32);
+      }
+    } else {
+      for (int j = 0; j < 16; ++j) {
+        d[j] = scale(80) * (p[j] & 15);
+        m[j] = scale(82) * (p[j] >> 4);
+      }
+    }
+    const auto* q = p + (q3 ? 32 : 16);
+    for (int group = 0; group < 8; ++group) {
+      for (int j = 0; j < 32; ++j) {
+        const int i = group * 32 + j;
+        int v = (q[32 * (group / 4) + j] >> (2 * (group % 4))) & 3;
+        if (q3 && !(p[j] & (1 << group))) v -= 4;
+        dst[i] = d[i / 16] * v - m[i / 16];
+      }
+    }
+  }
+}
+
+bool test_quant_forward(mdock::GgmlType type, uint32_t seed) {
+  using T = mdock::GgmlType;
+  CpuTransformer cpu{};
+  cpu.vocab = 259;  // Last GEMV group has three valid rows.
+  cpu.n_layers = 1;
+  cpu.H = cpu.expert_I = 256;
+  cpu.D = 64;
+  cpu.n_heads = 4;
+  cpu.n_kv_heads = 2;
+  cpu.max_seq = 64;
+  cpu.n_experts = cpu.top_k = 2;  // Exercise both expert strides without top-k boundary ties.
+  cpu.norm_top_k_prob = true;
+  cpu.freq_base = 1000000.f;
+  cpu.eps = 1e-6f;
+  cpu.layers.resize(1);
+  auto& l = cpu.layers.front();
+  l.is_moe = l.has_shared_expert = true;
+  l.shared_I = 37;  // Partial second MMA tile, including an odd final row.
+  l.k_cache.resize(cpu.n_kv_heads * cpu.max_seq * cpu.D);
+  l.v_cache.resize(l.k_cache.size());
+  std::mt19937 rng(seed);
+  std::vector<TensorEntry> tensors;
+  auto packed = [&](const std::string& name, uint32_t rows, std::vector<float>& w,
+                    std::vector<std::vector<float>>* experts = nullptr) {
+    TensorEntry e{name, {cpu.H, rows}, type, {}};
+    if (experts) e.dims.push_back(cpu.n_experts);
+    const size_t count = cpu.H * rows * (experts ? cpu.n_experts : 1u);
+    const size_t stride = ggml_type_byte_size(type);
+    const size_t width = ggml_type_block_size(type);
+    if (!stride || !width || count % width) return false;
+    w.resize(count);
+    e.data.resize(count / width * stride);
+    for (auto& byte : e.data) byte = static_cast<uint8_t>(rng());
+    for (size_t off = 0; off < e.data.size(); off += stride) {
+      auto put = [&](size_t pos, f16 v) { std::memcpy(e.data.data() + off + pos, &v, sizeof(v)); };
+      const float gain = (rng() & 1u) ? 1.f : 0.75f;
+      switch (type) {
+        case T::Q4_1: put(0, gain / 256); put(2, -7.5f * gain / 256); break;
+        case T::Q5_1: put(0, gain / 512); put(2, -15.5f * gain / 512); break;
+        case T::Q2_K: put(80, gain / 1024); put(82, 1.5f * gain / 1024); break;
+        case T::Q3_K: put(108, gain / 2048); break;
+        case T::IQ4_NL: put(0, gain / 4096); break;
+        case T::IQ4_XS: put(0, gain / 65536); break;
+        default: return false;
+      }
+      reference_block(type, e.data.data() + off, w.data() + (off / stride) * width);
+    }
+    if (experts) {
+      const size_t size = rows * cpu.H;
+      for (uint32_t i = 0; i < cpu.n_experts; ++i)
+        experts->emplace_back(w.begin() + i * size, w.begin() + (i + 1) * size);
+    }
+    tensors.push_back(std::move(e));
+    return true;
+  };
+  auto norm = [&](const std::string& name, std::vector<float>& w) {
+    TensorEntry e{name, {cpu.H}, T::F32, {}};
+    make_f32_vec(cpu.H, rng(), 0.85f, 1.15f, e.data, w);
+    tensors.push_back(std::move(e));
+  };
+  std::vector<float> scratch;
+  if (!packed("token_embd.weight", cpu.vocab, cpu.tok_embd) ||
+      !packed("output.weight", cpu.vocab, cpu.lm_head) ||
+      !packed("blk.0.attn_q.weight", cpu.H, l.wq) ||
+      !packed("blk.0.attn_k.weight", cpu.n_kv_heads * cpu.D, l.wk) ||
+      !packed("blk.0.attn_v.weight", cpu.n_kv_heads * cpu.D, l.wv) ||
+      !packed("blk.0.attn_output.weight", cpu.H, l.wo) ||
+      !packed("blk.0.ffn_gate_exps.weight", cpu.expert_I, scratch, &l.w_gate_exps) ||
+      !packed("blk.0.ffn_up_exps.weight", cpu.expert_I, scratch, &l.w_up_exps) ||
+      !packed("blk.0.ffn_down_exps.weight", cpu.H, scratch, &l.w_down_exps) ||
+      !packed("blk.0.ffn_gate_shexp.weight", l.shared_I, l.w_gate_shexp) ||
+      !packed("blk.0.ffn_up_shexp.weight", l.shared_I, l.w_up_shexp)) return false;
+  norm("output_norm.weight", cpu.out_norm);
+  norm("blk.0.attn_norm.weight", l.attn_norm);
+  norm("blk.0.ffn_norm.weight", l.ffn_norm);
+  TensorEntry router{"blk.0.ffn_gate_inp.weight", {cpu.H, cpu.n_experts}, T::F32, {}};
+  make_f32_vec(cpu.H * cpu.n_experts, rng(), -0.05f, 0.05f, router.data, l.moe_router);
+  tensors.push_back(std::move(router));
+  TensorEntry down{"blk.0.ffn_down_shexp.weight", {l.shared_I, cpu.H}, T::F32, {}};
+  if (seed == 8232) {
+    down.type = T::F16;
+    make_f16_matrix(cpu.H, l.shared_I, rng(), -0.04f, 0.04f, down.data, l.w_down_shexp);
+  } else {
+    make_f32_vec(cpu.H * l.shared_I, rng(), -0.04f, 0.04f, down.data, l.w_down_shexp);
+  }
+  tensors.push_back(std::move(down));
+
+  char path[] = "/tmp/v09_s2_quant_XXXXXX.gguf";
+  const int fd = mkstemps(path, 5);
+  if (fd < 0) return false;
+  close(fd);
+  struct Cleanup { const char* path; ~Cleanup() { unlink(path); } } cleanup{path};
+  auto opts = test_load_options();
+  opts.memory_mode = "full";
+  std::string err;
+  if (type == T::Q4_1 && seed == 8231) {
+    // Keep all required tensors valid. Even an unused unsupported tensor must fail load.
+    for (bool bad_type : {true, false}) {
+      tensors.push_back({"extra.weight", bad_type ? std::vector<uint64_t>{256, 1}
+                                                  : std::vector<uint64_t>{16, 2},
+                         bad_type ? T::IQ2_XXS : T::Q4_1, std::vector<uint8_t>(bad_type ? 66 : 20)});
+      mdock::NativeLlmEngine invalid;
+      if (!write_moe_fixture(path, cpu, tensors) || invalid.load(path, opts, err) ||
+          err.find("extra.weight") == std::string::npos ||
+          err.find(bad_type ? "IQ2_XXS" : "Invalid tensor K") == std::string::npos) {
+        std::fprintf(stderr, "Unexpected invalid tensor load result: %s\n", err.c_str());
+        return false;
+      }
+      tensors.pop_back();
+      err.clear();
+    }
+  }
+  mdock::NativeLlmEngine engine;
+  if (!write_moe_fixture(path, cpu, tensors) || !engine.load(path, opts, err)) {
+    std::fprintf(stderr, "%s load failed: %s\n", ggml_type_name(type), err.c_str());
+    return false;
+  }
+  auto compare = [&](uint32_t batch, const std::vector<float>& ref, const std::vector<float>& gpu) {
+    if (ref.size() != gpu.size() || ref.empty()) return false;
+    double worst = 0, sum = 0, energy = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      double delta = double(ref[i]) - gpu[i];
+      if (!std::isfinite(delta)) return false;
+      worst = std::max(worst, std::abs(delta));
+      sum += delta * delta;
+      energy += double(ref[i]) * ref[i];
+    }
+    const double rel = std::sqrt(sum / energy);
+    std::printf("  %s B=%u max_abs=%.5g relative_L2=%.5g\n", ggml_type_name(type), batch, worst, rel);
+    return worst < (batch == 1 ? 0.005 : 0.01) && rel < 0.003;
+  };
+  std::vector<float> gpu, hidden;
+  const auto logits = cpu.forward(cpu.vocab - 1, 0);
+  if (!engine.forward_logits(cpu.vocab - 1, 0, gpu, err) || !compare(1, logits, gpu)) return false;
+  for (uint32_t batch : {2u, 35u}) {
+    std::string text;
+    for (uint32_t i = 0; i < batch; ++i) {
+      const uint32_t id = 1 + (i * 7 + batch) % 26;
+      text += char('a' + id - 1);
+      cpu.forward(id, i, &hidden);
+    }
+    int32_t tokens = 0;
+    if (!engine.embed(text, &gpu, &tokens, &err, false) || tokens != int32_t(batch) ||
+        !compare(batch, hidden, gpu)) {
+      std::fprintf(stderr, "%s B=%u tokens=%d: %s\n", ggml_type_name(type), batch, tokens, err.c_str());
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string real_model = argc > 1 ? argv[1] : "qwen4:35b-a3b-q4_K_M";
   bool all_ok = true;
+  using T = mdock::GgmlType;
+  const char* batch_env = std::getenv("MD_LLM_PREFILL_BATCH");
+  const bool had_batch = batch_env != nullptr;
+  const std::string saved_batch = batch_env ? batch_env : "";
+  setenv("MD_LLM_PREFILL_BATCH", "64", 1);
+  for (auto type : {T::Q4_1, T::Q5_1, T::Q2_K, T::Q3_K, T::IQ4_NL, T::IQ4_XS}) {
+    for (uint32_t seed : {8231u, 8232u, 8233u}) {
+      if (!test_quant_forward(type, seed)) {
+        std::fprintf(stderr, "[FAIL] %s parity seed=%u\n", ggml_type_name(type), seed);
+        all_ok = false;
+      }
+    }
+  }
+  if (had_batch) setenv("MD_LLM_PREFILL_BATCH", saved_batch.c_str(), 1);
+  else unsetenv("MD_LLM_PREFILL_BATCH");
+  if (real_model == "--quant-only") return all_ok ? 0 : 1;
 
   // =========================================================================
   // TEST 1: Real 248K BPE Tokenizer on Local qwen4:35b-a3b-q4_K_M GGUF!
@@ -748,7 +1047,7 @@ int main(int argc, char** argv) {
 
   for (bool repack : {false, true}) {
     mdock::NativeLlmEngine eng;
-    mdock::LlmLoadOptions opts;
+    auto opts = test_load_options();
     opts.max_seq_len = cpu.max_seq;
     opts.repack_q4k = repack;
     std::string err;
@@ -1244,61 +1543,10 @@ int main(int argc, char** argv) {
       }
     }
 
-    {
-      GgufWriter w;
-      w.put<uint32_t>(0x46554747u);
-      w.put<uint32_t>(3u);
-      w.put<uint64_t>(ments.size());
-      w.put<uint64_t>(19u);  // kv count
-
-      std::vector<std::string> vocab_strs(mcpu.vocab);
-      std::vector<int32_t> tok_types(mcpu.vocab, 1);
-      for (uint32_t i = 0; i < mcpu.vocab; ++i) vocab_strs[i] = "m" + std::to_string(i);
-      vocab_strs[0] = "<|endoftext|>"; tok_types[0] = 3;
-
-      w.kv_str("general.architecture", "qwen3moe");
-      w.kv_str("general.name", "Synthetic-Qwen3MoE-2L");
-      w.kv_u32("general.alignment", 32u);
-      w.kv_u32("qwen3moe.block_count", mcpu.n_layers);
-      w.kv_u32("qwen3moe.embedding_length", mcpu.H);
-      w.kv_u32("qwen3moe.attention.head_count", mcpu.n_heads);
-      w.kv_u32("qwen3moe.attention.head_count_kv", mcpu.n_kv_heads);
-      w.kv_u32("qwen3moe.attention.key_length", mcpu.D);
-      w.kv_u32("qwen3moe.context_length", mcpu.max_seq);
-      w.kv_f32("qwen3moe.rope.freq_base", mcpu.freq_base);
-      w.kv_f32("qwen3moe.attention.layer_norm_rms_epsilon", mcpu.eps);
-      w.kv_u32("qwen3moe.expert_count", mcpu.n_experts);
-      w.kv_u32("qwen3moe.expert_used_count", mcpu.top_k);
-      w.kv_u32("qwen3moe.expert_feed_forward_length", mcpu.expert_I);
-      w.kv_bool("qwen3moe.norm_top_k_prob", true);
-      w.kv_str("tokenizer.ggml.model", "gpt2");
-      w.kv_str_array("tokenizer.ggml.tokens", vocab_strs);
-      w.kv_i32_array("tokenizer.ggml.token_type", tok_types);
-      w.kv_u32("tokenizer.ggml.eos_token_id", 0u);
-
-      uint64_t cur_off = 0;
-      for (auto& e : ments) {
-        cur_off = (cur_off + 31ULL) & ~31ULL;
-        e.rel_off = cur_off;
-        cur_off += e.data.size();
-        w.put_str(e.name);
-        w.put<uint32_t>(static_cast<uint32_t>(e.dims.size()));
-        for (uint64_t d : e.dims) w.put<uint64_t>(d);
-        w.put<uint32_t>(static_cast<uint32_t>(e.type));
-        w.put<uint64_t>(e.rel_off);
-      }
-      w.align(32u);
-      const size_t data_base = w.buf.size();
-      for (const auto& e : ments) {
-        while (w.buf.size() < data_base + e.rel_off) w.buf.push_back(0);
-        w.put_bytes(e.data.data(), e.data.size());
-      }
-      std::ofstream ofs(moe3_gguf, std::ios::binary);
-      ofs.write(reinterpret_cast<const char*>(w.buf.data()), static_cast<std::streamsize>(w.buf.size()));
-    }
+    if (!write_moe_fixture(moe3_gguf, mcpu, ments)) return 1;
 
     mdock::NativeLlmEngine eng;
-    mdock::LlmLoadOptions opts;  // max_seq_len = 0 (auto hardware-aware, clamped to context_length=64!)
+    auto opts = test_load_options();  // max_seq_len = 0 (auto hardware-aware, clamped to context_length=64!)
     std::string err;
     if (!eng.load(moe3_gguf, opts, err)) {
       std::fprintf(stderr, "  [FAIL] qwen3moe load failed: %s\n", err.c_str());
@@ -1499,7 +1747,7 @@ int main(int argc, char** argv) {
     }
 
     mdock::NativeLlmEngine eng;
-    mdock::LlmLoadOptions opts;
+    auto opts = test_load_options();
     opts.max_seq_len = mcpu.max_seq;
     std::string err;
     if (!eng.load(moe2_gguf, opts, err)) {
@@ -1769,7 +2017,7 @@ int main(int argc, char** argv) {
     }
 
     mdock::NativeLlmEngine eng;
-    mdock::LlmLoadOptions opts;
+    auto opts = test_load_options();
     opts.max_seq_len = mcpu.max_seq;
     std::string err;
     if (!eng.load(edge2_gguf, opts, err)) {
@@ -1815,7 +2063,7 @@ int main(int argc, char** argv) {
     // 8A. Dense Qwen3 4-layer Batched Prefill B=32 vs B=1 parity on 36-token prompt
     {
       mdock::NativeLlmEngine eng;
-      mdock::LlmLoadOptions opts;
+      auto opts = test_load_options();
       opts.max_seq_len = cpu.max_seq;
       opts.repack_q4k = true;
       std::string err;
@@ -1986,7 +2234,7 @@ int main(int argc, char** argv) {
       const uint64_t tight_budget = dlay.dense_gpu_bytes + kv_bytes + 24ull * dlay.buckets[0].total_exp_bytes;
 
       mdock::NativeLlmEngine eng_full, eng_dyn;
-      mdock::LlmLoadOptions opt_full, opt_dyn;
+      auto opt_full = test_load_options(), opt_dyn = test_load_options();
       opt_full.max_seq_len = MS;
       opt_full.memory_mode = "full";
       opt_dyn.max_seq_len = MS;
@@ -2518,7 +2766,7 @@ int main(int argc, char** argv) {
       }
 
       mdock::NativeLlmEngine eng;
-      mdock::LlmLoadOptions opts;
+      auto opts = test_load_options();
       opts.max_seq_len = MS;
       std::string err;
       std::vector<float> vec_norm, vec_raw;
@@ -2600,7 +2848,7 @@ int main(int argc, char** argv) {
     auto run = [&](mdock::FlashKvMode mode, mdock::FlashKvQuant quant,
                    Distributions& out) -> bool {
       mdock::NativeLlmEngine eng;
-      mdock::LlmLoadOptions opts;
+      auto opts = test_load_options();
       opts.max_seq_len = context;
       opts.kv_config.mode = mode;
       opts.kv_config.quant = quant;

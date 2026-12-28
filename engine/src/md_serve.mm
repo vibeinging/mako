@@ -40,6 +40,9 @@
 #include <utility>
 #include <vector>
 
+// The frozen md_expert.h references ExpertProfile before its definition.
+namespace mdock { class ExpertProfile; }
+
 #ifndef MD_SERVE_MOCK_ONLY
 #include "md_embed.h"
 #endif
@@ -1565,6 +1568,17 @@ bool read_http_request(int fd, HttpRequest& req, const std::atomic<bool>& stop_f
   return "none";
 }
 
+// Publish the phase and both counters together, including the reset to zero
+// when Soft-MoE switches from transcoding to binding.
+auto load_stage_callback(EngineStatus& st, std::mutex& mu) {
+  return [&st, &mu](const char* phase, uint32_t done, uint32_t total) {
+    std::lock_guard<std::mutex> lock(mu);
+    st.load_subphase = phase ? phase : "";
+    st.load_done_layers = done;
+    st.load_total_layers = total;
+  };
+}
+
 json::Value status_to_json(const EngineStatus& st) {
   json::Value ls = json::Value::object();
   ls.set("prompt_tokens", json::Value::integer(st.last_stats.prompt_tokens));
@@ -1613,6 +1627,22 @@ json::Value status_to_json(const EngineStatus& st) {
   root.set("memory_budget_bytes", Value::integer(st.memory_budget_bytes));
   root.set("enable_expert_profile", Value::boolean(st.enable_expert_profile));
   root.set("idle_unload_sec", Value::integer(st.idle_unload_sec));
+  root.set("soft_moe_policy", Value::string(st.soft_moe_policy));
+  const auto& sm = st.soft_moe;
+  Value soft = Value::object();
+  soft.set("active", Value::boolean(sm.active));
+  soft.set("policy", Value::string(sm.policy));
+  soft.set("total_experts", Value::integer(sm.total_experts));
+  soft.set("hot_native_experts", Value::integer(sm.hot_native_experts));
+  soft.set("cold_q2_experts", Value::integer(sm.cold_q2_experts));
+  soft.set("hot_native_bytes", Value::integer(sm.hot_native_bytes));
+  soft.set("cold_q2_bytes", Value::integer(sm.cold_q2_bytes));
+  soft.set("orig_routed_bytes", Value::integer(sm.orig_routed_bytes));
+  soft.set("q2cache_hit", Value::boolean(sm.q2cache_hit));
+  soft.set("transcode_ms", Value::number(sm.transcode_ms));
+  soft.set("total_qerr_frob2", Value::number(sm.total_qerr_frob2));
+  soft.set("retained_qerr_fraction", Value::number(sm.retained_qerr_fraction));
+  root.set("soft_moe", std::move(soft));
   const auto& kv = st.flash_kv;
   json::Value flash = json::Value::object();
   flash.set("active", json::Value::boolean(kv.active));
@@ -1926,13 +1956,31 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
         turn.content = c->s;
       } else if (c->is_array()) {
         for (const auto& part : c->arr) {
-          if (!part.is_object()) continue;
-          const auto* pt = part.get("type");
-          const auto* tx = part.get("text");
-          if (tx && tx->is_string() &&
-              (!pt || (pt->is_string() && (pt->s == "text" || pt->s == "input_text")))) {
-            turn.content.append(tx->s);
+          if (!part.is_object()) {
+            err = "each content part must be an object";
+            return false;
           }
+          const auto* pt = part.get("type");
+          for (const char* media : {"image_url", "input_image", "image", "input_audio", "audio_url", "video_url"}) {
+            if (part.get(media) || (pt && pt->is_string() && pt->s == media)) {
+              err = "image/audio content blocks are not supported by text-only models without an active vision projector";
+              return false;
+            }
+          }
+          if (pt && !pt->is_string()) {
+            err = "message content part type must be a string";
+            return false;
+          }
+          if (pt && pt->s != "text" && pt->s != "input_text") {
+            err = "unsupported message content part type: " + pt->s;
+            return false;
+          }
+          const auto* tx = part.get("text");
+          if (!tx || !tx->is_string()) {
+            err = "message content part text must be a string";
+            return false;
+          }
+          turn.content.append(tx->s);
         }
       } else if (!c->is_null()) {
         err = "message content must be a string, array of parts, or null";
@@ -2224,6 +2272,14 @@ bool parse_embed_request(const json::Value& body, EmbedRequest& req, std::string
 
 }  // namespace
 
+#ifdef MD_SERVE_MOCK_ONLY
+json::Value test_load_stage_snapshot(EngineStatus& st, const char* phase, uint32_t done, uint32_t total) {
+  std::mutex mu;
+  load_stage_callback(st, mu)(phase, done, total);
+  return status_to_json(st);
+}
+#endif
+
 // ============================================================================
 // 6. ServeServer::Impl — Residency, Page Warmer, Memory Governor, HTTP Server
 // ============================================================================
@@ -2240,6 +2296,11 @@ struct ServeServer::Impl {
     }
     FlashKvMode mode;
     FlashKvQuant quant;
+    SoftMoePolicy policy;
+    if (const char* v = std::getenv("MAKO_SOFT_MOE_POLICY"); v && parse_soft_moe_policy(v, policy))
+      config.soft_moe_policy = soft_moe_policy_name(policy);
+    else if (parse_soft_moe_policy(config.soft_moe_policy, policy))
+      config.soft_moe_policy = soft_moe_policy_name(policy);
     if (const char* v = std::getenv("MAKO_KV_MODE"); v && parse_flash_kv_mode(v, mode))
       config.kv_mode = flash_kv_mode_name(mode);
     if (const char* v = std::getenv("MAKO_KV_QUANT"); v && parse_flash_kv_quant(v, quant))
@@ -2316,6 +2377,7 @@ struct ServeServer::Impl {
     status.kv_refresh_interval = config.kv_refresh_interval;
     status.persist_prefix_disk = config.persist_prefix_disk;
     status.memory_mode = config.memory_mode;
+    status.soft_moe_policy = config.soft_moe_policy;
     status.memory_budget_bytes = config.memory_budget_bytes;
     status.enable_expert_profile = config.enable_expert_profile;
     status.idle_unload_sec = config.idle_unload_sec;
@@ -2326,6 +2388,7 @@ struct ServeServer::Impl {
   void refresh_expert_status() {
     if (qwen4) {
       const auto cache = qwen4->expert_cache_stats();
+      const auto soft = qwen4->soft_moe_stats();
       const auto flash = qwen4->flash_kv_stats();
       const auto slim = qwen4->slim_readiness();
       const auto& st = qwen4->stats();
@@ -2333,6 +2396,7 @@ struct ServeServer::Impl {
       status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes;
       status.expert_cache = cache;
       status.flash_kv = flash;
+      status.soft_moe = soft;
       status.slim = slim;
       status.model_fingerprint = st.model_fingerprint;
     } else if (llm) {
@@ -2823,6 +2887,7 @@ struct ServeServer::Impl {
     status.cpu_mmap_bytes = 0;
     status.state_kv_bytes = 0;
     status.expert_cache = {};
+    status.soft_moe = {};
     status.flash_kv = {};
     status.slim = {};
     status.model_fingerprint = 0;
@@ -2932,12 +2997,7 @@ struct ServeServer::Impl {
       status.warm_bps = bps;
       status.external_volume = ext;
     };
-    auto on_load_stage = [this](const char* subphase, uint32_t done_layers, uint32_t total_layers) {
-      std::lock_guard<std::mutex> lk(status_mu);
-      status.load_subphase = subphase ? subphase : "";
-      status.load_done_layers = done_layers;
-      status.load_total_layers = total_layers;
-    };
+    auto on_load_stage = load_stage_callback(status, status_mu);
 
     const uint32_t seq_len = (max_seq_len > 0) ? max_seq_len : config.default_max_seq_len;
 
@@ -2956,6 +3016,11 @@ struct ServeServer::Impl {
       Qwen4LoadOptions opts;
       opts.kv_config = kv;
       opts.memory_mode = parse_expert_memory_mode(config.memory_mode);
+      if (!parse_soft_moe_policy(config.soft_moe_policy, opts.soft_moe_policy)) {
+        out_http_status = 400;
+        err = "invalid soft_moe_policy";
+        return false;
+      }
       opts.memory_budget_bytes = config.memory_budget_bytes;
       opts.enable_expert_profile = config.enable_expert_profile;
       opts.max_seq_len = seq_len;
@@ -3005,6 +3070,7 @@ struct ServeServer::Impl {
       }
       const auto& st = eng->stats();
       const auto flash = eng->flash_kv_stats();
+      const auto soft = eng->soft_moe_stats();
       qwen4 = std::move(eng);
       active_model = model;
       active_arch = arch;
@@ -3026,6 +3092,7 @@ struct ServeServer::Impl {
         status.draft_accept_rate = 0.0;
         status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + st.expert_cache.capacity_bytes;
         status.expert_cache = st.expert_cache;
+        status.soft_moe = soft;
         status.flash_kv = flash;
         status.slim = st.slim_readiness;
         status.model_fingerprint = st.model_fingerprint;
@@ -3036,7 +3103,7 @@ struct ServeServer::Impl {
       // the 13.11 GiB CPU PLE table when Mach VM headroom comfortably fits the full model.
       start_warmer(blob_path, qwen4->mapped_base(), qwen4->mapped_size(),
                    st.cpu_ple_file_offset, st.cpu_ple_mmap_bytes,
-                   st.expert_cache.active, st.non_dynamic_warm_ranges);
+                   st.expert_cache.active || soft.active, st.non_dynamic_warm_ranges);
       touch_activity();
       return true;
     }
@@ -3620,6 +3687,8 @@ struct ServeServer::Impl {
     }
     const auto* mv = parsed.get("model");
     const auto* mode = parsed.get("memory_mode");
+    const auto* policy = parsed.get("soft_moe_policy");
+    SoftMoePolicy parsed_policy = SoftMoePolicy::HYBRID;
     const auto* budget = parsed.get("memory_budget_bytes");
     const auto* profile = parsed.get("enable_expert_profile");
     const auto* reload = parsed.get("reload_if_loaded");
@@ -3635,7 +3704,8 @@ struct ServeServer::Impl {
       send_error_response(fd, 400, "missing required string field: model", "invalid_request_error");
       return;
     }
-    if ((mode && (!mode->is_string() || (mode->s != "auto" && mode->s != "full" && mode->s != "budget"))) ||
+    if ((mode && (!mode->is_string() || mode->s != expert_memory_mode_name(parse_expert_memory_mode(mode->s)))) ||
+        (policy && (!policy->is_string() || !parse_soft_moe_policy(policy->s, parsed_policy))) ||
         (kv_mode && (!kv_mode->is_string() || !parse_flash_kv_mode(kv_mode->s, parsed_mode))) ||
         (kv_quant && (!kv_quant->is_string() || !parse_flash_kv_quant(kv_quant->s, parsed_quant))) ||
         (interval && (!interval->is_int() || interval->i < 1 || interval->i > 128)) ||
@@ -3667,6 +3737,7 @@ struct ServeServer::Impl {
     if (interval) config.kv_refresh_interval = static_cast<uint32_t>(interval->i);
     if (persist) config.persist_prefix_disk = persist->b;
     if (mode) config.memory_mode = mode->s;
+    if (policy) config.soft_moe_policy = soft_moe_policy_name(parsed_policy);
     if (budget) config.memory_budget_bytes = budget->i;
     if (profile) config.enable_expert_profile = profile->b;
     if (idle_sec) config.idle_unload_sec = static_cast<uint32_t>(idle_sec->i);
@@ -3689,6 +3760,7 @@ struct ServeServer::Impl {
         config.kv_refresh_interval = status.kv_refresh_interval;
         config.persist_prefix_disk = status.persist_prefix_disk;
         config.memory_mode = status.memory_mode;
+        config.soft_moe_policy = status.soft_moe_policy;
         config.memory_budget_bytes = status.memory_budget_bytes;
         config.enable_expert_profile = status.enable_expert_profile;
         config.idle_unload_sec = status.idle_unload_sec;

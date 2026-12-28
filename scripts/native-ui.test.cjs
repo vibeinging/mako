@@ -347,6 +347,7 @@ test('chat.js formatNativeStats renders compact DFlash2 telemetry and stays unob
     {
       model: 'qwen4:35b-a3b-uncensored',
       gpuLabel: '22.8 GiB',
+      softMoe: { active: false, policy: '', hotNativeExperts: 0, totalExperts: 0, badge: '' },
       expertCache: { dynamic: false, hitRateLabel: '—', memoryMode: 'auto', memoryBudgetBytes: 0 },
       slim: {
         ready: false, observedTokens: 0, currentGpuLabel: '—', estGpuLabel: '—',
@@ -616,4 +617,101 @@ test('KV selector posts a partial policy once while a model reload is pending', 
   await pending;
   assert.match(controls.sidebarCardHtml(), /value="flash_kv:q8_0" selected/);
   assert.doesNotMatch(controls.sidebarCardHtml(), /data-native-kv[^>]*disabled/);
+});
+
+function nativeTestControls(api) {
+  const listeners = {};
+  const context = {
+    window: {}, document: { addEventListener(name, fn) { listeners[name] = fn; } },
+    setTimeout: () => 1, clearTimeout() {}, toast() {}, api,
+  };
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(require.resolve('../ui/app/native.js'), 'utf8'), context);
+  return { controls: context.window.MakoNative, change: listeners.change };
+}
+
+test('Soft-MoE presets and custom budgets round-trip through the memory selector and autopilot', async () => {
+  const requests = [];
+  const { controls, change } = nativeTestControls(async (path, method, body) => {
+    requests.push([path, method, { ...body }]);
+    return body;
+  });
+  for (const gib of [16, 12, 13.5, 0]) {
+    const value = gib ? `soft_moe:${gib}` : 'soft_moe';
+    const expected = { memory_mode: 'soft_moe', memory_budget_bytes: gib * 1024 ** 3, reload_if_loaded: true };
+    assert.deepEqual(nativeUI.memorySettings(value), expected);
+    controls.accept({ running: true, status: expected });
+    const html = controls.memoryControlsHtml();
+    assert.ok(html.includes(`value="${value}" selected`));
+    assert.match(html, /软分层 16 GiB（零读盘）/);
+    assert.match(html, /软分层 12 GiB（极限 2-bit）/);
+    const el = { value, hasAttribute: () => false };
+    await change({ target: { closest: () => el } });
+    assert.deepEqual(requests.pop(), ['native/autopilot', 'POST', expected]);
+  }
+});
+
+test('Soft-MoE and Flash-KV badges coexist only when active', () => {
+  const GiB = 1024 ** 3;
+  const status = {
+    loaded_model: 'local', soft_moe_policy: 'hybrid',
+    soft_moe: { active: true, hot_native_bytes: 5 * GiB, cold_q2_bytes: 7 * GiB, hot_native_experts: 8, total_experts: 40 },
+    flash_kv: { active: true, gpu_kv_bytes: GiB, nvme_kv_bytes: 0 },
+  };
+  const badge = 'Soft-MoE · 热原生 5.0 GiB / 冷 Q2 7.0 GiB · 0 读盘';
+  assert.equal(nativeUI.softMoeBadge(), '');
+  assert.equal(nativeUI.softMoeBadge(status), badge);
+  const data = { running: true, status };
+  assert.deepEqual(nativeUI.residencySummary(data).softMoe, {
+    active: true, policy: 'hybrid', hotNativeExperts: 8, totalExperts: 40, badge,
+  });
+  const { controls } = nativeTestControls();
+  controls.accept(data);
+  assert.ok(controls.sidebarCardHtml().includes(badge));
+  assert.match(controls.memoryControlsHtml(true), /Flash-KV/);
+  status.soft_moe.hot_native_bytes = 0;
+  assert.match(nativeUI.softMoeBadge(status), /热原生 0 B/);
+  status.soft_moe.active = false;
+  assert.equal(nativeUI.softMoeBadge(status), '');
+  assert.doesNotMatch(controls.memoryControlsHtml(), /Soft-MoE/);
+});
+
+test('Soft-MoE loading uses layer progress even after byte warmup and while reloading', () => {
+  const { controls } = nativeTestControls();
+  for (const [subphase, title, short] of [
+    ['soft_moe_transcode', '首次构建 2-bit 冷专家缓存', '构建 2-bit 冷专家缓存'],
+    ['soft_moe_bind', '正在装载软分层双池权重', '装载软分层双池权重'],
+  ]) {
+    for (const [done, total, bounded] of [[0, 0, 0], [-1, 40, 0], [10, 40, 10], [42, 40, 40]]) {
+      const data = { running: true, status: {
+        loading_model: 'local', loaded_model: 'old', load_subphase: subphase,
+        load_done_layers: done, load_total_layers: total,
+        warm_total_bytes: 100, warm_done_bytes: 100, external_volume: true, warm_bps: 10,
+      } };
+      controls.accept(data);
+      const info = nativeUI.loadingSummary(data);
+      assert.equal(info.subphase, subphase);
+      assert.equal(info.doneLayers, bounded);
+      assert.equal(info.totalLayers, total);
+      assert.equal(info.slowUsb, false);
+      const ratio = total ? bounded / total : 0;
+      assert.equal(info.progress, ratio);
+      const html = controls.sidebarCardHtml();
+      assert.ok(html.includes(short));
+      assert.ok(controls.chatPillHtml().includes(short));
+      assert.doesNotMatch(html, /预热|MiB\/s/);
+      if (total) {
+        assert.ok(html.includes(`${bounded} / ${total} 层`));
+        assert.ok(html.includes(`value="${ratio.toFixed(3)}"`));
+      } else {
+        assert.doesNotMatch(html, /<progress[^>]*value=|NaN|0 \/ 0/);
+      }
+      const meta = { subphase, doneLayers: done, totalLayers: total, doneBytes: 100, totalBytes: 100 };
+      const layers = total ? ` (${bounded}/${total} 层)` : '';
+      assert.equal(formatWaitingStage('loading', 0, 2000, meta), `${title}${layers} · 2s…`);
+      const card = describeWaitingStage('loading', 0, 2000, meta);
+      assert.equal(card.title, title);
+      assert.equal(card.detail, total ? `${bounded}/${total} 层` : '');
+      assert.deepEqual(card.progress, { mode: total ? 'determinate' : 'indeterminate', percent: ratio * 100 });
+    }
+  }
 });

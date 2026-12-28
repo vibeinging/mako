@@ -269,6 +269,16 @@ inline float dot_q8_0_4(device const block_q8_0_raw* blk, uint32_t e_sub, float4
     return float(blk->d) * dot(qv, xv);
 }
 
+// GGML byte layouts. In particular consecutive Q3_K blocks are only 2-byte aligned.
+struct block_q4_1_raw { half d, m; uchar qs[16]; };
+struct block_q5_1_raw { half d, m; uchar qh[4], qs[16]; };
+struct block_q2_K_raw { uchar scales[16], qs[64]; half d, dmin; };
+struct block_q3_K_raw { uchar hmask[32], qs[64], scales[12]; half d; };
+struct block_iq4_nl_raw { half d; uchar qs[16]; };
+struct block_iq4_xs_raw { half d; ushort scales_h; uchar scales_l[4], qs[128]; };
+static_assert(sizeof(block_q3_K_raw) == 110 && sizeof(block_q2_K_raw) == 84, "GGML K blocks");
+constant short kvalues_iq4nl[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
 inline float q4e_embed_elem(device const uint8_t* raw, uint32_t emb_fmt,
                             uint32_t token_id, uint32_t hidden, uint32_t d) {
     if (emb_fmt == 0u) { // Q4_K
@@ -342,11 +352,48 @@ inline float q4e_embed_elem(device const uint8_t* raw, uint32_t emb_fmt,
     if (emb_fmt == 5u) { // BF16
         return q4e_bf16_to_f32(((device const uint16_t*)raw)[uint64_t(token_id) * hidden + d]);
     }
-    return ((device const float*)raw)[uint64_t(token_id) * hidden + d];
+    const ulong index = ulong(token_id) * hidden + d;
+    if (emb_fmt == 6u) return ((device const float*)raw)[index];
+    const uint l = d & 31u, j = l & 15u, shift = (l >> 4) * 4u;
+    if (emb_fmt >= 7 && emb_fmt <= 10) {
+        const bool five = emb_fmt == 8 || emb_fmt == 10;
+        const bool affine = emb_fmt >= 9;
+        device const uchar* b = raw + (index >> 5) * (18u + 2u * affine + 4u * five);
+        device const half* h = (device const half*)b;
+        device const uchar* bits = b + (affine ? 4u : 2u);
+        int q = (bits[(five ? 4u : 0u) + j] >> shift) & 15;
+        if (five) q |= ((bits[l >> 3] >> (l & 7)) & 1) << 4;
+        return affine ? float(h[0]) * q + float(h[1]) : float(h[0]) * (q - (five ? 16 : 8));
+    }
+    const uint g = (d >> 5) & 7u, i = (d >> 4) & 15u;
+    const uint qi = (g & 4u) * 8u + l, qs = (g & 3u) * 2u;
+    if (emb_fmt == 11) {
+        device const auto& b = ((device const block_q2_K_raw*)raw)[index >> 8];
+        const uint sc = b.scales[i];
+        return float(b.d) * (sc & 15u) * ((b.qs[qi] >> qs) & 3u) - float(b.dmin) * (sc >> 4);
+    }
+    if (emb_fmt == 12) {
+        device const auto& b = ((device const block_q3_K_raw*)raw)[index >> 8];
+        const int lo = (b.scales[i & 7] >> (4 * (i >> 3))) & 15;
+        const int hi = (b.scales[8 + (i & 3)] >> (2 * (i >> 2))) & 3;
+        const int q = int((b.qs[qi] >> qs) & 3) - ((b.hmask[l] & (1u << g)) ? 0 : 4);
+        return float(b.d) * ((lo | (hi << 4)) - 32) * q;
+    }
+    if (emb_fmt == 13) {
+        device const auto& b = ((device const block_iq4_nl_raw*)raw)[index >> 5];
+        return float(b.d) * kvalues_iq4nl[(b.qs[j] >> shift) & 15];
+    }
+    if (emb_fmt == 14) {
+        device const auto& b = ((device const block_iq4_xs_raw*)raw)[index >> 8];
+        const int lo = (b.scales_l[g >> 1] >> (4 * (g & 1))) & 15;
+        const int hi = (b.scales_h >> (2 * g)) & 3;
+        return float(b.d) * ((lo | (hi << 4)) - 32) * kvalues_iq4nl[(b.qs[g * 16 + j] >> shift) & 15];
+    }
+    return NAN; // Unknown formats are rejected before binding.
 }
 
 // ----------------------------------------------------------------------------
-// 1. TOKEN EMBEDDING + 4-STREAM HC INIT (supports Q4_K/Q5_K/Q6_K/Q8_0/F16/BF16/F32 -> res_hc[4, 2048] FP32)
+// 1. TOKEN EMBEDDING + 4-STREAM HC INIT (ExpertQuantType -> res_hc[4, 2048] FP32)
 //    Keeping res_hc in FP32 (only 32 KB!) guarantees zero precision drift across 40 layers!
 // ----------------------------------------------------------------------------
 kernel void q4e_embed_hc_init_q4k(
@@ -1543,7 +1590,7 @@ kernel void q4e_moe_gate_up_q8_0(
     }
 }
 
-// Shared-expert slot 8 epilogue helper (supports any shexp_fmt: 0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0)
+// Shared-expert slot 8 epilogue. Use the common decoder for extended formats.
 inline void moe_down_add_shexp_m1(
     device const uint8_t* down_sh,
     uint32_t shexp_fmt,
@@ -1601,7 +1648,7 @@ inline void moe_down_add_shexp_m1(
             a2 += dot_q6k_blk(dbase + uint64_t(r0 + 2u) * 2u + bi, lane, is, x0, x1, x2, x3, x4, x5, x6, x7);
             a3 += dot_q6k_blk(dbase + uint64_t(r0 + 3u) * 2u + bi, lane, is, x0, x1, x2, x3, x4, x5, x6, x7);
         }
-    } else { // Q8_0
+    } else if (shexp_fmt == 3u) { // Q8_0
         device const block_q8_0_raw* dbase = (device const block_q8_0_raw*)down_sh;
         const uint32_t b_sub = lane >> 3;
         const uint32_t e_sub = (lane & 7u) << 2;
@@ -1613,6 +1660,13 @@ inline void moe_down_add_shexp_m1(
             a1 += dot_q8_0_4(dbase + uint64_t(r0 + 1u) * 16u + bidx, e_sub, xv);
             a2 += dot_q8_0_4(dbase + uint64_t(r0 + 2u) * 16u + bidx, e_sub, xv);
             a3 += dot_q8_0_4(dbase + uint64_t(r0 + 3u) * 16u + bidx, e_sub, xv);
+        }
+    } else {
+        for (uint k = lane; k < 512; k += 32) {
+            a0 += q4e_embed_elem(down_sh, shexp_fmt, r0, 512, k) * x[k];
+            a1 += q4e_embed_elem(down_sh, shexp_fmt, r0+1, 512, k) * x[k];
+            a2 += q4e_embed_elem(down_sh, shexp_fmt, r0+2, 512, k) * x[k];
+            a3 += q4e_embed_elem(down_sh, shexp_fmt, r0+3, 512, k) * x[k];
         }
     }
     tot0 = fma(w_scale, a0, tot0);
@@ -2679,7 +2733,7 @@ kernel void q4e_gdn_step_norm_db(
 struct Q4eGemmParams {
     uint32_t N;
     uint32_t K;
-    uint32_t B;     // 1 <= B <= 8
+    uint32_t B;     // scalar kernels process up to 8 rows per call
     float    scale;
     uint32_t flags; // bit 0: SiLU on n < 256; bit 1: x_stride = 260 instead of K
 };
@@ -2740,9 +2794,29 @@ kernel void q4e_gemm_q4_32_mb(
     }
 }
 
-// 10A-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Full-FP32 Q4_32 GEMM (K % 32 == 0)
+// 10A-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Q4_32 GEMM (K % 32 == 0)
 //          Grid: ((N + 63) / 64, (B + 31) / 32, 1), TG: (128, 1, 1) -> 13.8 KB smem, zero bank conflicts!
-kernel void q4e_gemm_q4_32_mma_mb(
+// The final K iteration ends with a threadgroup barrier. Reuse the operand
+// storage for the float epilogue instead of allocating a second output tile.
+template<typename T, uint W, uint X>
+union Q4eTileStorage {
+    struct { T weights[W], activations[X]; } input;
+    float output[W];
+};
+
+// Only the operand tiles change precision. Epilogue storage and accumulators
+// remain float, including when multiple SIMD groups write into the same tile.
+template<typename T, bool RoundX>
+inline T q4e_activation(float x) {
+    return RoundX ? T(float(half(x))) : T(x);
+}
+#define Q4E_PRECISIONS(NAME, ...) \
+    template [[host_name(#NAME "_mb")]] kernel void NAME<float, false>(__VA_ARGS__); \
+    template [[host_name(#NAME "_fp16act_mb")]] kernel void NAME<float, true>(__VA_ARGS__); \
+    template [[host_name(#NAME "_fp16smem_mb")]] kernel void NAME<half, true>(__VA_ARGS__);
+
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q4_32_mma(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
@@ -2768,8 +2842,10 @@ kernel void q4e_gemm_q4_32_mma_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[64 * WS]; // 9.2 KB (reused for epilogue)
-    threadgroup float x_smem[32 * XS]; // 4.6 KB
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1; // 0..1 (32 rows each)
     const uint32_t c_sg = sg_id & 1u; // 0..1 (16 cols each)
@@ -2789,7 +2865,7 @@ kernel void q4e_gemm_q4_32_mma_mb(
 
     device const uint32_t* q_row = qs + uint64_t(global_r) * k_words;
     device const half2*    p_row = pr + uint64_t(global_r) * k_groups;
-    threadgroup float*     w_dst = w_smem + u_row * WS + u_half;
+    threadgroup T*     w_dst = w_smem + u_row * WS + u_half;
 
     for (uint32_t g = 0u; g < k_groups; ++g) {
         const uint32_t k0 = g << 5;
@@ -2800,21 +2876,21 @@ kernel void q4e_gemm_q4_32_mma_mb(
             const half2    s  = p_row[g];
             const float fs = float(s.x);
             const float fb = float(s.y);
-            *(threadgroup float4*)(w_dst + 0u)  = fma(float4(float(w0 & 0xFu), float((w0 >> 4) & 0xFu), float((w0 >> 8) & 0xFu), float((w0 >> 12) & 0xFu)), fs, fb);
-            *(threadgroup float4*)(w_dst + 4u)  = fma(float4(float((w0 >> 16) & 0xFu), float((w0 >> 20) & 0xFu), float((w0 >> 24) & 0xFu), float((w0 >> 28) & 0xFu)), fs, fb);
-            *(threadgroup float4*)(w_dst + 8u)  = fma(float4(float(w1 & 0xFu), float((w1 >> 4) & 0xFu), float((w1 >> 8) & 0xFu), float((w1 >> 12) & 0xFu)), fs, fb);
-            *(threadgroup float4*)(w_dst + 12u) = fma(float4(float((w1 >> 16) & 0xFu), float((w1 >> 20) & 0xFu), float((w1 >> 24) & 0xFu), float((w1 >> 28) & 0xFu)), fs, fb);
+            *(threadgroup vec<T,4>*)(w_dst + 0u)  = vec<T,4>(fma(float4(float(w0 & 0xFu), float((w0 >> 4) & 0xFu), float((w0 >> 8) & 0xFu), float((w0 >> 12) & 0xFu)), fs, fb));
+            *(threadgroup vec<T,4>*)(w_dst + 4u)  = vec<T,4>(fma(float4(float((w0 >> 16) & 0xFu), float((w0 >> 20) & 0xFu), float((w0 >> 24) & 0xFu), float((w0 >> 28) & 0xFu)), fs, fb));
+            *(threadgroup vec<T,4>*)(w_dst + 8u)  = vec<T,4>(fma(float4(float(w1 & 0xFu), float((w1 >> 4) & 0xFu), float((w1 >> 8) & 0xFu), float((w1 >> 12) & 0xFu)), fs, fb));
+            *(threadgroup vec<T,4>*)(w_dst + 12u) = vec<T,4>(fma(float4(float((w1 >> 16) & 0xFu), float((w1 >> 20) & 0xFu), float((w1 >> 24) & 0xFu), float((w1 >> 28) & 0xFu)), fs, fb));
         } else {
-            *(threadgroup float4*)(w_dst + 0u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 4u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 8u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 12u) = float4(0.0f);
+            *(threadgroup vec<T,4>*)(w_dst + 0u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 4u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 8u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 12u) = vec<T,4>(float4(0.0f));
         }
 
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t lb = idx & 31u;
             const uint32_t lk = idx >> 5;
-            x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+            x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2822,12 +2898,12 @@ kernel void q4e_gemm_q4_32_mma_mb(
             const bool do_c1 = (c_sg * 16u + 8u) < B;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, x1;
+                simdgroup_matrix<T, 8, 8> x0, x1;
                 simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                 if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    simdgroup_float8x8 wf;
+                    simdgroup_matrix<T, 8, 8> wf;
                     simdgroup_load(wf, &w_smem[(r_sg * 32u + r * 8u) * WS + ks], WS);
                     simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                     if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -2842,8 +2918,8 @@ kernel void q4e_gemm_q4_32_mma_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint32_t rr = r_sg * 32u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2854,14 +2930,16 @@ kernel void q4e_gemm_q4_32_mma_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q4_32_mma, device const ExpertTrapState*, device const uint32_t*, device const half2*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
-// 10A-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Full-FP32 Q4_32 GEMM for Small-N (N < 2048, K % 32 == 0)
-kernel void q4e_gemm_q4_32_mma32_mb(
+// 10A-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Q4_32 GEMM for Small-N (N < 2048, K % 32 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q4_32_mma32(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const uint32_t* qs [[buffer(0)]],
     device const half2*    pr [[buffer(1)]],
@@ -2887,8 +2965,10 @@ kernel void q4e_gemm_q4_32_mma32_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[32 * WS]; // 4.6 KB
-    threadgroup float x_smem[32 * XS]; // 4.6 KB
+    threadgroup Q4eTileStorage<T, 32 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1; // 0..1 (16 rows each)
     const uint32_t c_sg = sg_id & 1u; // 0..1 (16 cols each)
@@ -2907,7 +2987,7 @@ kernel void q4e_gemm_q4_32_mma32_mb(
 
     device const uint32_t* q_row = qs + uint64_t(global_r) * k_words;
     device const half2*    p_row = pr + uint64_t(global_r) * k_groups;
-    threadgroup float*     w_dst = w_smem + u_row * WS + u_col;
+    threadgroup T*     w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t g = 0u; g < k_groups; ++g) {
         const uint32_t k0 = g << 5;
@@ -2916,17 +2996,17 @@ kernel void q4e_gemm_q4_32_mma32_mb(
             const half2    s = p_row[g];
             const float fs = float(s.x);
             const float fb = float(s.y);
-            *(threadgroup float4*)(w_dst + 0u) = fma(float4(float(w & 0xFu), float((w >> 4) & 0xFu), float((w >> 8) & 0xFu), float((w >> 12) & 0xFu)), fs, fb);
-            *(threadgroup float4*)(w_dst + 4u) = fma(float4(float((w >> 16) & 0xFu), float((w >> 20) & 0xFu), float((w >> 24) & 0xFu), float((w >> 28) & 0xFu)), fs, fb);
+            *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(fma(float4(float(w & 0xFu), float((w >> 4) & 0xFu), float((w >> 8) & 0xFu), float((w >> 12) & 0xFu)), fs, fb));
+            *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(fma(float4(float((w >> 16) & 0xFu), float((w >> 20) & 0xFu), float((w >> 24) & 0xFu), float((w >> 28) & 0xFu)), fs, fb));
         } else {
-            *(threadgroup float4*)(w_dst + 0u) = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 4u) = float4(0.0f);
+            *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(0.0f));
         }
 
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t lb = idx & 31u;
             const uint32_t lk = idx >> 5;
-            x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+            x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2934,12 +3014,12 @@ kernel void q4e_gemm_q4_32_mma32_mb(
             const bool do_c1 = (c_sg * 16u + 8u) < B;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, x1;
+                simdgroup_matrix<T, 8, 8> x0, x1;
                 simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                 if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                 #pragma unroll
                 for (uint32_t r = 0u; r < 2u; ++r) {
-                    simdgroup_float8x8 wf;
+                    simdgroup_matrix<T, 8, 8> wf;
                     simdgroup_load(wf, &w_smem[(r_sg * 16u + r * 8u) * WS + ks], WS);
                     simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                     if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -2954,8 +3034,8 @@ kernel void q4e_gemm_q4_32_mma32_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 2u; ++r) {
             const uint32_t rr = r_sg * 16u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2966,11 +3046,12 @@ kernel void q4e_gemm_q4_32_mma32_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q4_32_mma32, device const ExpertTrapState*, device const uint32_t*, device const half2*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
 // 10A-2R. Zero-Barrier 2-Row/SG Swizzled Q4_32 Batched GEMM (for N < 4096: hc_down, ssm_out, attn_kv!)
 //         Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1) -> 0 bytes smem, 0 barriers, 2.6x faster on small-N!
@@ -3168,8 +3249,9 @@ kernel void q4e_gemm_q4k_mb(
     }
 }
 
-// 10B-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Full-FP32 Raw Q4_K GEMM (K % 256 == 0)
-kernel void q4e_gemm_q4k_mma_mb(
+// 10B-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Raw Q4_K GEMM (K % 256 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q4k_mma(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q4_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
@@ -3193,8 +3275,10 @@ kernel void q4e_gemm_q4k_mma_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -3212,7 +3296,7 @@ kernel void q4e_gemm_q4k_mma_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q4_K_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_half;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_half;
 
     for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
         device const block_q4_K_raw* blk = w_row + bi;
@@ -3233,21 +3317,21 @@ kernel void q4e_gemm_q4k_mma_mb(
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     const uint32_t q4 = (*(device const uint32_t*)(qp + j * 4u) >> sh) & 0x0F0F0F0Fu;
-                    *(threadgroup float4*)(w_dst + j * 4u) = fma(
+                    *(threadgroup vec<T,4>*)(w_dst + j * 4u) = vec<T,4>(fma(
                         float4(float(q4 & 0xFu), float((q4 >> 8) & 0xFu), float((q4 >> 16) & 0xFu), float((q4 >> 24) & 0xFu)),
-                        ds, -dmv);
+                        ds, -dmv));
                 }
             } else {
-                *(threadgroup float4*)(w_dst + 0u)  = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 4u)  = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 8u)  = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 12u) = float4(0.0f);
+                *(threadgroup vec<T,4>*)(w_dst + 0u)  = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 4u)  = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 8u)  = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 12u) = vec<T,4>(float4(0.0f));
             }
 
             for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
                 const uint32_t lb = idx & 31u;
                 const uint32_t lk = idx >> 5;
-                x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+                x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3255,12 +3339,12 @@ kernel void q4e_gemm_q4k_mma_mb(
                 const bool do_c1 = (c_sg * 16u + 8u) < B;
                 #pragma unroll
                 for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_float8x8 x0, x1;
+                    simdgroup_matrix<T, 8, 8> x0, x1;
                     simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                     if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                     #pragma unroll
                     for (uint32_t r = 0u; r < 4u; ++r) {
-                        simdgroup_float8x8 wf;
+                        simdgroup_matrix<T, 8, 8> wf;
                         simdgroup_load(wf, &w_smem[(r_sg * 32u + r * 8u) * WS + ks], WS);
                         simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                         if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -3276,8 +3360,8 @@ kernel void q4e_gemm_q4k_mma_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint32_t rr = r_sg * 32u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3288,14 +3372,16 @@ kernel void q4e_gemm_q4k_mma_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q4k_mma, device const ExpertTrapState*, device const block_q4_K_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
-// 10B-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Full-FP32 Raw Q4_K GEMM for Small-N (N < 2048, K % 256 == 0)
-kernel void q4e_gemm_q4k_mma32_mb(
+// 10B-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Raw Q4_K GEMM for Small-N (N < 2048, K % 256 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q4k_mma32(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q4_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
@@ -3319,8 +3405,10 @@ kernel void q4e_gemm_q4k_mma32_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 32 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -3337,7 +3425,7 @@ kernel void q4e_gemm_q4k_mma32_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q4_K_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_col;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
         device const block_q4_K_raw* blk = w_row + bi;
@@ -3356,17 +3444,17 @@ kernel void q4e_gemm_q4k_mma32_mb(
                 const float ds = d * sc, dmv = dm * m;
                 const uint32_t q0 = (*(device const uint32_t*)(blk->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu;
                 const uint32_t q1 = (*(device const uint32_t*)(blk->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu;
-                *(threadgroup float4*)(w_dst + 0u) = fma(float4(float(q0 & 0xFu), float((q0 >> 8) & 0xFu), float((q0 >> 16) & 0xFu), float((q0 >> 24) & 0xFu)), ds, -dmv);
-                *(threadgroup float4*)(w_dst + 4u) = fma(float4(float(q1 & 0xFu), float((q1 >> 8) & 0xFu), float((q1 >> 16) & 0xFu), float((q1 >> 24) & 0xFu)), ds, -dmv);
+                *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(fma(float4(float(q0 & 0xFu), float((q0 >> 8) & 0xFu), float((q0 >> 16) & 0xFu), float((q0 >> 24) & 0xFu)), ds, -dmv));
+                *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(fma(float4(float(q1 & 0xFu), float((q1 >> 8) & 0xFu), float((q1 >> 16) & 0xFu), float((q1 >> 24) & 0xFu)), ds, -dmv));
             } else {
-                *(threadgroup float4*)(w_dst + 0u) = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 4u) = float4(0.0f);
+                *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(0.0f));
             }
 
             for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
                 const uint32_t lb = idx & 31u;
                 const uint32_t lk = idx >> 5;
-                x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+                x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3374,12 +3462,12 @@ kernel void q4e_gemm_q4k_mma32_mb(
                 const bool do_c1 = (c_sg * 16u + 8u) < B;
                 #pragma unroll
                 for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_float8x8 x0, x1;
+                    simdgroup_matrix<T, 8, 8> x0, x1;
                     simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                     if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                     #pragma unroll
                     for (uint32_t r = 0u; r < 2u; ++r) {
-                        simdgroup_float8x8 wf;
+                        simdgroup_matrix<T, 8, 8> wf;
                         simdgroup_load(wf, &w_smem[(r_sg * 16u + r * 8u) * WS + ks], WS);
                         simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                         if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -3395,8 +3483,8 @@ kernel void q4e_gemm_q4k_mma32_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 2u; ++r) {
             const uint32_t rr = r_sg * 16u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3407,11 +3495,12 @@ kernel void q4e_gemm_q4k_mma32_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q4k_mma32, device const ExpertTrapState*, device const block_q4_K_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
 // 10C. Batched Raw Q6_K GEMM (4 SGs = 128 threads, 1 row/SG, acc[8] in registers)
 kernel void q4e_gemm_q6k_mb(
@@ -3478,8 +3567,9 @@ kernel void q4e_gemm_q6k_mb(
     }
 }
 
-// 10C-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Full-FP32 Q6_K GEMM (K % 256 == 0)
-kernel void q4e_gemm_q6k_mma_mb(
+// 10C-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Q6_K GEMM (K % 256 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q6k_mma(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q6_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
@@ -3503,8 +3593,10 @@ kernel void q4e_gemm_q6k_mma_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -3523,7 +3615,7 @@ kernel void q4e_gemm_q6k_mma_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q6_K_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_half;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_half;
 
     for (uint32_t k0 = 0u; k0 < p.K; k0 += 32u) {
         const uint32_t bi     = k0 >> 8;
@@ -3550,19 +3642,19 @@ kernel void q4e_gemm_q6k_mma_mb(
                     float(int(((qlb.y >> ql_sh) & 0xFu) | (((qhb.y >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((qlb.z >> ql_sh) & 0xFu) | (((qhb.z >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((qlb.w >> ql_sh) & 0xFu) | (((qhb.w >> qh_sh) & 0x3u) << 4)) - 32));
-                *(threadgroup float4*)(w_dst + j * 4u) = qf * ds;
+                *(threadgroup vec<T,4>*)(w_dst + j * 4u) = vec<T,4>(qf * ds);
             }
         } else {
-            *(threadgroup float4*)(w_dst + 0u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 4u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 8u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 12u) = float4(0.0f);
+            *(threadgroup vec<T,4>*)(w_dst + 0u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 4u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 8u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 12u) = vec<T,4>(float4(0.0f));
         }
 
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t lb = idx & 31u;
             const uint32_t lk = idx >> 5;
-            x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+            x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3570,12 +3662,12 @@ kernel void q4e_gemm_q6k_mma_mb(
             const bool do_c1 = (c_sg * 16u + 8u) < B;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, x1;
+                simdgroup_matrix<T, 8, 8> x0, x1;
                 simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                 if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    simdgroup_float8x8 wf;
+                    simdgroup_matrix<T, 8, 8> wf;
                     simdgroup_load(wf, &w_smem[(r_sg * 32u + r * 8u) * WS + ks], WS);
                     simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                     if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -3590,8 +3682,8 @@ kernel void q4e_gemm_q6k_mma_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint32_t rr = r_sg * 32u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3602,14 +3694,16 @@ kernel void q4e_gemm_q6k_mma_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q6k_mma, device const ExpertTrapState*, device const block_q6_K_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
-// 10C-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Full-FP32 Q6_K GEMM for Small-N (N < 2048, K % 256 == 0)
-kernel void q4e_gemm_q6k_mma32_mb(
+// 10C-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Q6_K GEMM for Small-N (N < 2048, K % 256 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q6k_mma32(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q6_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
@@ -3633,8 +3727,10 @@ kernel void q4e_gemm_q6k_mma32_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 32 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -3651,7 +3747,7 @@ kernel void q4e_gemm_q6k_mma32_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q6_K_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_col;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t k0 = 0u; k0 < p.K; k0 += 32u) {
         const uint32_t bi     = k0 >> 8;
@@ -3671,25 +3767,25 @@ kernel void q4e_gemm_q6k_mma32_mb(
             const uchar4 ql1 = uchar4(*(device const packed_uchar4*)(blk->ql + ql_off + 4u));
             const uchar4 qh0 = uchar4(*(device const packed_uchar4*)(blk->qh + qh_off));
             const uchar4 qh1 = uchar4(*(device const packed_uchar4*)(blk->qh + qh_off + 4u));
-            *(threadgroup float4*)(w_dst + 0u) = float4(
+            *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(
                 float(int(((ql0.x >> ql_sh) & 0xFu) | (((qh0.x >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql0.y >> ql_sh) & 0xFu) | (((qh0.y >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql0.z >> ql_sh) & 0xFu) | (((qh0.z >> qh_sh) & 0x3u) << 4)) - 32),
-                float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds;
-            *(threadgroup float4*)(w_dst + 4u) = float4(
+                float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds);
+            *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(
                 float(int(((ql1.x >> ql_sh) & 0xFu) | (((qh1.x >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql1.y >> ql_sh) & 0xFu) | (((qh1.y >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql1.z >> ql_sh) & 0xFu) | (((qh1.z >> qh_sh) & 0x3u) << 4)) - 32),
-                float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds;
+                float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds);
         } else {
-            *(threadgroup float4*)(w_dst + 0u) = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 4u) = float4(0.0f);
+            *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(0.0f));
         }
 
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t lb = idx & 31u;
             const uint32_t lk = idx >> 5;
-            x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+            x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3697,12 +3793,12 @@ kernel void q4e_gemm_q6k_mma32_mb(
             const bool do_c1 = (c_sg * 16u + 8u) < B;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, x1;
+                simdgroup_matrix<T, 8, 8> x0, x1;
                 simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                 if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                 #pragma unroll
                 for (uint32_t r = 0u; r < 2u; ++r) {
-                    simdgroup_float8x8 wf;
+                    simdgroup_matrix<T, 8, 8> wf;
                     simdgroup_load(wf, &w_smem[(r_sg * 16u + r * 8u) * WS + ks], WS);
                     simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                     if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -3717,8 +3813,8 @@ kernel void q4e_gemm_q6k_mma32_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 2u; ++r) {
             const uint32_t rr = r_sg * 16u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3729,11 +3825,12 @@ kernel void q4e_gemm_q6k_mma32_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q6k_mma32, device const ExpertTrapState*, device const block_q6_K_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
 // 10D. Batched Q5_K, Q8_0, BF16, F16, F32 GEMM (supports B=1..8, scale, flags bit 0/1)
 kernel void q4e_gemm_q5k_mb(
@@ -3814,8 +3911,9 @@ kernel void q4e_gemm_q5k_mb(
     }
 }
 
-// 10D-Q5K-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Full-FP32 Q5_K GEMM (K % 256 == 0)
-kernel void q4e_gemm_q5k_mma_mb(
+// 10D-Q5K-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Q5_K GEMM (K % 256 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q5k_mma(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q5_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
@@ -3839,8 +3937,10 @@ kernel void q4e_gemm_q5k_mma_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -3858,7 +3958,7 @@ kernel void q4e_gemm_q5k_mma_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q5_K_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_half;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_half;
 
     for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
         device const block_q5_K_raw* blk = w_row + bi;
@@ -3882,21 +3982,21 @@ kernel void q4e_gemm_q5k_mma_mb(
                     const uint32_t q4 = *(device const uint32_t*)(qp + j * 4u);
                     const uint32_t h4 = *(device const uint32_t*)(hp + j * 4u);
                     const uint32_t u4 = ((q4 >> sh) & 0x0F0F0F0Fu) | (((h4 >> sub) & 0x01010101u) << 4);
-                    *(threadgroup float4*)(w_dst + j * 4u) = fma(
+                    *(threadgroup vec<T,4>*)(w_dst + j * 4u) = vec<T,4>(fma(
                         float4(float(u4 & 0x1Fu), float((u4 >> 8) & 0x1Fu), float((u4 >> 16) & 0x1Fu), float((u4 >> 24) & 0x1Fu)),
-                        ds, -dmv);
+                        ds, -dmv));
                 }
             } else {
-                *(threadgroup float4*)(w_dst + 0u)  = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 4u)  = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 8u)  = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 12u) = float4(0.0f);
+                *(threadgroup vec<T,4>*)(w_dst + 0u)  = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 4u)  = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 8u)  = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 12u) = vec<T,4>(float4(0.0f));
             }
 
             for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
                 const uint32_t lb = idx & 31u;
                 const uint32_t lk = idx >> 5;
-                x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+                x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3904,12 +4004,12 @@ kernel void q4e_gemm_q5k_mma_mb(
                 const bool do_c1 = (c_sg * 16u + 8u) < B;
                 #pragma unroll
                 for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_float8x8 x0, x1;
+                    simdgroup_matrix<T, 8, 8> x0, x1;
                     simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                     if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                     #pragma unroll
                     for (uint32_t r = 0u; r < 4u; ++r) {
-                        simdgroup_float8x8 wf;
+                        simdgroup_matrix<T, 8, 8> wf;
                         simdgroup_load(wf, &w_smem[(r_sg * 32u + r * 8u) * WS + ks], WS);
                         simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                         if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -3925,8 +4025,8 @@ kernel void q4e_gemm_q5k_mma_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint32_t rr = r_sg * 32u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3937,14 +4037,16 @@ kernel void q4e_gemm_q5k_mma_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q5k_mma, device const ExpertTrapState*, device const block_q5_K_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
-// 10D-Q5K-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Full-FP32 Q5_K GEMM for Small-N (N < 2048, K % 256 == 0)
-kernel void q4e_gemm_q5k_mma32_mb(
+// 10D-Q5K-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Q5_K GEMM for Small-N (N < 2048, K % 256 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q5k_mma32(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q5_K_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
@@ -3968,8 +4070,10 @@ kernel void q4e_gemm_q5k_mma32_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 32 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -3986,7 +4090,7 @@ kernel void q4e_gemm_q5k_mma32_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q5_K_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_col;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
         device const block_q5_K_raw* blk = w_row + bi;
@@ -4007,17 +4111,17 @@ kernel void q4e_gemm_q5k_mma32_mb(
                 const float ds = d * sc, dmv = dm * m;
                 const uint32_t q0 = ((*(device const uint32_t*)(blk->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu) | (((h0 >> sub) & 0x01010101u) << 4);
                 const uint32_t q1 = ((*(device const uint32_t*)(blk->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu) | (((h1 >> sub) & 0x01010101u) << 4);
-                *(threadgroup float4*)(w_dst + 0u) = fma(float4(float(q0 & 0x1Fu), float((q0 >> 8) & 0x1Fu), float((q0 >> 16) & 0x1Fu), float((q0 >> 24) & 0x1Fu)), ds, -dmv);
-                *(threadgroup float4*)(w_dst + 4u) = fma(float4(float(q1 & 0x1Fu), float((q1 >> 8) & 0x1Fu), float((q1 >> 16) & 0x1Fu), float((q1 >> 24) & 0x1Fu)), ds, -dmv);
+                *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(fma(float4(float(q0 & 0x1Fu), float((q0 >> 8) & 0x1Fu), float((q0 >> 16) & 0x1Fu), float((q0 >> 24) & 0x1Fu)), ds, -dmv));
+                *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(fma(float4(float(q1 & 0x1Fu), float((q1 >> 8) & 0x1Fu), float((q1 >> 16) & 0x1Fu), float((q1 >> 24) & 0x1Fu)), ds, -dmv));
             } else {
-                *(threadgroup float4*)(w_dst + 0u) = float4(0.0f);
-                *(threadgroup float4*)(w_dst + 4u) = float4(0.0f);
+                *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(0.0f));
+                *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(0.0f));
             }
 
             for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
                 const uint32_t lb = idx & 31u;
                 const uint32_t lk = idx >> 5;
-                x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+                x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4025,12 +4129,12 @@ kernel void q4e_gemm_q5k_mma32_mb(
                 const bool do_c1 = (c_sg * 16u + 8u) < B;
                 #pragma unroll
                 for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_float8x8 x0, x1;
+                    simdgroup_matrix<T, 8, 8> x0, x1;
                     simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                     if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                     #pragma unroll
                     for (uint32_t r = 0u; r < 2u; ++r) {
-                        simdgroup_float8x8 wf;
+                        simdgroup_matrix<T, 8, 8> wf;
                         simdgroup_load(wf, &w_smem[(r_sg * 16u + r * 8u) * WS + ks], WS);
                         simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                         if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -4046,8 +4150,8 @@ kernel void q4e_gemm_q5k_mma32_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 2u; ++r) {
             const uint32_t rr = r_sg * 16u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4058,11 +4162,12 @@ kernel void q4e_gemm_q5k_mma32_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q5k_mma32, device const ExpertTrapState*, device const block_q5_K_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
 // 10D-Q8_0-2R. Zero-Barrier 2-Row/SG Batched Q8_0 GEMM (for N < 2048 or K % 256 != 0)
 //              Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1)
@@ -4128,8 +4233,9 @@ kernel void q4e_gemm_q8_0_2row_mb(
     }
 }
 
-// 10D-Q8_0-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Full-FP32 Q8_0 GEMM (K % 32 == 0)
-kernel void q4e_gemm_q8_0_mma_mb(
+// 10D-Q8_0-MMA. 2D 64x32-Tiled 2x2-SG Bank-Padded (WS=36, XS=36) Q8_0 GEMM (K % 32 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q8_0_mma(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q8_0_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]], // [B, x_stride]
@@ -4153,8 +4259,10 @@ kernel void q4e_gemm_q8_0_mma_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -4172,7 +4280,7 @@ kernel void q4e_gemm_q8_0_mma_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q8_0_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_half;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_half;
 
     for (uint32_t g = 0u; g < n_blocks; ++g) {
         const uint32_t k0 = g << 5;
@@ -4181,20 +4289,20 @@ kernel void q4e_gemm_q8_0_mma_mb(
             const float dv = float(blk->d);
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
-                *(threadgroup float4*)(w_dst + j * 4u) =
-                    float4(char4(*(device const packed_char4*)(blk->qs + u_half + j * 4u))) * dv;
+                *(threadgroup vec<T,4>*)(w_dst + j * 4u) =
+                    vec<T,4>(float4(char4(*(device const packed_char4*)(blk->qs + u_half + j * 4u))) * dv);
             }
         } else {
-            *(threadgroup float4*)(w_dst + 0u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 4u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 8u)  = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 12u) = float4(0.0f);
+            *(threadgroup vec<T,4>*)(w_dst + 0u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 4u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 8u)  = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 12u) = vec<T,4>(float4(0.0f));
         }
 
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t lb = idx & 31u;
             const uint32_t lk = idx >> 5;
-            x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+            x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4202,12 +4310,12 @@ kernel void q4e_gemm_q8_0_mma_mb(
             const bool do_c1 = (c_sg * 16u + 8u) < B;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, x1;
+                simdgroup_matrix<T, 8, 8> x0, x1;
                 simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                 if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    simdgroup_float8x8 wf;
+                    simdgroup_matrix<T, 8, 8> wf;
                     simdgroup_load(wf, &w_smem[(r_sg * 32u + r * 8u) * WS + ks], WS);
                     simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                     if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -4222,8 +4330,8 @@ kernel void q4e_gemm_q8_0_mma_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint32_t rr = r_sg * 32u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4234,14 +4342,16 @@ kernel void q4e_gemm_q8_0_mma_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q8_0_mma, device const ExpertTrapState*, device const block_q8_0_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
-// 10D-Q8_0-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Full-FP32 Q8_0 GEMM for Small-N (N < 2048, K % 32 == 0)
-kernel void q4e_gemm_q8_0_mma32_mb(
+// 10D-Q8_0-MMA32. 2D 32x32-Tiled 2x2-SG Bank-Padded Q8_0 GEMM for Small-N (N < 2048, K % 32 == 0)
+template<typename T, bool RoundX>
+kernel void q4e_gemm_q8_0_mma32(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const block_q8_0_raw* W [[buffer(0)]],
     device const float*          x [[buffer(1)]],
@@ -4265,8 +4375,10 @@ kernel void q4e_gemm_q8_0_mma32_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 36u;
-    threadgroup float w_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 32 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
 
     const uint32_t r_sg = sg_id >> 1;
     const uint32_t c_sg = sg_id & 1u;
@@ -4283,24 +4395,24 @@ kernel void q4e_gemm_q8_0_mma32_mb(
     const bool     row_valid = (row_base + u_row) < p.N;
 
     device const block_q8_0_raw* w_row = W + uint64_t(global_r) * n_blocks;
-    threadgroup float*           w_dst = w_smem + u_row * WS + u_col;
+    threadgroup T*           w_dst = w_smem + u_row * WS + u_col;
 
     for (uint32_t g = 0u; g < n_blocks; ++g) {
         const uint32_t k0 = g << 5;
         if (row_valid) {
             device const block_q8_0_raw* blk = w_row + g;
             const float dv = float(blk->d);
-            *(threadgroup float4*)(w_dst + 0u) = float4(char4(*(device const packed_char4*)(blk->qs + u_col))) * dv;
-            *(threadgroup float4*)(w_dst + 4u) = float4(char4(*(device const packed_char4*)(blk->qs + u_col + 4u))) * dv;
+            *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(char4(*(device const packed_char4*)(blk->qs + u_col))) * dv);
+            *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(char4(*(device const packed_char4*)(blk->qs + u_col + 4u))) * dv);
         } else {
-            *(threadgroup float4*)(w_dst + 0u) = float4(0.0f);
-            *(threadgroup float4*)(w_dst + 4u) = float4(0.0f);
+            *(threadgroup vec<T,4>*)(w_dst + 0u) = vec<T,4>(float4(0.0f));
+            *(threadgroup vec<T,4>*)(w_dst + 4u) = vec<T,4>(float4(0.0f));
         }
 
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t lb = idx & 31u;
             const uint32_t lk = idx >> 5;
-            x_smem[lk * XS + lb] = (lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f;
+            x_smem[lk * XS + lb] = q4e_activation<T, RoundX>((lb < B) ? x_tile[uint64_t(lb) * x_stride + k0 + lk] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4308,12 +4420,12 @@ kernel void q4e_gemm_q8_0_mma32_mb(
             const bool do_c1 = (c_sg * 16u + 8u) < B;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, x1;
+                simdgroup_matrix<T, 8, 8> x0, x1;
                 simdgroup_load(x0, &x_smem[ks * XS + c_sg * 16u], XS);
                 if (do_c1) simdgroup_load(x1, &x_smem[ks * XS + c_sg * 16u + 8u], XS);
                 #pragma unroll
                 for (uint32_t r = 0u; r < 2u; ++r) {
-                    simdgroup_float8x8 wf;
+                    simdgroup_matrix<T, 8, 8> wf;
                     simdgroup_load(wf, &w_smem[(r_sg * 16u + r * 8u) * WS + ks], WS);
                     simdgroup_multiply_accumulate(acc[r][0], wf, x0, acc[r][0]);
                     if (do_c1) simdgroup_multiply_accumulate(acc[r][1], wf, x1, acc[r][1]);
@@ -4328,8 +4440,8 @@ kernel void q4e_gemm_q8_0_mma32_mb(
         #pragma unroll
         for (uint32_t r = 0u; r < 2u; ++r) {
             const uint32_t rr = r_sg * 16u + r * 8u;
-            simdgroup_store(acc[r][0], &w_smem[rr * WS + c_sg * 16u], WS);
-            if (do_c1) simdgroup_store(acc[r][1], &w_smem[rr * WS + c_sg * 16u + 8u], WS);
+            simdgroup_store(acc[r][0], &w_out[rr * WS + c_sg * 16u], WS);
+            if (do_c1) simdgroup_store(acc[r][1], &w_out[rr * WS + c_sg * 16u + 8u], WS);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4340,11 +4452,12 @@ kernel void q4e_gemm_q8_0_mma32_mb(
         const uint32_t lr = idx >> 5;
         const uint32_t n  = row_base + lr;
         if (lb < B && n < p.N) {
-            float v = w_smem[lr * WS + lb] * p.scale;
+            float v = w_out[lr * WS + lb] * p.scale;
             y_tile[uint64_t(lb) * p.N + n] = (silu_flag && n < 256u) ? (v / (1.0f + exp(-v))) : v;
         }
     }
 }
+Q4E_PRECISIONS(q4e_gemm_q8_0_mma32, device const ExpertTrapState*, device const block_q8_0_raw*, device const float*, device float*, constant Q4eGemmParams&, uint2, uint, uint, uint)
 
 // 10D-BF16/F16/F32. Batched Unquantized GEMM (supports B=1..8, scale, flags bit 0/1)
 inline float bf16_to_f32_q4e(uint16_t b) {
@@ -6615,10 +6728,11 @@ kernel void q4e_moe_down_q8_0_grp_mb(
     if (cnt > 3u) st_down(slot3, a0_3, a1_3);
 }
 
-// 10G-4. Full-FP32 Hot-Tile Indirect MMA16 MoE Kernels (cnt >= 5 routed experts & Shared Expert!)
+// 10G-4. Hot-Tile Indirect MMA16 MoE Kernels (cnt >= 5 routed experts & Shared Expert!)
 //        Gate+Up: 32 rows x 16 tokens, NK=32, WS=36, XS=20 (11.7 KB smem), Grid=(16, hot_y, 1), TG=(128, 1, 1)
 //        Down:    64 rows x 16 tokens, NK=32, WS=36, XS=20 (11.7 KB smem), Grid=(32, hot_y, 1), TG=(128, 1, 1)
-kernel void q4e_moe_gate_up_q4k_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_gate_up_q4k_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q4_K_raw* gate_exps  [[buffer(1)]],
@@ -6643,9 +6757,12 @@ kernel void q4e_moe_gate_up_q4k_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float g_smem[32 * WS];
-    threadgroup float u_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* g_smem = tile_storage.input.weights;
+    threadgroup T* u_smem = g_smem + 32 * WS;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* g_out = tile_storage.output;
+    threadgroup float* u_out = g_out + 32 * WS;
     threadgroup uint32_t t_ids[16];
     threadgroup uint32_t s_ids[16];
 
@@ -6671,10 +6788,10 @@ kernel void q4e_moe_gate_up_q4k_mma16_mb(
     device const block_q4_K_raw* u_row_ptr = ((eid_key > 0u) ? (up_exps + uint64_t(eid_key - 1u) * 512u * 8u) : up_sh) + uint64_t(row_base + u_row) * 8u;
 
     if (lb >= b_cnt) {
-        x_smem[(lk + 0u) * XS + lb] = 0.0f;
-        x_smem[(lk + 1u) * XS + lb] = 0.0f;
-        x_smem[(lk + 2u) * XS + lb] = 0.0f;
-        x_smem[(lk + 3u) * XS + lb] = 0.0f;
+        x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device const float* x_lb = (lb < b_cnt) ? (x + uint64_t(t_ids[lb]) * 2048u + lk) : nullptr;
@@ -6701,31 +6818,31 @@ kernel void q4e_moe_gate_up_q4k_mma16_mb(
             const uint32_t qu0 = (*(device const uint32_t*)(bu->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu;
             const uint32_t qu1 = (*(device const uint32_t*)(bu->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu;
 
-            *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 0u]) = fma(float4(float(qg0 & 0xFu), float((qg0 >> 8) & 0xFu), float((qg0 >> 16) & 0xFu), float((qg0 >> 24) & 0xFu)), gds, gdmv);
-            *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 4u]) = fma(float4(float(qg1 & 0xFu), float((qg1 >> 8) & 0xFu), float((qg1 >> 16) & 0xFu), float((qg1 >> 24) & 0xFu)), gds, gdmv);
-            *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 0u]) = fma(float4(float(qu0 & 0xFu), float((qu0 >> 8) & 0xFu), float((qu0 >> 16) & 0xFu), float((qu0 >> 24) & 0xFu)), uds, udmv);
-            *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 4u]) = fma(float4(float(qu1 & 0xFu), float((qu1 >> 8) & 0xFu), float((qu1 >> 16) & 0xFu), float((qu1 >> 24) & 0xFu)), uds, udmv);
+            *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(qg0 & 0xFu), float((qg0 >> 8) & 0xFu), float((qg0 >> 16) & 0xFu), float((qg0 >> 24) & 0xFu)), gds, gdmv));
+            *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(qg1 & 0xFu), float((qg1 >> 8) & 0xFu), float((qg1 >> 16) & 0xFu), float((qg1 >> 24) & 0xFu)), gds, gdmv));
+            *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(qu0 & 0xFu), float((qu0 >> 8) & 0xFu), float((qu0 >> 16) & 0xFu), float((qu0 >> 24) & 0xFu)), uds, udmv));
+            *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(qu1 & 0xFu), float((qu1 >> 8) & 0xFu), float((qu1 >> 16) & 0xFu), float((qu1 >> 24) & 0xFu)), uds, udmv));
 
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(x_lb + k0);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const uint32_t rr = sg_id * 8u;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, gf, uf;
+                simdgroup_matrix<T, 8, 8> x0, gf, uf;
                 simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
                 simdgroup_load(gf, &g_smem[rr * WS + ks], WS);
                 simdgroup_load(uf, &u_smem[rr * WS + ks], WS);
                 simdgroup_multiply_accumulate(acc_g[0], gf, x0, acc_g[0]);
                 simdgroup_multiply_accumulate(acc_u[0], uf, x0, acc_u[0]);
                 if (b_cnt > 8u) {
-                    simdgroup_float8x8 x1;
+                    simdgroup_matrix<T, 8, 8> x1;
                     simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                     simdgroup_multiply_accumulate(acc_g[1], gf, x1, acc_g[1]);
                     simdgroup_multiply_accumulate(acc_u[1], uf, x1, acc_u[1]);
@@ -6736,11 +6853,11 @@ kernel void q4e_moe_gate_up_q4k_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 8u;
-    simdgroup_store(acc_g[0], &g_smem[rr * WS + 0u], WS);
-    simdgroup_store(acc_u[0], &u_smem[rr * WS + 0u], WS);
+    simdgroup_store(acc_g[0], &g_out[rr * WS + 0u], WS);
+    simdgroup_store(acc_u[0], &u_out[rr * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc_g[1], &g_smem[rr * WS + 8u], WS);
-        simdgroup_store(acc_u[1], &u_smem[rr * WS + 8u], WS);
+        simdgroup_store(acc_g[1], &g_out[rr * WS + 8u], WS);
+        simdgroup_store(acc_u[1], &u_out[rr * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -6748,14 +6865,16 @@ kernel void q4e_moe_gate_up_q4k_mma16_mb(
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
         if (lb < b_cnt) {
-            const float gv = g_smem[lr * WS + lb];
-            const float uv = u_smem[lr * WS + lb];
+            const float gv = g_out[lr * WS + lb];
+            const float uv = u_out[lr * WS + lb];
             act_out[uint64_t(s_ids[lb]) * 512u + row_base + lr] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
 }
+Q4E_PRECISIONS(q4e_moe_gate_up_q4k_mma16, device const ExpertTrapState*, device const float*, device const block_q4_K_raw*, device const block_q4_K_raw*, device const block_q4_K_raw*, device const block_q4_K_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_gate_up_q5k_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_gate_up_q5k_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q5_K_raw* gate_exps  [[buffer(1)]],
@@ -6780,9 +6899,12 @@ kernel void q4e_moe_gate_up_q5k_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float g_smem[32 * WS];
-    threadgroup float u_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* g_smem = tile_storage.input.weights;
+    threadgroup T* u_smem = g_smem + 32 * WS;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* g_out = tile_storage.output;
+    threadgroup float* u_out = g_out + 32 * WS;
     threadgroup uint32_t t_ids[16];
     threadgroup uint32_t s_ids[16];
 
@@ -6831,25 +6953,25 @@ kernel void q4e_moe_gate_up_q5k_mma16_mb(
             const uint32_t qu0 = ((*(device const uint32_t*)(bu->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu) | (((hu0 >> sub) & 0x01010101u) << 4);
             const uint32_t qu1 = ((*(device const uint32_t*)(bu->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu) | (((hu1 >> sub) & 0x01010101u) << 4);
 
-            *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 0u]) = fma(float4(float(qg0 & 0x1Fu), float((qg0 >> 8) & 0x1Fu), float((qg0 >> 16) & 0x1Fu), float((qg0 >> 24) & 0x1Fu)), gd * gsc, -(gdm * gm));
-            *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 4u]) = fma(float4(float(qg1 & 0x1Fu), float((qg1 >> 8) & 0x1Fu), float((qg1 >> 16) & 0x1Fu), float((qg1 >> 24) & 0x1Fu)), gd * gsc, -(gdm * gm));
-            *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 0u]) = fma(float4(float(qu0 & 0x1Fu), float((qu0 >> 8) & 0x1Fu), float((qu0 >> 16) & 0x1Fu), float((qu0 >> 24) & 0x1Fu)), ud * usc, -(udm * um));
-            *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 4u]) = fma(float4(float(qu1 & 0x1Fu), float((qu1 >> 8) & 0x1Fu), float((qu1 >> 16) & 0x1Fu), float((qu1 >> 24) & 0x1Fu)), ud * usc, -(udm * um));
+            *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(qg0 & 0x1Fu), float((qg0 >> 8) & 0x1Fu), float((qg0 >> 16) & 0x1Fu), float((qg0 >> 24) & 0x1Fu)), gd * gsc, -(gdm * gm)));
+            *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(qg1 & 0x1Fu), float((qg1 >> 8) & 0x1Fu), float((qg1 >> 16) & 0x1Fu), float((qg1 >> 24) & 0x1Fu)), gd * gsc, -(gdm * gm)));
+            *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(qu0 & 0x1Fu), float((qu0 >> 8) & 0x1Fu), float((qu0 >> 16) & 0x1Fu), float((qu0 >> 24) & 0x1Fu)), ud * usc, -(udm * um)));
+            *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(qu1 & 0x1Fu), float((qu1 >> 8) & 0x1Fu), float((qu1 >> 16) & 0x1Fu), float((qu1 >> 24) & 0x1Fu)), ud * usc, -(udm * um)));
 
             {
                 const uint32_t lb = tid >> 3;
                 const uint32_t lk = (tid & 7u) << 2;
                 if (lb < b_cnt) {
                     const float4 xv = *(device const float4*)(x + uint64_t(t_ids[lb]) * 2048u + k0 + lk);
-                    x_smem[(lk + 0u) * XS + lb] = xv.x;
-                    x_smem[(lk + 1u) * XS + lb] = xv.y;
-                    x_smem[(lk + 2u) * XS + lb] = xv.z;
-                    x_smem[(lk + 3u) * XS + lb] = xv.w;
+                    x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                    x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                    x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                    x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
                 } else {
-                    x_smem[(lk + 0u) * XS + lb] = 0.0f;
-                    x_smem[(lk + 1u) * XS + lb] = 0.0f;
-                    x_smem[(lk + 2u) * XS + lb] = 0.0f;
-                    x_smem[(lk + 3u) * XS + lb] = 0.0f;
+                    x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                    x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                    x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                    x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6857,14 +6979,14 @@ kernel void q4e_moe_gate_up_q5k_mma16_mb(
             const uint32_t rr = sg_id * 8u;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, gf, uf;
+                simdgroup_matrix<T, 8, 8> x0, gf, uf;
                 simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
                 simdgroup_load(gf, &g_smem[rr * WS + ks], WS);
                 simdgroup_load(uf, &u_smem[rr * WS + ks], WS);
                 simdgroup_multiply_accumulate(acc_g[0], gf, x0, acc_g[0]);
                 simdgroup_multiply_accumulate(acc_u[0], uf, x0, acc_u[0]);
                 if (b_cnt > 8u) {
-                    simdgroup_float8x8 x1;
+                    simdgroup_matrix<T, 8, 8> x1;
                     simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                     simdgroup_multiply_accumulate(acc_g[1], gf, x1, acc_g[1]);
                     simdgroup_multiply_accumulate(acc_u[1], uf, x1, acc_u[1]);
@@ -6875,11 +6997,11 @@ kernel void q4e_moe_gate_up_q5k_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 8u;
-    simdgroup_store(acc_g[0], &g_smem[rr * WS + 0u], WS);
-    simdgroup_store(acc_u[0], &u_smem[rr * WS + 0u], WS);
+    simdgroup_store(acc_g[0], &g_out[rr * WS + 0u], WS);
+    simdgroup_store(acc_u[0], &u_out[rr * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc_g[1], &g_smem[rr * WS + 8u], WS);
-        simdgroup_store(acc_u[1], &u_smem[rr * WS + 8u], WS);
+        simdgroup_store(acc_g[1], &g_out[rr * WS + 8u], WS);
+        simdgroup_store(acc_u[1], &u_out[rr * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -6887,14 +7009,16 @@ kernel void q4e_moe_gate_up_q5k_mma16_mb(
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
         if (lb < b_cnt) {
-            const float gv = g_smem[lr * WS + lb];
-            const float uv = u_smem[lr * WS + lb];
+            const float gv = g_out[lr * WS + lb];
+            const float uv = u_out[lr * WS + lb];
             act_out[uint64_t(s_ids[lb]) * 512u + row_base + lr] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
 }
+Q4E_PRECISIONS(q4e_moe_gate_up_q5k_mma16, device const ExpertTrapState*, device const float*, device const block_q5_K_raw*, device const block_q5_K_raw*, device const block_q5_K_raw*, device const block_q5_K_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_gate_up_q6k_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_gate_up_q6k_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q6_K_raw* gate_exps  [[buffer(1)]],
@@ -6919,9 +7043,12 @@ kernel void q4e_moe_gate_up_q6k_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float g_smem[32 * WS];
-    threadgroup float u_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* g_smem = tile_storage.input.weights;
+    threadgroup T* u_smem = g_smem + 32 * WS;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* g_out = tile_storage.output;
+    threadgroup float* u_out = g_out + 32 * WS;
     threadgroup uint32_t t_ids[16];
     threadgroup uint32_t s_ids[16];
 
@@ -6964,16 +7091,16 @@ kernel void q4e_moe_gate_up_q6k_mma16_mb(
             const uchar4 ql1 = uchar4(*(device const packed_uchar4*)(bg->ql + ql_off + 4u));
             const uchar4 qh0 = uchar4(*(device const packed_uchar4*)(bg->qh + qh_off));
             const uchar4 qh1 = uchar4(*(device const packed_uchar4*)(bg->qh + qh_off + 4u));
-            *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 0u]) = float4(
+            *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 0u]) = vec<T,4>(float4(
                 float(int(((ql0.x >> ql_sh) & 0xFu) | (((qh0.x >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql0.y >> ql_sh) & 0xFu) | (((qh0.y >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql0.z >> ql_sh) & 0xFu) | (((qh0.z >> qh_sh) & 0x3u) << 4)) - 32),
-                float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * gs;
-            *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 4u]) = float4(
+                float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * gs);
+            *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 4u]) = vec<T,4>(float4(
                 float(int(((ql1.x >> ql_sh) & 0xFu) | (((qh1.x >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql1.y >> ql_sh) & 0xFu) | (((qh1.y >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql1.z >> ql_sh) & 0xFu) | (((qh1.z >> qh_sh) & 0x3u) << 4)) - 32),
-                float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * gs;
+                float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * gs);
         }
         {
             device const block_q6_K_raw* bu = u_row_ptr + bi;
@@ -6982,31 +7109,31 @@ kernel void q4e_moe_gate_up_q6k_mma16_mb(
             const uchar4 ql1 = uchar4(*(device const packed_uchar4*)(bu->ql + ql_off + 4u));
             const uchar4 qh0 = uchar4(*(device const packed_uchar4*)(bu->qh + qh_off));
             const uchar4 qh1 = uchar4(*(device const packed_uchar4*)(bu->qh + qh_off + 4u));
-            *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 0u]) = float4(
+            *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 0u]) = vec<T,4>(float4(
                 float(int(((ql0.x >> ql_sh) & 0xFu) | (((qh0.x >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql0.y >> ql_sh) & 0xFu) | (((qh0.y >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql0.z >> ql_sh) & 0xFu) | (((qh0.z >> qh_sh) & 0x3u) << 4)) - 32),
-                float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * us;
-            *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 4u]) = float4(
+                float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * us);
+            *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 4u]) = vec<T,4>(float4(
                 float(int(((ql1.x >> ql_sh) & 0xFu) | (((qh1.x >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql1.y >> ql_sh) & 0xFu) | (((qh1.y >> qh_sh) & 0x3u) << 4)) - 32),
                 float(int(((ql1.z >> ql_sh) & 0xFu) | (((qh1.z >> qh_sh) & 0x3u) << 4)) - 32),
-                float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * us;
+                float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * us);
         }
         {
             const uint32_t lb = tid >> 3;
             const uint32_t lk = (tid & 7u) << 2;
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(x + uint64_t(t_ids[lb]) * 2048u + k0 + lk);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             } else {
-                x_smem[(lk + 0u) * XS + lb] = 0.0f;
-                x_smem[(lk + 1u) * XS + lb] = 0.0f;
-                x_smem[(lk + 2u) * XS + lb] = 0.0f;
-                x_smem[(lk + 3u) * XS + lb] = 0.0f;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7014,14 +7141,14 @@ kernel void q4e_moe_gate_up_q6k_mma16_mb(
         const uint32_t rr = sg_id * 8u;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_float8x8 x0, gf, uf;
+            simdgroup_matrix<T, 8, 8> x0, gf, uf;
             simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
             simdgroup_load(gf, &g_smem[rr * WS + ks], WS);
             simdgroup_load(uf, &u_smem[rr * WS + ks], WS);
             simdgroup_multiply_accumulate(acc_g[0], gf, x0, acc_g[0]);
             simdgroup_multiply_accumulate(acc_u[0], uf, x0, acc_u[0]);
             if (b_cnt > 8u) {
-                simdgroup_float8x8 x1;
+                simdgroup_matrix<T, 8, 8> x1;
                 simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                 simdgroup_multiply_accumulate(acc_g[1], gf, x1, acc_g[1]);
                 simdgroup_multiply_accumulate(acc_u[1], uf, x1, acc_u[1]);
@@ -7031,11 +7158,11 @@ kernel void q4e_moe_gate_up_q6k_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 8u;
-    simdgroup_store(acc_g[0], &g_smem[rr * WS + 0u], WS);
-    simdgroup_store(acc_u[0], &u_smem[rr * WS + 0u], WS);
+    simdgroup_store(acc_g[0], &g_out[rr * WS + 0u], WS);
+    simdgroup_store(acc_u[0], &u_out[rr * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc_g[1], &g_smem[rr * WS + 8u], WS);
-        simdgroup_store(acc_u[1], &u_smem[rr * WS + 8u], WS);
+        simdgroup_store(acc_g[1], &g_out[rr * WS + 8u], WS);
+        simdgroup_store(acc_u[1], &u_out[rr * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -7043,14 +7170,16 @@ kernel void q4e_moe_gate_up_q6k_mma16_mb(
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
         if (lb < b_cnt) {
-            const float gv = g_smem[lr * WS + lb];
-            const float uv = u_smem[lr * WS + lb];
+            const float gv = g_out[lr * WS + lb];
+            const float uv = u_out[lr * WS + lb];
             act_out[uint64_t(s_ids[lb]) * 512u + row_base + lr] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
 }
+Q4E_PRECISIONS(q4e_moe_gate_up_q6k_mma16, device const ExpertTrapState*, device const float*, device const block_q6_K_raw*, device const block_q6_K_raw*, device const block_q6_K_raw*, device const block_q6_K_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_gate_up_q8_0_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_gate_up_q8_0_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          x          [[buffer(0)]],
     device const block_q8_0_raw* gate_exps  [[buffer(1)]],
@@ -7075,9 +7204,12 @@ kernel void q4e_moe_gate_up_q8_0_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float g_smem[32 * WS];
-    threadgroup float u_smem[32 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* g_smem = tile_storage.input.weights;
+    threadgroup T* u_smem = g_smem + 32 * WS;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* g_out = tile_storage.output;
+    threadgroup float* u_out = g_out + 32 * WS;
     threadgroup uint32_t t_ids[16];
     threadgroup uint32_t s_ids[16];
 
@@ -7107,25 +7239,25 @@ kernel void q4e_moe_gate_up_q8_0_mma16_mb(
         device const block_q8_0_raw* bg = g_row + g;
         device const block_q8_0_raw* bu = u_row_ptr + g;
         const float gd = float(bg->d), ud = float(bu->d);
-        *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 0u]) = float4(char4(*(device const packed_char4*)(bg->qs + u_col))) * gd;
-        *(threadgroup float4*)(&g_smem[u_row * WS + u_col + 4u]) = float4(char4(*(device const packed_char4*)(bg->qs + u_col + 4u))) * gd;
-        *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 0u]) = float4(char4(*(device const packed_char4*)(bu->qs + u_col))) * ud;
-        *(threadgroup float4*)(&u_smem[u_row * WS + u_col + 4u]) = float4(char4(*(device const packed_char4*)(bu->qs + u_col + 4u))) * ud;
+        *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 0u]) = vec<T,4>(float4(char4(*(device const packed_char4*)(bg->qs + u_col))) * gd);
+        *(threadgroup vec<T,4>*)(&g_smem[u_row * WS + u_col + 4u]) = vec<T,4>(float4(char4(*(device const packed_char4*)(bg->qs + u_col + 4u))) * gd);
+        *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 0u]) = vec<T,4>(float4(char4(*(device const packed_char4*)(bu->qs + u_col))) * ud);
+        *(threadgroup vec<T,4>*)(&u_smem[u_row * WS + u_col + 4u]) = vec<T,4>(float4(char4(*(device const packed_char4*)(bu->qs + u_col + 4u))) * ud);
 
         {
             const uint32_t lb = tid >> 3;
             const uint32_t lk = (tid & 7u) << 2;
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(x + uint64_t(t_ids[lb]) * 2048u + k0 + lk);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             } else {
-                x_smem[(lk + 0u) * XS + lb] = 0.0f;
-                x_smem[(lk + 1u) * XS + lb] = 0.0f;
-                x_smem[(lk + 2u) * XS + lb] = 0.0f;
-                x_smem[(lk + 3u) * XS + lb] = 0.0f;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7133,14 +7265,14 @@ kernel void q4e_moe_gate_up_q8_0_mma16_mb(
         const uint32_t rr = sg_id * 8u;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_float8x8 x0, gf, uf;
+            simdgroup_matrix<T, 8, 8> x0, gf, uf;
             simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
             simdgroup_load(gf, &g_smem[rr * WS + ks], WS);
             simdgroup_load(uf, &u_smem[rr * WS + ks], WS);
             simdgroup_multiply_accumulate(acc_g[0], gf, x0, acc_g[0]);
             simdgroup_multiply_accumulate(acc_u[0], uf, x0, acc_u[0]);
             if (b_cnt > 8u) {
-                simdgroup_float8x8 x1;
+                simdgroup_matrix<T, 8, 8> x1;
                 simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                 simdgroup_multiply_accumulate(acc_g[1], gf, x1, acc_g[1]);
                 simdgroup_multiply_accumulate(acc_u[1], uf, x1, acc_u[1]);
@@ -7150,11 +7282,11 @@ kernel void q4e_moe_gate_up_q8_0_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 8u;
-    simdgroup_store(acc_g[0], &g_smem[rr * WS + 0u], WS);
-    simdgroup_store(acc_u[0], &u_smem[rr * WS + 0u], WS);
+    simdgroup_store(acc_g[0], &g_out[rr * WS + 0u], WS);
+    simdgroup_store(acc_u[0], &u_out[rr * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc_g[1], &g_smem[rr * WS + 8u], WS);
-        simdgroup_store(acc_u[1], &u_smem[rr * WS + 8u], WS);
+        simdgroup_store(acc_g[1], &g_out[rr * WS + 8u], WS);
+        simdgroup_store(acc_u[1], &u_out[rr * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -7162,14 +7294,16 @@ kernel void q4e_moe_gate_up_q8_0_mma16_mb(
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
         if (lb < b_cnt) {
-            const float gv = g_smem[lr * WS + lb];
-            const float uv = u_smem[lr * WS + lb];
+            const float gv = g_out[lr * WS + lb];
+            const float uv = u_out[lr * WS + lb];
             act_out[uint64_t(s_ids[lb]) * 512u + row_base + lr] = (gv / (1.0f + exp(-gv))) * uv;
         }
     }
 }
+Q4E_PRECISIONS(q4e_moe_gate_up_q8_0_mma16, device const ExpertTrapState*, device const float*, device const block_q8_0_raw*, device const block_q8_0_raw*, device const block_q8_0_raw*, device const block_q8_0_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_down_q6k_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_down_q6k_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q6_K_raw* down_exps  [[buffer(1)]],
@@ -7192,8 +7326,10 @@ kernel void q4e_moe_down_q6k_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
     threadgroup uint32_t s_ids[16];
 
     if (tid < 16u) {
@@ -7217,10 +7353,10 @@ kernel void q4e_moe_down_q6k_mma16_mb(
     device const block_q6_K_raw* row1_base = row0_base + 32u * 2u;
 
     if (lb >= b_cnt) {
-        x_smem[(lk + 0u) * XS + lb] = 0.0f;
-        x_smem[(lk + 1u) * XS + lb] = 0.0f;
-        x_smem[(lk + 2u) * XS + lb] = 0.0f;
-        x_smem[(lk + 3u) * XS + lb] = 0.0f;
+        x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device const float* act_lb = (lb < b_cnt) ? (act + uint64_t(s_ids[lb]) * 512u + lk) : nullptr;
@@ -7248,16 +7384,16 @@ kernel void q4e_moe_down_q6k_mma16_mb(
                 const uchar4 ql1 = uchar4(*(device const packed_uchar4*)(blk0->ql + ql_off + 4u));
                 const uchar4 qh0 = uchar4(*(device const packed_uchar4*)(blk0->qh + qh_off));
                 const uchar4 qh1 = uchar4(*(device const packed_uchar4*)(blk0->qh + qh_off + 4u));
-                *(threadgroup float4*)(&w_smem[u_row_sub * WS + u_col + 0u]) = float4(
+                *(threadgroup vec<T,4>*)(&w_smem[u_row_sub * WS + u_col + 0u]) = vec<T,4>(float4(
                     float(int(((ql0.x >> ql_sh) & 0xFu) | (((qh0.x >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql0.y >> ql_sh) & 0xFu) | (((qh0.y >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql0.z >> ql_sh) & 0xFu) | (((qh0.z >> qh_sh) & 0x3u) << 4)) - 32),
-                    float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds0;
-                *(threadgroup float4*)(&w_smem[u_row_sub * WS + u_col + 4u]) = float4(
+                    float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds0);
+                *(threadgroup vec<T,4>*)(&w_smem[u_row_sub * WS + u_col + 4u]) = vec<T,4>(float4(
                     float(int(((ql1.x >> ql_sh) & 0xFu) | (((qh1.x >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql1.y >> ql_sh) & 0xFu) | (((qh1.y >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql1.z >> ql_sh) & 0xFu) | (((qh1.z >> qh_sh) & 0x3u) << 4)) - 32),
-                    float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds0;
+                    float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds0);
             }
             {
                 const uint32_t lr1 = 32u + u_row_sub;
@@ -7266,37 +7402,37 @@ kernel void q4e_moe_down_q6k_mma16_mb(
                 const uchar4 ql1 = uchar4(*(device const packed_uchar4*)(blk1->ql + ql_off + 4u));
                 const uchar4 qh0 = uchar4(*(device const packed_uchar4*)(blk1->qh + qh_off));
                 const uchar4 qh1 = uchar4(*(device const packed_uchar4*)(blk1->qh + qh_off + 4u));
-                *(threadgroup float4*)(&w_smem[lr1 * WS + u_col + 0u]) = float4(
+                *(threadgroup vec<T,4>*)(&w_smem[lr1 * WS + u_col + 0u]) = vec<T,4>(float4(
                     float(int(((ql0.x >> ql_sh) & 0xFu) | (((qh0.x >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql0.y >> ql_sh) & 0xFu) | (((qh0.y >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql0.z >> ql_sh) & 0xFu) | (((qh0.z >> qh_sh) & 0x3u) << 4)) - 32),
-                    float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds1;
-                *(threadgroup float4*)(&w_smem[lr1 * WS + u_col + 4u]) = float4(
+                    float(int(((ql0.w >> ql_sh) & 0xFu) | (((qh0.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds1);
+                *(threadgroup vec<T,4>*)(&w_smem[lr1 * WS + u_col + 4u]) = vec<T,4>(float4(
                     float(int(((ql1.x >> ql_sh) & 0xFu) | (((qh1.x >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql1.y >> ql_sh) & 0xFu) | (((qh1.y >> qh_sh) & 0x3u) << 4)) - 32),
                     float(int(((ql1.z >> ql_sh) & 0xFu) | (((qh1.z >> qh_sh) & 0x3u) << 4)) - 32),
-                    float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds1;
+                    float(int(((ql1.w >> ql_sh) & 0xFu) | (((qh1.w >> qh_sh) & 0x3u) << 4)) - 32)) * ds1);
             }
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(act_lb + k0);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const uint32_t rr = sg_id * 16u;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, w0, w1;
+                simdgroup_matrix<T, 8, 8> x0, w0, w1;
                 simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
                 simdgroup_load(w0, &w_smem[(rr + 0u) * WS + ks], WS);
                 simdgroup_load(w1, &w_smem[(rr + 8u) * WS + ks], WS);
                 simdgroup_multiply_accumulate(acc[0][0], w0, x0, acc[0][0]);
                 simdgroup_multiply_accumulate(acc[1][0], w1, x0, acc[1][0]);
                 if (b_cnt > 8u) {
-                    simdgroup_float8x8 x1;
+                    simdgroup_matrix<T, 8, 8> x1;
                     simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                     simdgroup_multiply_accumulate(acc[0][1], w0, x1, acc[0][1]);
                     simdgroup_multiply_accumulate(acc[1][1], w1, x1, acc[1][1]);
@@ -7307,22 +7443,24 @@ kernel void q4e_moe_down_q6k_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 16u;
-    simdgroup_store(acc[0][0], &w_smem[(rr + 0u) * WS + 0u], WS);
-    simdgroup_store(acc[1][0], &w_smem[(rr + 8u) * WS + 0u], WS);
+    simdgroup_store(acc[0][0], &w_out[(rr + 0u) * WS + 0u], WS);
+    simdgroup_store(acc[1][0], &w_out[(rr + 8u) * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc[0][1], &w_smem[(rr + 0u) * WS + 8u], WS);
-        simdgroup_store(acc[1][1], &w_smem[(rr + 8u) * WS + 8u], WS);
+        simdgroup_store(acc[0][1], &w_out[(rr + 0u) * WS + 8u], WS);
+        simdgroup_store(acc[1][1], &w_out[(rr + 8u) * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
-        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_smem[lr * WS + lb];
+        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_out[lr * WS + lb];
     }
 }
+Q4E_PRECISIONS(q4e_moe_down_q6k_mma16, device const ExpertTrapState*, device const float*, device const block_q6_K_raw*, device const block_q6_K_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_down_q4k_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_down_q4k_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q4_K_raw* down_exps  [[buffer(1)]],
@@ -7345,8 +7483,10 @@ kernel void q4e_moe_down_q4k_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
     threadgroup uint32_t s_ids[16];
 
     if (tid < 16u) {
@@ -7370,10 +7510,10 @@ kernel void q4e_moe_down_q4k_mma16_mb(
     device const block_q4_K_raw* row1_base = row0_base + 32u * 2u;
 
     if (lb >= b_cnt) {
-        x_smem[(lk + 0u) * XS + lb] = 0.0f;
-        x_smem[(lk + 1u) * XS + lb] = 0.0f;
-        x_smem[(lk + 2u) * XS + lb] = 0.0f;
-        x_smem[(lk + 3u) * XS + lb] = 0.0f;
+        x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+        x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device const float* act_lb = (lb < b_cnt) ? (act + uint64_t(s_ids[lb]) * 512u + lk) : nullptr;
@@ -7396,8 +7536,8 @@ kernel void q4e_moe_down_q4k_mma16_mb(
                 const float ds = d0 * sc, ndmv = -(dmin0 * m);
                 const uint32_t q0 = (*(device const uint32_t*)(blk0->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu;
                 const uint32_t q1 = (*(device const uint32_t*)(blk0->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu;
-                *(threadgroup float4*)(&w_smem[u_row_sub * WS + u_col + 0u]) = fma(float4(float(q0 & 0xFu), float((q0 >> 8) & 0xFu), float((q0 >> 16) & 0xFu), float((q0 >> 24) & 0xFu)), ds, ndmv);
-                *(threadgroup float4*)(&w_smem[u_row_sub * WS + u_col + 4u]) = fma(float4(float(q1 & 0xFu), float((q1 >> 8) & 0xFu), float((q1 >> 16) & 0xFu), float((q1 >> 24) & 0xFu)), ds, ndmv);
+                *(threadgroup vec<T,4>*)(&w_smem[u_row_sub * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(q0 & 0xFu), float((q0 >> 8) & 0xFu), float((q0 >> 16) & 0xFu), float((q0 >> 24) & 0xFu)), ds, ndmv));
+                *(threadgroup vec<T,4>*)(&w_smem[u_row_sub * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(q1 & 0xFu), float((q1 >> 8) & 0xFu), float((q1 >> 16) & 0xFu), float((q1 >> 24) & 0xFu)), ds, ndmv));
             }
             {
                 const uint32_t lr1 = 32u + u_row_sub;
@@ -7406,29 +7546,29 @@ kernel void q4e_moe_down_q4k_mma16_mb(
                 const float ds = d1 * sc, ndmv = -(dmin1 * m);
                 const uint32_t q0 = (*(device const uint32_t*)(blk1->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu;
                 const uint32_t q1 = (*(device const uint32_t*)(blk1->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu;
-                *(threadgroup float4*)(&w_smem[lr1 * WS + u_col + 0u]) = fma(float4(float(q0 & 0xFu), float((q0 >> 8) & 0xFu), float((q0 >> 16) & 0xFu), float((q0 >> 24) & 0xFu)), ds, ndmv);
-                *(threadgroup float4*)(&w_smem[lr1 * WS + u_col + 4u]) = fma(float4(float(q1 & 0xFu), float((q1 >> 8) & 0xFu), float((q1 >> 16) & 0xFu), float((q1 >> 24) & 0xFu)), ds, ndmv);
+                *(threadgroup vec<T,4>*)(&w_smem[lr1 * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(q0 & 0xFu), float((q0 >> 8) & 0xFu), float((q0 >> 16) & 0xFu), float((q0 >> 24) & 0xFu)), ds, ndmv));
+                *(threadgroup vec<T,4>*)(&w_smem[lr1 * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(q1 & 0xFu), float((q1 >> 8) & 0xFu), float((q1 >> 16) & 0xFu), float((q1 >> 24) & 0xFu)), ds, ndmv));
             }
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(act_lb + k0);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const uint32_t rr = sg_id * 16u;
             #pragma unroll
             for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-                simdgroup_float8x8 x0, w0, w1;
+                simdgroup_matrix<T, 8, 8> x0, w0, w1;
                 simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
                 simdgroup_load(w0, &w_smem[(rr + 0u) * WS + ks], WS);
                 simdgroup_load(w1, &w_smem[(rr + 8u) * WS + ks], WS);
                 simdgroup_multiply_accumulate(acc[0][0], w0, x0, acc[0][0]);
                 simdgroup_multiply_accumulate(acc[1][0], w1, x0, acc[1][0]);
                 if (b_cnt > 8u) {
-                    simdgroup_float8x8 x1;
+                    simdgroup_matrix<T, 8, 8> x1;
                     simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                     simdgroup_multiply_accumulate(acc[0][1], w0, x1, acc[0][1]);
                     simdgroup_multiply_accumulate(acc[1][1], w1, x1, acc[1][1]);
@@ -7439,22 +7579,24 @@ kernel void q4e_moe_down_q4k_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 16u;
-    simdgroup_store(acc[0][0], &w_smem[(rr + 0u) * WS + 0u], WS);
-    simdgroup_store(acc[1][0], &w_smem[(rr + 8u) * WS + 0u], WS);
+    simdgroup_store(acc[0][0], &w_out[(rr + 0u) * WS + 0u], WS);
+    simdgroup_store(acc[1][0], &w_out[(rr + 8u) * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc[0][1], &w_smem[(rr + 0u) * WS + 8u], WS);
-        simdgroup_store(acc[1][1], &w_smem[(rr + 8u) * WS + 8u], WS);
+        simdgroup_store(acc[0][1], &w_out[(rr + 0u) * WS + 8u], WS);
+        simdgroup_store(acc[1][1], &w_out[(rr + 8u) * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
-        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_smem[lr * WS + lb];
+        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_out[lr * WS + lb];
     }
 }
+Q4E_PRECISIONS(q4e_moe_down_q4k_mma16, device const ExpertTrapState*, device const float*, device const block_q4_K_raw*, device const block_q4_K_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_down_q5k_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_down_q5k_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q5_K_raw* down_exps  [[buffer(1)]],
@@ -7477,8 +7619,10 @@ kernel void q4e_moe_down_q5k_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
     threadgroup uint32_t s_ids[16];
 
     if (tid < 16u) {
@@ -7516,23 +7660,23 @@ kernel void q4e_moe_down_q5k_mma16_mb(
             const uint32_t h1 = *(device const uint32_t*)(blk->qh + u_col + 4u);
             const uint32_t q0 = ((*(device const uint32_t*)(blk->qs + pair * 32u + u_col)      >> sh) & 0x0F0F0F0Fu) | (((h0 >> sub) & 0x01010101u) << 4);
             const uint32_t q1 = ((*(device const uint32_t*)(blk->qs + pair * 32u + u_col + 4u) >> sh) & 0x0F0F0F0Fu) | (((h1 >> sub) & 0x01010101u) << 4);
-            *(threadgroup float4*)(&w_smem[lr * WS + u_col + 0u]) = fma(float4(float(q0 & 0x1Fu), float((q0 >> 8) & 0x1Fu), float((q0 >> 16) & 0x1Fu), float((q0 >> 24) & 0x1Fu)), ds, -dmv);
-            *(threadgroup float4*)(&w_smem[lr * WS + u_col + 4u]) = fma(float4(float(q1 & 0x1Fu), float((q1 >> 8) & 0x1Fu), float((q1 >> 16) & 0x1Fu), float((q1 >> 24) & 0x1Fu)), ds, -dmv);
+            *(threadgroup vec<T,4>*)(&w_smem[lr * WS + u_col + 0u]) = vec<T,4>(fma(float4(float(q0 & 0x1Fu), float((q0 >> 8) & 0x1Fu), float((q0 >> 16) & 0x1Fu), float((q0 >> 24) & 0x1Fu)), ds, -dmv));
+            *(threadgroup vec<T,4>*)(&w_smem[lr * WS + u_col + 4u]) = vec<T,4>(fma(float4(float(q1 & 0x1Fu), float((q1 >> 8) & 0x1Fu), float((q1 >> 16) & 0x1Fu), float((q1 >> 24) & 0x1Fu)), ds, -dmv));
         }
         {
             const uint32_t lb = tid >> 3;
             const uint32_t lk = (tid & 7u) << 2;
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(act + uint64_t(s_ids[lb]) * 512u + k0 + lk);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             } else {
-                x_smem[(lk + 0u) * XS + lb] = 0.0f;
-                x_smem[(lk + 1u) * XS + lb] = 0.0f;
-                x_smem[(lk + 2u) * XS + lb] = 0.0f;
-                x_smem[(lk + 3u) * XS + lb] = 0.0f;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7540,14 +7684,14 @@ kernel void q4e_moe_down_q5k_mma16_mb(
         const uint32_t rr = sg_id * 16u;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_float8x8 x0, w0, w1;
+            simdgroup_matrix<T, 8, 8> x0, w0, w1;
             simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
             simdgroup_load(w0, &w_smem[(rr + 0u) * WS + ks], WS);
             simdgroup_load(w1, &w_smem[(rr + 8u) * WS + ks], WS);
             simdgroup_multiply_accumulate(acc[0][0], w0, x0, acc[0][0]);
             simdgroup_multiply_accumulate(acc[1][0], w1, x0, acc[1][0]);
             if (b_cnt > 8u) {
-                simdgroup_float8x8 x1;
+                simdgroup_matrix<T, 8, 8> x1;
                 simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                 simdgroup_multiply_accumulate(acc[0][1], w0, x1, acc[0][1]);
                 simdgroup_multiply_accumulate(acc[1][1], w1, x1, acc[1][1]);
@@ -7557,22 +7701,24 @@ kernel void q4e_moe_down_q5k_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 16u;
-    simdgroup_store(acc[0][0], &w_smem[(rr + 0u) * WS + 0u], WS);
-    simdgroup_store(acc[1][0], &w_smem[(rr + 8u) * WS + 0u], WS);
+    simdgroup_store(acc[0][0], &w_out[(rr + 0u) * WS + 0u], WS);
+    simdgroup_store(acc[1][0], &w_out[(rr + 8u) * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc[0][1], &w_smem[(rr + 0u) * WS + 8u], WS);
-        simdgroup_store(acc[1][1], &w_smem[(rr + 8u) * WS + 8u], WS);
+        simdgroup_store(acc[0][1], &w_out[(rr + 0u) * WS + 8u], WS);
+        simdgroup_store(acc[1][1], &w_out[(rr + 8u) * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
-        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_smem[lr * WS + lb];
+        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_out[lr * WS + lb];
     }
 }
+Q4E_PRECISIONS(q4e_moe_down_q5k_mma16, device const ExpertTrapState*, device const float*, device const block_q5_K_raw*, device const block_q5_K_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
-kernel void q4e_moe_down_q8_0_mma16_mb(
+template<typename T, bool RoundX>
+kernel void q4e_moe_down_q8_0_mma16(
     device const ExpertTrapState* trap [[buffer(30)]],
     device const float*          act        [[buffer(0)]],
     device const block_q8_0_raw* down_exps  [[buffer(1)]],
@@ -7595,8 +7741,10 @@ kernel void q4e_moe_down_q8_0_mma16_mb(
 
     constexpr uint32_t WS = 36u;
     constexpr uint32_t XS = 20u;
-    threadgroup float w_smem[64 * WS];
-    threadgroup float x_smem[32 * XS];
+    threadgroup Q4eTileStorage<T, 64 * WS, 32 * XS> tile_storage;
+    threadgroup T* w_smem = tile_storage.input.weights;
+    threadgroup T* x_smem = tile_storage.input.activations;
+    threadgroup float* w_out = tile_storage.output;
     threadgroup uint32_t s_ids[16];
 
     if (tid < 16u) {
@@ -7624,23 +7772,23 @@ kernel void q4e_moe_down_q8_0_mma16_mb(
             const uint32_t lr = pass * 32u + u_row_sub;
             device const block_q8_0_raw* blk = d_base + uint64_t(row_base + lr) * 16u + g;
             const float dv = float(blk->d);
-            *(threadgroup float4*)(&w_smem[lr * WS + u_col + 0u]) = float4(char4(*(device const packed_char4*)(blk->qs + u_col))) * dv;
-            *(threadgroup float4*)(&w_smem[lr * WS + u_col + 4u]) = float4(char4(*(device const packed_char4*)(blk->qs + u_col + 4u))) * dv;
+            *(threadgroup vec<T,4>*)(&w_smem[lr * WS + u_col + 0u]) = vec<T,4>(float4(char4(*(device const packed_char4*)(blk->qs + u_col))) * dv);
+            *(threadgroup vec<T,4>*)(&w_smem[lr * WS + u_col + 4u]) = vec<T,4>(float4(char4(*(device const packed_char4*)(blk->qs + u_col + 4u))) * dv);
         }
         {
             const uint32_t lb = tid >> 3;
             const uint32_t lk = (tid & 7u) << 2;
             if (lb < b_cnt) {
                 const float4 xv = *(device const float4*)(act + uint64_t(s_ids[lb]) * 512u + k0 + lk);
-                x_smem[(lk + 0u) * XS + lb] = xv.x;
-                x_smem[(lk + 1u) * XS + lb] = xv.y;
-                x_smem[(lk + 2u) * XS + lb] = xv.z;
-                x_smem[(lk + 3u) * XS + lb] = xv.w;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(xv.x);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(xv.y);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(xv.z);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(xv.w);
             } else {
-                x_smem[(lk + 0u) * XS + lb] = 0.0f;
-                x_smem[(lk + 1u) * XS + lb] = 0.0f;
-                x_smem[(lk + 2u) * XS + lb] = 0.0f;
-                x_smem[(lk + 3u) * XS + lb] = 0.0f;
+                x_smem[(lk + 0u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 1u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 2u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
+                x_smem[(lk + 3u) * XS + lb] = q4e_activation<T, RoundX>(0.0f);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7648,14 +7796,14 @@ kernel void q4e_moe_down_q8_0_mma16_mb(
         const uint32_t rr = sg_id * 16u;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_float8x8 x0, w0, w1;
+            simdgroup_matrix<T, 8, 8> x0, w0, w1;
             simdgroup_load(x0, &x_smem[ks * XS + 0u], XS);
             simdgroup_load(w0, &w_smem[(rr + 0u) * WS + ks], WS);
             simdgroup_load(w1, &w_smem[(rr + 8u) * WS + ks], WS);
             simdgroup_multiply_accumulate(acc[0][0], w0, x0, acc[0][0]);
             simdgroup_multiply_accumulate(acc[1][0], w1, x0, acc[1][0]);
             if (b_cnt > 8u) {
-                simdgroup_float8x8 x1;
+                simdgroup_matrix<T, 8, 8> x1;
                 simdgroup_load(x1, &x_smem[ks * XS + 8u], XS);
                 simdgroup_multiply_accumulate(acc[0][1], w0, x1, acc[0][1]);
                 simdgroup_multiply_accumulate(acc[1][1], w1, x1, acc[1][1]);
@@ -7665,20 +7813,21 @@ kernel void q4e_moe_down_q8_0_mma16_mb(
     }
 
     const uint32_t rr = sg_id * 16u;
-    simdgroup_store(acc[0][0], &w_smem[(rr + 0u) * WS + 0u], WS);
-    simdgroup_store(acc[1][0], &w_smem[(rr + 8u) * WS + 0u], WS);
+    simdgroup_store(acc[0][0], &w_out[(rr + 0u) * WS + 0u], WS);
+    simdgroup_store(acc[1][0], &w_out[(rr + 8u) * WS + 0u], WS);
     if (b_cnt > 8u) {
-        simdgroup_store(acc[0][1], &w_smem[(rr + 0u) * WS + 8u], WS);
-        simdgroup_store(acc[1][1], &w_smem[(rr + 8u) * WS + 8u], WS);
+        simdgroup_store(acc[0][1], &w_out[(rr + 0u) * WS + 8u], WS);
+        simdgroup_store(acc[1][1], &w_out[(rr + 8u) * WS + 8u], WS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
         const uint32_t lb = idx & 15u;
         const uint32_t lr = idx >> 4;
-        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_smem[lr * WS + lb];
+        if (lb < b_cnt) down_out[uint64_t(s_ids[lb]) * 2048u + row_base + lr] = w_out[lr * WS + lb];
     }
 }
+Q4E_PRECISIONS(q4e_moe_down_q8_0_mma16, device const ExpertTrapState*, device const float*, device const block_q8_0_raw*, device const block_q8_0_raw*, device const uint4*, device const uint32_t*, device float*, constant uint32_t&, constant uint32_t&, uint2, uint, uint)
 
 // 10G-5. Exact Slot-0..8 Weighted Reduction: down_out[B, 9, 2048] -> y_out[B, 2048]
 //        Grid: (4, B, 1), TG: (128, 1, 1) (512 float4s = 2048 floats/token, hot in SLC!)
@@ -8958,3 +9107,549 @@ kernel void q4e_idx_topk_select_tiered_mb(
                           tid, hist, prefix, need, count, ties);
     }
 }
+
+#ifdef Q4E_MPP
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+using Q4eMatmul = matmul2d<matmul2d_descriptor(64, 32, 32, false, false, true,
+    matmul2d_descriptor::mode::multiply_accumulate), metal::execution_simdgroups<4>>;
+
+template<uint Fmt>
+kernel void q4e_mpp(
+    device const uchar* raw [[buffer(0)]], device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]], constant Q4eGemmParams& p [[buffer(3)]],
+    device const half2* pr [[buffer(4)]], device const ExpertTrapState* trap [[buffer(30)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (trap && trap->tripped) return;
+    threadgroup Q4eTileStorage<half, 64 * 32, 32 * 32> storage;
+    threadgroup half* w_tile = storage.input.weights;
+    threadgroup half* x_tile = storage.input.activations;
+    threadgroup float* out = storage.output;
+    tensor<threadgroup half, extents<int, 32, 64>, tensor_inline> a(w_tile, extents<int, 32, 64>());
+    tensor<threadgroup half, extents<int, 32, 32>, tensor_inline> b(x_tile, extents<int, 32, 32>());
+    tensor<threadgroup float, extents<int, 32, 64>, tensor_inline> c(out, extents<int, 32, 64>());
+    Q4eMatmul op;
+    auto acc = op.get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+    const uint stride = (p.flags & 2) ? 260 : p.K;
+    // Two threads per row, each writing four consecutive half4 vectors.
+    const uint row = tg.x * 64 + tid / 2, offset = (tid & 1) * 16;
+    threadgroup half4* dst = (threadgroup half4*)(w_tile + tid * 16);
+    const ulong base = ulong(min(row, p.N - 1)) * p.K;
+    for (uint k = 0; k < p.K; k += 32) {
+        if (row >= p.N) {
+            dst[0] = dst[1] = dst[2] = dst[3] = half4(0);
+        } else if (Fmt == 15) {
+            const half2 scale = pr[(base + k) / 32];
+            device const uint* words = (device const uint*)raw + (base + k + offset) / 8;
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                const uint4 bits = uint4(words[j]) >> uint4(0, 4, 8, 12);
+                dst[2*j] = half4(fma(float4(bits & 15u), float(scale.x), float(scale.y)));
+                dst[2*j+1] = half4(fma(float4((bits >> 16) & 15u), float(scale.x), float(scale.y)));
+            }
+        } else if (Fmt == 0) {
+            device const auto& blk = ((device const block_q4_K_raw*)raw)[(base+k)/256];
+            const uint sub = (k >> 5) & 7;
+            float sc, mn;
+            get_scale_min_k4(sub, blk.scales, sc, mn);
+            const float ds = float(blk.d) * sc, dm = float(blk.dmin) * mn;
+            device const uint* words = (device const uint*)(blk.qs + (sub >> 1)*32 + offset);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint bits = (words[j] >> (4*(sub & 1))) & 0x0f0f0f0fu;
+                dst[j] = half4(fma(float4(as_type<uchar4>(bits)), ds, -dm));
+            }
+        } else {
+            static_assert(Fmt == 0 || Fmt == 2 || Fmt == 15, "Unsupported MPP format");
+            device const auto& blk = ((device const block_q6_K_raw*)raw)[(base+k)/256];
+            const uint h = (k >> 7) & 1, q = (k >> 5) & 3;
+            const float ds = float(blk.d) * float(blk.scales[h*8 + q*2 + (tid & 1)]);
+            // 210-byte blocks require packed loads even for aligned tile offsets.
+            device const packed_uchar4* lo = (device const packed_uchar4*)(blk.ql + h*64 + (q&1)*32 + offset);
+            device const packed_uchar4* hi = (device const packed_uchar4*)(blk.qh + h*32 + offset);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint4 l = (uint4(uchar4(lo[j])) >> ((q >> 1)*4)) & 15u;
+                const uint4 u = (uint4(uchar4(hi[j])) >> (q*2)) & 3u;
+                dst[j] = half4(float4(int4(l | (u << 4)) - 32) * ds);
+            }
+        }
+        for (uint i = tid; i < 1024; i += 128) {
+            const uint m = tg.y * 32 + i % 32;
+            x_tile[i] = m < p.B ? half(x[ulong(m) * stride + k + i / 32]) : half(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(a, b, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    acc.store(c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 2048; i += 128) {
+        const uint n = tg.x * 64 + i / 32, m = tg.y * 32 + i % 32;
+        if (n < p.N && m < p.B) {
+            const float v = out[i] * p.scale;
+            y[ulong(m) * p.N + n] = ((p.flags & 1) && n < 256) ? v / (1.f + exp(-v)) : v;
+        }
+    }
+}
+#define Q4E_MPP_KERNEL(FMT, NAME) \
+    template [[host_name(NAME)]] kernel void q4e_mpp<FMT>(device const uchar*, device const float*, \
+        device float*, constant Q4eGemmParams&, device const half2*, device const ExpertTrapState*, uint2, uint);
+Q4E_MPP_KERNEL(0, "q4e_mpp_q4k")
+Q4E_MPP_KERNEL(2, "q4e_mpp_q6k")
+Q4E_MPP_KERNEL(15, "q4e_mpp_q4_32")
+#endif
+
+// One SIMD group per (token, output row), including partial N and B tiles.
+kernel void q4e_gemm_quant_mb(
+    device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]], constant Q4eGemmParams& p [[buffer(3)]],
+    constant uint& fmt [[buffer(4)]], device const ExpertTrapState* trap [[buffer(30)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = tg.x * 4 + sg;
+    if ((trap && trap->tripped) || n >= p.N || tg.y >= p.B) return;
+    x += ulong(tg.y) * ((p.flags & 2) ? 260 : p.K);
+    float sum = 0;
+    for (uint k = lane; k < p.K; k += 32)
+        sum = fma(q4e_embed_elem(w, fmt, n, p.K, k), x[k], sum);
+    const float v = simd_sum(sum) * p.scale;
+    if (!lane) y[ulong(tg.y) * p.N + n] = ((p.flags & 1) && n < 256) ? v / (1.f + exp(-v)) : v;
+}
+
+struct alignas(8) SoftExpertEntry {
+    uint slot;
+    ushort is_cold_q2;
+    uchar gu_fmt, down_fmt;
+};
+static_assert(sizeof(SoftExpertEntry) == 8, "SoftMoE ABI");
+struct Q4ePoolParams { uint dual, gu, down, shared_gu, shared_down; };
+
+// A native-only schedule already contains physical indices. In dual mode only
+// routed keys address the logical table, and key 256 represents expert 255.
+inline SoftExpertEntry q4e_entry(uint key, constant Q4ePoolParams& p,
+                                device const SoftExpertEntry* soft_entries) {
+    if (!key) return {0, 0, uchar(p.shared_gu), uchar(p.shared_down)};
+    if (p.dual) return soft_entries[key - 1];
+    return {key - 1, 0, uchar(p.gu), uchar(p.down)};
+}
+
+inline uint q4e_ts(uint4 group, uint i) {
+    return (group[1 + i / 2] >> (16 * (i & 1))) & 0xffffu;
+}
+
+// Q2_K maps each SIMD lane to four columns in each of two 16-column groups.
+struct PoolInput {
+    float4 lo, hi;
+    float sum_lo, sum_hi;
+};
+struct PoolAffine {
+    float dl, ml, dh, mh;
+    float4 lo, hi;
+};
+
+inline PoolAffine unpack_q2k_blk(device const block_q2_K_raw* b, uint lane) {
+    const uint h = lane >> 4, j = (lane >> 2) & 3, l4 = (lane & 3) * 4;
+    const uint sc = h * 8 + j * 2;
+    const uint a = b->scales[sc], c = b->scales[sc+1];
+    device const uint* words = (device const uint*)(b->qs + h * 32 + l4);
+    const uint4 shifts = uint4(0, 8, 16, 24) + 2*j;
+    return {float(b->d) * (a & 15), float(b->dmin) * (a >> 4),
+            float(b->d) * (c & 15), float(b->dmin) * (c >> 4),
+            float4((uint4(words[0]) >> shifts) & 3u),
+            float4((uint4(words[4]) >> shifts) & 3u)};
+}
+
+inline float eval_q2k_regs(PoolAffine w, PoolInput x) {
+    return fma(w.dl, dot(w.lo, x.lo), -w.ml * x.sum_lo) +
+           fma(w.dh, dot(w.hi, x.hi), -w.mh * x.sum_hi);
+}
+
+inline float dot_q2k_blk(device const block_q2_K_raw* b, uint lane, PoolInput x) {
+    return eval_q2k_regs(unpack_q2k_blk(b, lane), x);
+}
+
+// Each accumulator holds one output row across up to four scheduled tokens.
+// Gate rows are [gate0, gate1, up0, up1]. Decode down uses four adjacent rows.
+struct PoolSums { float4 row[4]; };
+
+template<uint F, bool Gate, bool Batch>
+inline PoolSums pool_tile(device const uchar* w, device const uchar* up, uint row,
+                          device const float* x, uint4 rows, uint count, uint lane) {
+    constexpr uint K = Gate ? 2048 : 512;
+    constexpr uint R = Gate || !Batch ? 4 : 2;
+    constexpr uint M = Batch ? 4 : 1;
+    const uint pair = lane >> 3, l4 = (lane & 7) * 4;
+    PoolSums sums = {};
+    for (uint bi = 0; bi < K/256; ++bi) {
+        PoolInput inputs[M];
+        #pragma unroll
+        for (uint t = 0; t < M; ++t) {
+            if (Batch && t >= count) continue;
+            device const float* src = x + rows[t]*K + bi*256;
+            if (F == 2) {
+                src += lane;
+                inputs[t].lo = float4(src[0], src[32], src[64], src[96]);
+                inputs[t].hi = float4(src[128], src[160], src[192], src[224]);
+            } else {
+                const uint col = F == 11 ? (lane >> 4)*128 + ((lane >> 2)&3)*32 + (lane&3)*4
+                                         : pair*(F == 3 ? 32 : 64) + l4;
+                const uint gap = F == 11 ? 16 : (F == 3 ? 128 : 32);
+                const float4 a = *(device const float4*)(src + col);
+                const float4 b = *(device const float4*)(src + col + gap);
+                inputs[t] = {a, b, a.x+a.y+a.z+a.w, b.x+b.y+b.z+b.w};
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            device const uchar* ptr = Gate && r >= 2 ? up : w;
+            const ulong idx = ulong(row + (Gate ? r%2 : r)) * (K/256) + bi;
+            device const auto* q2 = (device const block_q2_K_raw*)ptr;
+            device const auto* q4 = (device const block_q4_K_raw*)ptr;
+            device const auto* q5 = (device const block_q5_K_raw*)ptr;
+            device const auto* q6 = (device const block_q6_K_raw*)ptr;
+            if (F == 3) {
+                // Eight 32-value blocks per K step, four blocks per SIMD pass.
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j) {
+                    device const auto* b = (device const block_q8_0_raw*)ptr + idx*8 + j*4 + pair;
+                    if (!Batch) {
+                        sums.row[r].x += dot_q8_0_4(b, l4, j ? inputs[0].hi : inputs[0].lo);
+                    } else {
+                        const float4 q = float4(char4(*(device const packed_char4*)(b->qs + l4)));
+                        const float d = float(b->d);
+                        #pragma unroll
+                        for (uint t = 0; t < M; ++t)
+                            if (t < count) sums.row[r][t] += d * dot(q, j ? inputs[t].hi : inputs[t].lo);
+                    }
+                }
+            } else if (!Batch) {
+                const PoolInput v = inputs[0];
+                const float4 a = v.lo, b = v.hi;
+                if (F == 11) sums.row[r].x += dot_q2k_blk(q2+idx, lane, v);
+                if (F == 0) sums.row[r].x += dot_q4k_blk(q4+idx, lane, pair, a,b,v.sum_lo,v.sum_hi);
+                if (F == 1) sums.row[r].x += dot_q5k_blk(q5+idx, lane, pair, l4, a,b,v.sum_lo,v.sum_hi);
+                if (F == 2) sums.row[r].x += dot_q6k_blk(q6+idx, lane, lane>>4, a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w);
+            } else if (F == 2) {
+                float d,w0,w1,w2,w3,w4,w5,w6,w7;
+                unpack_q6k_blk(q6+idx, lane, lane>>4, d,w0,w1,w2,w3,w4,w5,w6,w7);
+                #pragma unroll
+                for (uint t = 0; t < M; ++t) {
+                    if (t >= count) continue;
+                    const float4 a = inputs[t].lo, b = inputs[t].hi;
+                    sums.row[r][t] += eval_q6k_regs(d,w0,w1,w2,w3,w4,w5,w6,w7,
+                                                    a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w);
+                }
+            } else {
+                PoolAffine v;
+                if (F == 11) v = unpack_q2k_blk(q2+idx, lane);
+                if (F == 0) unpack_q4k_blk(q4+idx, lane, pair, v.dl,v.ml,v.dh,v.mh,v.lo,v.hi);
+                if (F == 1) unpack_q5k_blk(q5+idx, lane, pair, l4, v.dl,v.ml,v.dh,v.mh,v.lo,v.hi);
+                #pragma unroll
+                for (uint t = 0; t < M; ++t) {
+                    if (t >= count) continue;
+                    const PoolInput a = inputs[t];
+                    sums.row[r][t] += F == 11 ? eval_q2k_regs(v, a) :
+                        eval_q4k_regs(v.dl,v.ml,v.dh,v.mh,v.lo,v.hi,a.lo,a.hi,a.sum_lo,a.sum_hi);
+                }
+            }
+        }
+    }
+    return sums;
+}
+
+template<bool Gate, bool Batch>
+inline PoolSums pool_dot(uint fmt, device const uchar* w, device const uchar* up, uint row,
+                         device const float* x, uint4 rows, uint count, uint lane) {
+    switch (fmt) {
+        case 11: return pool_tile<11,Gate,Batch>(w,up,row,x,rows,count,lane);
+        case 0: return pool_tile<0,Gate,Batch>(w,up,row,x,rows,count,lane);
+        case 1: return pool_tile<1,Gate,Batch>(w,up,row,x,rows,count,lane);
+        case 2: return pool_tile<2,Gate,Batch>(w,up,row,x,rows,count,lane);
+        case 3: return pool_tile<3,Gate,Batch>(w,up,row,x,rows,count,lane);
+    }
+    constexpr uint K = Gate ? 2048 : 512;
+    PoolSums sums = {};
+    for (uint k = lane; k < K; k += 32) {
+        for (uint r = 0; r < (Gate || !Batch ? 4u : 2u); ++r) {
+            const float v = q4e_embed_elem(Gate && r >= 2 ? up : w, fmt, row + (Gate ? r%2 : r), K, k);
+            for (uint t = 0; t < count; ++t) sums.row[r][t] += v * x[rows[t]*K+k];
+        }
+    }
+    return sums;
+}
+
+// Reuse each dequantized weight for up to four tokens of the same expert.
+template<bool Batch>
+kernel void q4e_pool_gate(
+    device const float* x [[buffer(0)]], device const uchar* gate [[buffer(1)]],
+    device const uchar* up [[buffer(2)]], device const uchar* shared_gate [[buffer(3)]],
+    device const uchar* shared_up [[buffer(4)]], device const uint* ids [[buffer(5)]],
+    device float* act [[buffer(6)]], constant Q4ePoolParams& p [[buffer(7)]],
+    device const SoftExpertEntry* soft_entries [[buffer(8)]],
+    device const uchar* cold_gate [[buffer(9)]], device const uchar* cold_up [[buffer(10)]],
+    device const ExpertTrapState* trap [[buffer(30)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    if (trap && trap->tripped) return;
+    const uint4 group = Batch ? ((device const uint4*)ids)[tg.y]
+        : uint4(65536u | (tg.y == 8 ? 0u : ids[tg.y] + 1u), tg.y, 0, 0);
+    const uint count = group.x >> 16, key = group.x & 0xffffu;
+    if (!count) return;
+    const auto e = q4e_entry(key, p, soft_entries);
+    gate = !key ? shared_gate : (e.is_cold_q2 ? cold_gate : gate);
+    up = !key ? shared_up : (e.is_cold_q2 ? cold_up : up);
+    const uint row = tg.x * 4 + sg * 2;
+    uint4 rows(0);
+    for (uint t = 0; t < count; ++t) rows[t] = q4e_ts(group, t) >> 4;
+    const auto sums = pool_dot<true,Batch>(e.gu_fmt, gate, up, e.slot*512 + row, x, rows, count, lane);
+    for (uint t = 0; t < count; ++t) {
+        const uint dst = (rows[t]*9 + (q4e_ts(group,t) & 15))*512 + row;
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            const float a = simd_sum(sums.row[r][t]), b = simd_sum(sums.row[r+2][t]);
+            if (!lane) act[dst+r] = a / (1.f + exp(-a)) * b;
+        }
+    }
+}
+
+template<bool Batch>
+kernel void q4e_pool_down(
+    device const float* act [[buffer(0)]], device const uchar* down [[buffer(1)]],
+    device const uchar* shared_down [[buffer(2)]], device const uint* ids [[buffer(3)]],
+    device const float* weights [[buffer(4)]], device const float* shared_weight [[buffer(5)]],
+    device float* y [[buffer(6)]], constant Q4ePoolParams& p [[buffer(7)]],
+    device const SoftExpertEntry* soft_entries [[buffer(8)]], device const uchar* cold_down [[buffer(9)]],
+    device const ExpertTrapState* trap [[buffer(30)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    if (trap && trap->tripped) return;
+    const uint row = (tg.x * 2 + sg) * (Batch ? 2 : 4);
+    float4 result(0);
+    for (uint slot = 0; slot < (Batch ? 1u : 9u); ++slot) {
+        const uint4 group = Batch ? ((device const uint4*)ids)[tg.y]
+            : uint4(65536u | (slot == 8 ? 0u : ids[slot] + 1u), slot, 0, 0);
+        const uint count = group.x >> 16, key = group.x & 0xffffu;
+        if (!count) return;
+        const auto e = q4e_entry(key, p, soft_entries);
+        device const uchar* w = !key ? shared_down : (e.is_cold_q2 ? cold_down : down);
+        uint4 rows(0);
+        for (uint i = 0; i < count; ++i) {
+            const uint ts = q4e_ts(group, i);
+            rows[i] = (ts >> 4) * 9 + (ts & 15);
+        }
+        const auto sums = pool_dot<false,Batch>(e.down_fmt, w, w, e.slot*2048 + row, act, rows, count, lane);
+        if (Batch) {
+            for (uint i = 0; i < count; ++i) {
+                const float a = simd_sum(sums.row[0][i]), b = simd_sum(sums.row[1][i]);
+                if (!lane) *(device float2*)(y + rows[i]*2048 + row) = float2(a, b);
+            }
+        } else {
+            const float scale = key ? weights[slot] : shared_weight[0];
+            result = fma(float4(scale), float4(sums.row[0].x, sums.row[1].x, sums.row[2].x, sums.row[3].x), result);
+        }
+    }
+    if (!Batch) {
+        result = simd_sum(result);
+        if (!lane) *(device float4*)(y + row) = result;
+    }
+}
+#define Q4E_POOL(BATCH, GU, DOWN) \
+    template [[host_name(GU)]] kernel void q4e_pool_gate<BATCH>(device const float*, device const uchar*, \
+        device const uchar*, device const uchar*, device const uchar*, device const uint*, device float*, \
+        constant Q4ePoolParams&, device const SoftExpertEntry*, device const uchar*, device const uchar*, \
+        device const ExpertTrapState*, uint2, uint, uint); \
+    template [[host_name(DOWN)]] kernel void q4e_pool_down<BATCH>(device const float*, device const uchar*, \
+        device const uchar*, device const uint*, device const float*, device const float*, device float*, \
+        constant Q4ePoolParams&, device const SoftExpertEntry*, device const uchar*, \
+        device const ExpertTrapState*, uint2, uint, uint);
+Q4E_POOL(false, "q4e_moe_gate_up_soft", "q4e_moe_down_reduce_soft")
+Q4E_POOL(true, "q4e_moe_gate_up_soft_slc_mb", "q4e_moe_down_soft_grp_mb")
+
+// Each lane owns eight consecutive columns. Packed loads preserve the two-byte
+// alignment of successive Q6_K and Q8_0 blocks.
+inline void q4e_pool_unpack8(device const uchar* raw, uint fmt, uint row, uint K,
+                             uint bi, uint sub, uint col, thread float4& lo, thread float4& hi) {
+    const ulong block = ulong(row) * (K >> 8) + bi;
+    const uint h = sub >> 2, j = sub & 3;
+    const uint sc = h * 8 + 2 * j + (col >> 4);
+    uchar4 a, b;
+    float scale, bias;
+    if (fmt == 11) {
+        device const auto& w = ((device const block_q2_K_raw*)raw)[block];
+        const uint s = w.scales[sc];
+        scale = float(w.d) * (s & 15);
+        bias = -float(w.dmin) * (s >> 4);
+        device const uchar* q = w.qs + h * 32 + col;
+        a = (*(device const uchar4*)q >> (2*j)) & 3;
+        b = (*(device const uchar4*)(q+4) >> (2*j)) & 3;
+    } else if (fmt <= 1) {
+        device const uchar* base = raw + block * (fmt ? sizeof(block_q5_K_raw) : sizeof(block_q4_K_raw));
+        float s, m;
+        get_scale_min_k4(sub, base + 4, s, m);
+        scale = float(((device const half*)base)[0]) * s;
+        bias = -float(((device const half*)base)[1]) * m;
+        device const uchar* q = base + 16 + (fmt ? 32 : 0) + (sub >> 1)*32 + col;
+        const uint shift = 4*(sub & 1);
+        a = (*(device const uchar4*)q >> shift) & 15;
+        b = (*(device const uchar4*)(q+4) >> shift) & 15;
+        if (fmt) {
+            device const uchar* high = base + 16 + col;
+            a |= ((*(device const uchar4*)high >> sub) & 1) << 4;
+            b |= ((*(device const uchar4*)(high+4) >> sub) & 1) << 4;
+        }
+    } else if (fmt == 2) {
+        device const auto& w = ((device const block_q6_K_raw*)raw)[block];
+        scale = float(w.d) * float(w.scales[sc]);
+        bias = -32.f * scale;
+        device const uchar* q = w.ql + h*64 + (j&1)*32 + col;
+        device const uchar* high = w.qh + h*32 + col;
+        const uint shift = (j >> 1)*4;
+        a = (uchar4(*(device const packed_uchar4*)q) >> shift) & 15;
+        b = (uchar4(*(device const packed_uchar4*)(q+4)) >> shift) & 15;
+        a |= ((uchar4(*(device const packed_uchar4*)high) >> (2*j)) & 3) << 4;
+        b |= ((uchar4(*(device const packed_uchar4*)(high+4)) >> (2*j)) & 3) << 4;
+    } else if (fmt == 3) {
+        device const auto& w = ((device const block_q8_0_raw*)raw)[block*8 + sub];
+        lo = float4(*(device const packed_char4*)(w.qs+col)) * float(w.d);
+        hi = float4(*(device const packed_char4*)(w.qs+col+4)) * float(w.d);
+        return;
+    } else {
+        const uint k = bi*256 + sub*32 + col;
+        for (uint i = 0; i < 4; ++i) {
+            lo[i] = q4e_embed_elem(raw, fmt, row, K, k+i);
+            hi[i] = q4e_embed_elem(raw, fmt, row, K, k+i+4);
+        }
+        return;
+    }
+    lo = fma(float4(a), scale, bias);
+    hi = fma(float4(b), scale, bias);
+}
+
+// Gate and up use the same 32 rows of two matrices. Down uses two
+// consecutive 32-row halves of one matrix with the same activation tile.
+template<typename T, bool RoundX, bool Gate>
+inline void q4e_pool_mma16(device const float* x, device const uchar* w0, device const uchar* w1,
+                            device float* out, device const uint* hot_ts, uint4 tile,
+                            uint slot, uint fmt, uint2 tg, uint tid, uint sg,
+                            threadgroup Q4eTileStorage<T, 64*36, 32*20>& storage,
+                            threadgroup uint* ids) {
+    constexpr uint K = Gate ? 2048 : 512, N = Gate ? 512 : 2048;
+    constexpr uint WS = 36, XS = 20;
+    const uint count = tile.x >> 16, base = tg.x * (Gate ? 32 : 64);
+    if (tid < count) {
+        const uint ts = hot_ts[tile.y + tid];
+        ids[tid] = (ts >> 4)*9 + (ts & 15);
+    }
+    threadgroup T* weights = storage.input.weights;
+    threadgroup T* xs = storage.input.activations;
+    const uint row = tid >> 2, col = (tid & 3)*8;
+    const uint r = slot*N + base + row;
+    const uint lb = tid >> 3, lk = (tid & 7)*4;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint t = 0; t < 2; ++t)
+            acc[i][t] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint id = lb < count ? ids[lb] : 0;
+    x += ulong(Gate ? id/9 : id)*K + lk;
+    for (uint bi = 0; bi < K/256; ++bi) {
+        for (uint sub = 0; sub < 8; ++sub) {
+            #pragma unroll
+            for (uint i = 0; i < 2; ++i) {
+                float4 lo, hi;
+                q4e_pool_unpack8(i ? w1 : w0, fmt, r + (Gate ? 0 : i*32), K, bi, sub, col, lo, hi);
+                threadgroup auto* dst = (threadgroup vec<T,4>*)(weights + (row+i*32)*WS + col);
+                dst[0] = vec<T,4>(lo);
+                dst[1] = vec<T,4>(hi);
+            }
+            const float4 v = lb < count ? *(device const float4*)(x + bi*256 + sub*32) : float4(0);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) xs[(lk+i)*XS+lb] = q4e_activation<T,RoundX>(v[i]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint k = 0; k < 32; k += 8) {
+                simdgroup_matrix<T,8,8> w[2], xv;
+                simdgroup_load(w[0], weights + sg*8*WS + k, WS);
+                simdgroup_load(w[1], weights + (sg*8+32)*WS + k, WS);
+                #pragma unroll
+                for (uint t = 0; t < 2; ++t) {
+                    if (t*8 >= count) continue;
+                    simdgroup_load(xv, xs + k*XS + t*8, XS);
+                    simdgroup_multiply_accumulate(acc[0][t], w[0], xv, acc[0][t]);
+                    simdgroup_multiply_accumulate(acc[1][t], w[1], xv, acc[1][t]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup float* result = storage.output;
+    for (uint i = 0; i < 2; ++i)
+        for (uint t = 0; t*8 < count; ++t)
+            simdgroup_store(acc[i][t], result + (sg*8+i*32)*WS + t*8, WS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < (Gate ? 512u : 1024u); idx += 128) {
+        const uint b = idx & 15, lr = idx >> 4;
+        if (b >= count) continue;
+        const float a = result[lr*WS+b];
+        out[ids[b]*N + base + lr] = Gate ? a/(1.f + exp(-a))*result[(lr+32)*WS+b] : a;
+    }
+}
+
+template<typename T, bool RoundX>
+kernel void q4e_pool_gate_mma16(
+    device const float* x [[buffer(0)]], device const uchar* gate [[buffer(1)]],
+    device const uchar* up [[buffer(2)]], device const uchar* shared_gate [[buffer(3)]],
+    device const uchar* shared_up [[buffer(4)]], device const uint4* hot_tiles [[buffer(5)]],
+    device float* act [[buffer(6)]], constant Q4ePoolParams& p [[buffer(7)]],
+    device const SoftExpertEntry* soft_entries [[buffer(8)]],
+    device const uchar* cold_gate [[buffer(9)]], device const uchar* cold_up [[buffer(10)]],
+    device const uint* hot_ts [[buffer(11)]], device const ExpertTrapState* trap [[buffer(30)]],
+    uint2 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (trap && trap->tripped) return;
+    const uint4 tile = hot_tiles[tg_id.y];
+    if (!(tile.x >> 16)) return;
+    const uint eid_key = tile.x & 0xffffu;
+    const auto e = q4e_entry(eid_key, p, soft_entries);
+    gate = !eid_key ? shared_gate : (e.is_cold_q2 ? cold_gate : gate);
+    up = !eid_key ? shared_up : (e.is_cold_q2 ? cold_up : up);
+    threadgroup Q4eTileStorage<T,64*36,32*20> storage;
+    threadgroup uint ids[16];
+    q4e_pool_mma16<T,RoundX,true>(x, gate, up, act, hot_ts, tile, e.slot, e.gu_fmt,
+                                  tg_id, tid, sg, storage, ids);
+}
+
+template<typename T, bool RoundX>
+kernel void q4e_pool_down_mma16(
+    device const float* act [[buffer(0)]], device const uchar* down [[buffer(1)]],
+    device const uchar* shared_down [[buffer(2)]], device const uint4* hot_tiles [[buffer(3)]],
+    device const uint* hot_ts [[buffer(4)]], device float* out [[buffer(6)]],
+    constant Q4ePoolParams& p [[buffer(7)]], device const SoftExpertEntry* soft_entries [[buffer(8)]],
+    device const uchar* cold_down [[buffer(9)]], device const ExpertTrapState* trap [[buffer(30)]],
+    uint2 tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (trap && trap->tripped) return;
+    const uint4 tile = hot_tiles[tg_id.y];
+    if (!(tile.x >> 16)) return;
+    const uint eid_key = tile.x & 0xffffu;
+    const auto e = q4e_entry(eid_key, p, soft_entries);
+    down = !eid_key ? shared_down : (e.is_cold_q2 ? cold_down : down);
+    threadgroup Q4eTileStorage<T,64*36,32*20> storage;
+    threadgroup uint ids[16];
+    q4e_pool_mma16<T,RoundX,false>(act, down, down, out, hot_ts, tile, e.slot, e.down_fmt,
+                                   tg_id, tid, sg, storage, ids);
+}
+
+#define Q4E_POOL_MMA16(T, ROUND, SUFFIX) \
+    template [[host_name("q4e_moe_gate_up_soft_mma16" SUFFIX)]] kernel void q4e_pool_gate_mma16<T,ROUND>( \
+        device const float*, device const uchar*, device const uchar*, device const uchar*, device const uchar*, \
+        device const uint4*, device float*, constant Q4ePoolParams&, device const SoftExpertEntry*, \
+        device const uchar*, device const uchar*, device const uint*, device const ExpertTrapState*, uint2, uint, uint); \
+    template [[host_name("q4e_moe_down_soft_mma16" SUFFIX)]] kernel void q4e_pool_down_mma16<T,ROUND>( \
+        device const float*, device const uchar*, device const uchar*, device const uint4*, device const uint*, \
+        device float*, constant Q4ePoolParams&, device const SoftExpertEntry*, device const uchar*, \
+        device const ExpertTrapState*, uint2, uint, uint);
+Q4E_POOL_MMA16(float, false, "_mb")
+Q4E_POOL_MMA16(float, true, "_fp16act_mb")
+Q4E_POOL_MMA16(half, true, "_fp16smem_mb")
+#undef Q4E_POOL_MMA16

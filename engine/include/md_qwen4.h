@@ -16,6 +16,31 @@ namespace mdock {
 // >=24 GiB -> 32768, >=16 GiB -> 16384, <16 GiB -> 8192).
 uint32_t recommended_qwen4_max_seq_len(uint64_t memory_budget_bytes = 0);
 
+enum class Qwen4PrefillPrecision : uint32_t {
+  FP32      = 0u, // Full-FP32 smem W & X + FP32 simdgroup_float8x8 accum (baseline)
+  FP16_ACT  = 1u, // FP16-rounded activation X + FP32 smem W + FP32 accum (single-variable activation ablation)
+  FP16_SMEM = 2u, // FP16 smem W & X (half threadgroup memory) + simdgroup_half8x8 -> FP32 accum
+  MPP       = 3u, // Metal 4 (MSL 4.0) MPP matmul2d FP16 tiles -> FP32 cooperative tensor accum
+};
+
+inline const char* qwen4_prefill_precision_name(Qwen4PrefillPrecision p) {
+  switch (p) {
+    case Qwen4PrefillPrecision::FP16_ACT: return "fp16_act";
+    case Qwen4PrefillPrecision::FP16_SMEM: return "fp16_smem";
+    case Qwen4PrefillPrecision::MPP: return "mpp";
+    case Qwen4PrefillPrecision::FP32:
+    default: return "fp32";
+  }
+}
+
+inline bool parse_qwen4_prefill_precision(const std::string& s, Qwen4PrefillPrecision& out) {
+  if (s == "fp32" || s == "FP32") { out = Qwen4PrefillPrecision::FP32; return true; }
+  if (s == "fp16_act" || s == "FP16_ACT") { out = Qwen4PrefillPrecision::FP16_ACT; return true; }
+  if (s == "fp16_smem" || s == "FP16_SMEM" || s == "fp16") { out = Qwen4PrefillPrecision::FP16_SMEM; return true; }
+  if (s == "mpp" || s == "MPP") { out = Qwen4PrefillPrecision::MPP; return true; }
+  return false;
+}
+
 struct Qwen4LoadOptions {
   uint32_t max_seq_len = 0; // 0 = auto via recommended_qwen4_max_seq_len(), clamped to model ctx & 262144 (65536 in full KV)
   FlashKvConfig kv_config;  // Tiered NVMe Flash-KV & encrypted persistent hybrid prefix cache settings
@@ -31,6 +56,9 @@ struct Qwen4LoadOptions {
   std::string cache_path = "build/engine/md_qwen4_kernels.binarchive";
   ExpertMemoryMode memory_mode = ExpertMemoryMode::AUTO;
   uint64_t memory_budget_bytes = 0;
+  SoftMoePolicy soft_moe_policy = SoftMoePolicy::HYBRID;
+  uint32_t soft_moe_seed = 42u;
+  Qwen4PrefillPrecision prefill_precision = Qwen4PrefillPrecision::FP32;
   bool enable_expert_profile = true;
   std::string profile_path = "";
   bool force_dynamic_moe = false;
@@ -92,8 +120,11 @@ struct Qwen4Stats {
 
   std::string memory_mode = "auto";
   uint64_t memory_budget_bytes = 0;
+  std::string prefill_precision = "fp32";
+  bool mpp_active = false;
   uint64_t model_fingerprint = 0;
   ExpertCacheStats expert_cache;
+  SoftMoeStats soft_moe;
   FlashKvStats flash_kv;
   SlimReadiness slim_readiness;
   std::vector<std::pair<uint64_t, uint64_t>> non_dynamic_warm_ranges;
@@ -125,6 +156,7 @@ class Qwen4Engine {
   uint64_t trim_expert_cache(double keep_fraction = 0.60);
   void flush_expert_profile(bool force = false);
   ExpertCacheStats expert_cache_stats() const;
+  SoftMoeStats soft_moe_stats() const;
   FlashKvStats flash_kv_stats() const;
   SlimReadiness slim_readiness() const;
   uint64_t model_fingerprint() const;
