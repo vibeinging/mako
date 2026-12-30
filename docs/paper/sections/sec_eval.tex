@@ -1,0 +1,164 @@
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+We evaluated \oursys on real Apple Silicon hardware to answer five questions:
+(Q1)~How did \oursys compare end-to-end against a production local Metal runtime (\texttt{Ollama}/\texttt{llama.cpp}) in throughput, TTFT, and GPU working-set memory?
+(Q2)~Did zero-deletion \softmoe eliminate the out-of-domain accuracy collapse of static expert pruning while avoiding flash traps, including under zero-data cold start?
+(Q3)~What were the isolated single-factor contributions of REAP saliency, adaptive layer width, anchors, speculative width $M$, and 2Q cache replacement?
+(Q4)~How effectively did hybrid encrypted \flashkv bound long-context memory, I/O latency, and privacy overhead?
+(Q5)~Where were the negative results and practical performance boundaries of each optimization?
+
+\subsection{Experimental Setup}
+\label{sec:eval_setup}
+
+\hi{Hardware and Real Model Checkpoints.}
+All experiments ran on an Apple Mac mini equipped with an Apple M4 Pro SoC (12-core CPU, 16-core Apple9 GPU, $64\unit{GB}$ unified LPDDR5X memory at $\sim 273\unit{GB/s}$, internal NVMe SSD, macOS~26.3.1, Metal~4). We evaluated three real-weight checkpoints without mock substitution:
+(i)~\texttt{Qwen4-35B-A3B-Q4\_K\_M} ($33.60\unit{GiB}$ single-file GGUF stored on an external USB SSD, $40$ trunk layers plus $1$ MTP layer, $E{=}256$, $k{=}8$, $V{=}248{,}320$, $13.11\unit{GiB}$ PLE);
+(ii)~two-shard \texttt{Qwen4-35B-A3B-Uncensored-Q4\_K\_M} ($35.93\unit{GiB}$, sibling shard~2 holding $13.11\unit{GiB}$ Q5\_0 PLE) paired with its companion 27-layer vision projector \texttt{mmproj-F16} ($855.9\unit{MiB}$ weights, $1{,}005.1\unit{MiB}$ with persistent Metal workspace); and
+(iii)~\texttt{bge-m3} ($1.08\unit{GiB}$) for dense regression validation.
+
+\hi{Workloads, Metrics, and Baselines.}
+We measured four complementary real-hardware suites:
+(1)~\emph{End-to-End Serving Benchmark (Exp~1)}: short ($\sim 60$-token) and long ($2{,}812$--$3{,}608$-token C++ technical header) prompts with unique per-run prefixes to defeat KV prefix reuse ($N{=}3$ warm runs, greedy decoding, $128$ output tokens, $8\unit{K}$ context), comparing \texttt{Ollama}~0.40.22 (\texttt{llama.cpp} Metal) against \oursys \emph{Full}, \softmoe $16\unit{GiB}$, and \flashmoe $12\unit{GiB}$.
+(2)~\emph{24-Task Multi-Domain Executable/Exact Benchmark (Exp~2)}: six Python algorithmic tasks verified by live unit-test execution, six exact multi-step math problems, six quantitative finance calculations, and six clinical/systems reasoning tasks ($24$ total), calibrated solely on an isolated C++ file (\texttt{md\_flash\_kv.mm}) so coding served as the calibrated domain and the remaining 18 tasks measured cross-domain generalization.
+(3)~\emph{Full-Vocabulary Distributional Suites}: exact $248{,}320$-vocabulary FP64/FP32 $\DKL(P_{\mathrm{full}} \,\|\, Q)$ and perplexity ($\mathrm{PPL}$) across two disjoint corpora—3,871 held-out tokens spanning finance (\texttt{eval\_fin}), systems code (\texttt{eval\_code}), and clinical medicine (\texttt{eval\_med}) for the 10-way single-factor pruning ladder, plus strictly disjoint C++ source (Split~B) and Chinese architecture prose (Split~C) for \softmoe ablations.
+(4)~\emph{Long-Context and Multimodal Suites}: $8\unit{K}$--$128\unit{K}$ memory scaling, $8\unit{K}$/$16\unit{K}$ 8-needle factual recall, cross-process \texttt{.mkvc} restarts, Metal~4 \texttt{MPP} prefill ($5{,}843$ tokens, $N{=}5$), and 3D \texttt{IMRoPE} multimodal OCR/table/spatial tasks.
+All repeated runs reported mean $\pm$ standard deviation; \flashmoe USB ablations used counter-balanced ABBA ordering to eliminate thermal/drive-order bias.
+
+\subsection{End-to-End Comparison vs.\ SOTA Runtime}
+\label{sec:eval_e2e}
+
+\begin{table*}[t!]
+\centering
+\caption{End-to-end comparison on Apple M4 Pro running \texttt{Qwen4-35B-A3B-Q4\_K\_M} ($N{=}3$ warm runs, greedy, $128$ output tokens, unique prefix per run; mean $\pm$ SD). \oursys \softmoe $16\unit{GiB}$ outperformed \texttt{Ollama}/\texttt{llama.cpp} Metal in decoding throughput while consuming $25.4\%$ less GPU memory and incurring zero SSD traps.}
+\label{tab:e2e_baselines}
+\footnotesize
+\setlength{\tabcolsep}{4.8pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{System / Mode} & \textbf{GPU Mem} & \textbf{Load} & \textbf{Short Dec.} & \textbf{Long Prefill} & \textbf{Long Dec.} & \textbf{Long TTFT} & \textbf{SSD} \\
+ & \textbf{(GiB)} & \textbf{(s)} & \textbf{(tok/s)} & \textbf{(tok/s)} & \textbf{(tok/s)} & \textbf{(s)} & \textbf{Traps} \\
+\midrule
+\texttt{Ollama} 0.40.22 (\texttt{llama.cpp}) & $20.69$ & $32.74$ & $29.09 \pm 0.71$ & $\best{353.69} \pm 6.94^\dagger$ & $36.36 \pm 0.38$ & $\best{7.95} \pm 0.16^\dagger$ & $0$ \\
+\oursys \textbf{Full} (0-GPU PLE) & $20.55$ & $26.48$ & $\best{47.90} \pm 2.15$ & $303.24 \pm 12.83$ & $\best{43.32} \pm 2.33$ & $11.91 \pm 0.51$ & $0$ \\
+\oursys \textbf{\softmoe 16G} (Hybrid) & $15.44$ & $26.25$ & $43.75 \pm 1.49$ & $283.41 \pm 3.03$ & $40.73 \pm 3.25$ & $12.73 \pm 0.14$ & $\best{0}$ \\
+\oursys \textbf{\flashmoe 12G} (Lossless) & $\best{11.55}$ & $\best{1.50}$ & $26.93 \pm 1.90$ & $23.96 \pm 1.26$ & $19.04 \pm 0.32$ & $150.83 \pm 7.80$ & $17{,}606$ \\
+\bottomrule
+\multicolumn{8}{@{}p{0.97\textwidth}@{}}{\scriptsize $^\dagger$ \texttt{Ollama} tokenized the long header into $2{,}812$ tokens vs.\ $3{,}608$ tokens in \oursys's tokenizer and uses FP16 prefill; \oursys default prefill is strict FP32 (optional Metal~4 \texttt{MPP} reached $343.4\unit{tok/s}$ in \S\ref{sec:eval_kv}).}
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{figs/fig_e2e_baselines.pdf}
+\caption{End-to-end serving comparison on M4 Pro (\texttt{Qwen4-35B-A3B}, $N{=}3$): (a)~short and long decode throughput, (b)~long-prompt prefill throughput, and (c)~active GPU working-set memory against a $16\unit{GiB}$ budget.}
+\label{fig:e2e_baselines}
+\end{figure*}
+
+Table~\ref{tab:e2e_baselines} and Figure~\ref{fig:e2e_baselines} present the live end-to-end comparison. Three findings stood out:
+(1)~\emph{Decoding speed}: \oursys \emph{Full} achieved $47.90\unit{tok/s}$ on short prompts ($1.65\times$ faster than \texttt{Ollama}'s $29.09\unit{tok/s}$) and $43.32\unit{tok/s}$ on $3.6\unit{K}$-token prompts ($1.19\times$ faster than \texttt{Ollama}'s $36.36\unit{tok/s}$), while cutting cold model load time by $19.1\%$ ($26.48\unit{s}$ vs.\ $32.74\unit{s}$) via zero-copy binding and 0-GPU PLE mapping.
+(2)~\emph{Zero-trap budget compression}: \oursys \softmoe $16\unit{GiB}$ held all $10{,}240$ experts ($4{,}042$ hot native $+$ $6{,}198$ cold Q2\_K) in $15.44\unit{GiB}$ of total GPU working memory ($25.4\%$ less than \texttt{Ollama}'s $20.69\unit{GiB}$), incurred $0$ SSD traps ($0.0\unit{ms}$ external I/O wait), and still delivered $43.75\unit{tok/s}$ short decoding ($1.50\times$ \texttt{Ollama}) and $40.73\unit{tok/s}$ long decoding ($1.12\times$ \texttt{Ollama}).
+(3)~\emph{Why demand paging collapsed on long prefill}: Under an external-SSD $12\unit{GiB}$ budget, bit-exact \flashmoe loaded in $1.50\unit{s}$ and stayed within $11.55\unit{GiB}$, but evaluating $3{,}608$ prompt tokens activated nearly every expert across all 40 layers, triggering $17{,}606$ cumulative traps ($137.0\unit{s}$ mean I/O wait) and throttling prefill to $23.96\unit{tok/s}$. Zero-deletion \softmoe accelerated long prefill by $11.83\times$ ($283.41$ vs.\ $23.96\unit{tok/s}$) and long decode by $2.14\times$ ($40.73$ vs.\ $19.04\unit{tok/s}$). We also observed honestly that \texttt{Ollama}'s FP16 \texttt{llama.cpp} prefill ($353.69\unit{tok/s}$) exceeded \oursys's default strict-FP32 prefill ($303.24\unit{tok/s}$); enabling \oursys's optional Metal~4 \texttt{MPP} prefill closed this gap to $343.4\unit{tok/s}$ (\S\ref{sec:eval_kv}).
+
+\subsection{Multi-Domain Fidelity and 24-Task Accuracy}
+\label{sec:eval_acc}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{figs/fig_pareto_kl_acc.pdf}
+\caption{Fidelity and multi-domain generalization under memory budgets: (a)~exact $248{,}320$-vocabulary mean $\DKL$ on strictly disjoint in-domain C++ (Split~B) and out-of-domain Chinese prose (Split~C); (b)~live 24-task executable/exact pass rates across 4 domains when calibrated solely on C++ code.}
+\label{fig:pareto_kl_acc}
+\end{figure*}
+
+\begin{table}[t!]
+\centering
+\caption{Live 24-task multi-domain benchmark (Exp~2, greedy, calibrated solely on C++ source \texttt{md\_flash\_kv.mm}). Zero-deletion \softmoe preserved $100\%$ accuracy even with zero calibration text, whereas $50\%$ static REAP dropped to $79.2\%$ and emitted corrupted UTF-8 bytes on 2 tasks.}
+\label{tab:acc_24}
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuration} & \textbf{GPU} & \textbf{Code} & \textbf{Math} & \textbf{Fin.} & \textbf{Sys.} & \textbf{Total} & \textbf{UTF-8} \\
+ & \textbf{(GiB)} & \textbf{(/6)} & \textbf{(/6)} & \textbf{(/6)} & \textbf{(/6)} & \textbf{(/24)} & \textbf{Err} \\
+\midrule
+Full-35B (Teacher) & $20.55$ & $6$ & $6$ & $6$ & $6$ & $\best{24}$ (100\%) & $0$ \\
+\softmoe 16G (Hybrid) & $15.54$ & $6$ & $6$ & $6$ & $6$ & $\best{24}$ (100\%) & $0$ \\
+\softmoe 16G ($\qerr$, 0-data) & $15.54$ & $6$ & $6$ & $6$ & $6$ & $\best{24}$ (100\%) & $0$ \\
+\softmoe Uniform Q2\_K & $12.23$ & $6$ & $5$ & $6$ & $6$ & $23$ (95.8\%) & $0$ \\
+Static REAP 50\% (Code) & $11.42$ & $3$ & $6$ & $6$ & $4$ & $19$ (79.2\%) & $\mathbf{2}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\hi{Zero-Deletion \softmoe vs.\ Static Pruning (Full-Vocab $\DKL$ and 24-Task Suite).}
+Figure~\ref{fig:pareto_kl_acc}(a) plots exact $248{,}320$-vocabulary $\DKL$ on disjoint C++ (Split~B) and Chinese (Split~C) held-out sets. Static \texttt{REAP 62.5\%} ($13.18\unit{GiB}$) maintained low in-domain divergence ($\DKL{=}0.0834$), but permanently deleting $37.5\%$ of experts caused out-of-domain Chinese $\DKL$ to spike to $0.6234$ (worst single-token spike $8.093$, top-1 agreement $177/256$). In contrast, zero-deletion \softmoe $16\unit{GiB}$ reduced out-of-domain $\DKL$ by $4.59\times$ to $0.1358$ (REAP scoring, worst spike $1.196$, $-6.77\times$) and $4.40\times$ to $0.1416$ (adaptive Hybrid, top-1 $209/256$), while simultaneously improving in-domain $\DKL$ to $0.0591$ ($-29.1\%$ below \texttt{REAP 62.5\%}). Crucially, even with \emph{zero calibration data}, \softmoe ($\qerr$) lowered $\DKL$ by $26.0\%$ in-domain ($0.2486$ vs.\ $0.3358$) and $26.4\%$ out-of-domain ($0.1661$ vs.\ $0.2255$) relative to equal-budget random selection, and beat \texttt{REAP 62.5\%} out-of-domain by $3.75\times$.
+
+Table~\ref{tab:acc_24} and Figure~\ref{fig:pareto_kl_acc}(b) confirmed this gap on live end-to-end tasks. Both calibrated \softmoe $16\unit{GiB}$ (Hybrid) and zero-data \softmoe $16\unit{GiB}$ ($\qerr$) matched the $20.55\unit{GiB}$ full teacher at $24/24$ ($100.0\%$) across all four domains while saving $5.01\unit{GiB}$ ($-24.4\%$) GPU memory and decoding at $40.9$--$42.4\unit{tok/s}$. Even \softmoe Uniform Q2\_K ($12.23\unit{GiB}$, $-40.5\%$ GPU memory) scored $23/24$ ($95.8\%$, missing one combinatorics problem) with zero malformed bytes. By contrast, $50\%$ static REAP ($11.42\unit{GiB}$, calibrated on C++ source) dropped by $20.8$ percentage points to $19/24$ ($79.2\%$)—failing $3/6$ Python algorithm unit tests (\texttt{lru\_cache}, \texttt{toposort}, \texttt{longest\_subseq}) and $2/6$ systems questions while emitting invalid UTF-8 byte sequences on $2$ tasks. Vectorizing the dual-pool Metal decode kernels lifted \softmoe $M{=}1$ throughput from $16.3$--$18.6\unit{tok/s}$ to $41.2$--$45.8\unit{tok/s}$ ($2.6\times$), and dual-pool \texttt{MMA16} raised $5.8\unit{K}$-token prefill from $\sim 130\unit{tok/s}$ to $305.5\unit{tok/s}$ (FP32) and $322.3\unit{tok/s}$ (FP16 shared memory).
+
+\hi{Single-Factor Pruning Ladder ($3{,}871$ Held-Out Tokens).}
+To isolate every algorithmic factor in static pruning on \texttt{eval\_fin}/\texttt{eval\_code}/\texttt{eval\_med}, we ran a 10-way single-factor ladder at $50\%$ retention ($10.90\unit{GiB}$ GPU): switching from hit frequency to REAP output-norm saliency lowered in-domain $\DKL$ by $20.3\%$ ($0.2538 \to 0.2024$); enabling adaptive per-layer width lowered it another $22.0\%$ ($0.2024 \to 0.1578$); adding a general-domain anchor ($\alpha{=}0.15$) cut mean cross-domain $\DKL$ by $60.2\%$ ($2.0945 \to 0.8341$) and recovered un-truncated 9-task execution from $3/9$ to $7/9$; and upgrading calibration from $486$ raw tokens to $1{,}598$ ChatML tokens cut un-anchored in-domain $\DKL$ by $56.4\%$ ($0.3616 \to 0.1578$). Across retention ratios ($37.5\%$--$100\%$), $62.5\%$ ($13.18\unit{GiB}$) marked the pruning knee before super-linear degradation—still substantially worse out-of-domain than zero-deletion \softmoe.
+
+\subsection{Speculative Width and \flashmoe Cache Ablations}
+\label{sec:eval_flash_moe}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{figs/fig_flash_moe_spec.pdf}
+\caption{Bit-exact \flashmoe ablations on external USB SSD ($N{=}3$, ABBA counter-balanced, $100\%$ bit-exact parity): (a)~forcing $M{=}8$ DFlash2 under $8$--$12\unit{GiB}$ budgets collapsed whole-layer hit rate to $3.92\%$ and slowed decoding; (b)~memory budget Pareto from $8\unit{GiB}$ to Full, contrasted with zero-trap \softmoe $16\unit{GiB}$ ($43.8\unit{tok/s}$).}
+\label{fig:flash_moe_spec}
+\end{figure*}
+
+\begin{table}[t!]
+\centering
+\caption{Bit-exact \flashmoe single-factor cache and profile isolation at $12\unit{GiB}$ budget ($M{=}2$ MTP, pool $= 9.05\unit{GiB}$, USB SSD, $N{=}3$ ABBA, $100\%$ bit-exact).}
+\label{tab:flash_moe_ablation}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Policy $\cdot$ Profile} & \textbf{Decode} & \textbf{TTFT} & \textbf{Exp.} & \textbf{Layer} & \textbf{Net Fault} \\
+ & \textbf{(tok/s)} & \textbf{(ms)} & \textbf{Hit\%} & \textbf{Hit\%} & \textbf{Read (MiB)} \\
+\midrule
+Legacy $\cdot$ Matched & $11.8 \pm 0.1$ & $8{,}058$ & $88.89$ & $46.74$ & $7{,}270$ \\
+ClockRefresh $\cdot$ Matched & $11.8 \pm 0.2$ & $7{,}897$ & $88.94$ & $47.42$ & $7{,}235$ \\
+2Q $\cdot$ Cold (no profile) & $11.9 \pm 0.2$ & $8{,}907$ & $87.56$ & $46.99$ & $8{,}134$ \\
+2Q $\cdot$ Mismatched (Med) & $11.6 \pm 0.2$ & $7{,}299$ & $89.83$ & $45.59$ & $6{,}659$ \\
+\textbf{2Q $\cdot$ Matched (Code)} & $\best{12.3} \pm 0.1$ & $\best{7{,}291}$ & $\best{90.41}$ & $\best{48.35}$ & $\best{6{,}295}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+All 51 dynamic \flashmoe runs matched the \emph{Full} teacher bit-for-bit ($\mathrm{SHA}\text{-}\mathrm{256}$ identical output across every run). Figure~\ref{fig:flash_moe_spec}(a) isolated speculative verification width $M \in \{1, 2, 8\}$ under fixed 2Q caching and matched code profiles: at $8\unit{GiB}$, widening from $M{=}2$ (MTP) to $M{=}8$ (DFlash2) reduced the expert pool by $540\unit{MiB}$, collapsed whole-layer hit rate from $48.85\%$ ($M{=}1$) and $22.75\%$ ($M{=}2$) down to $3.92\%$, inflated SSD reads from $20.07$ to $24.91\unit{GiB}$, and degraded decode from $10.0 \pm 3.8$ to $7.5 \pm 2.2\unit{tok/s}$ (and similarly from $12.8 \pm 0.2$ to $11.4 \pm 0.3\unit{tok/s}$ at $12\unit{GiB}$). This directly validated Equation~\eqref{eq:layer_hit} and \oursys's budget-coupled width controller.
+
+Table~\ref{tab:flash_moe_ablation} isolated cache replacement and profile prewarming at $12\unit{GiB}$. Adding \texttt{ClockRefresh} alone yielded negligible benefit ($-35\unit{MiB}$ read), whereas \texttt{2Q} with per-layer residency floors and a matched \texttt{.eprof} reduced TTFT by $18.2\%$ ($8{,}907 \to 7{,}291\unit{ms}$) and net fault reads by $22.6\%$ ($8{,}134 \to 6{,}295\unit{MiB}$) relative to cold 2Q, lifting USB decode modestly by $+4.2\%$ ($11.8 \to 12.3\unit{tok/s}$). Across the full $8$--$16\unit{GiB}$ Pareto frontier (Figure~\ref{fig:flash_moe_spec}(b)), bit-exact \flashmoe scaled monotonically from $9.0$ to $25.5\unit{tok/s}$ as net fault reads fell from $18.17$ to $3.09\unit{GiB}$—while zero-deletion \softmoe at $16\unit{GiB}$ jumped straight to $43.8\unit{tok/s}$ with $0\unit{GiB}$ SSD reads.
+
+\subsection{Long-Context \flashkv, Metal~4 \texttt{MPP}, and Lazy Vision}
+\label{sec:eval_kv}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{figs/fig_flash_kv_scaling.pdf}
+\caption{\flashkv evaluation on M4 Pro: (a)~GPU KV working-set scaling from $8\unit{K}$ to $128\unit{K}$ ($18.0\times$ reduction); (b)~$16\unit{K}$-token prefill recovery and $8.8\times$ read-traffic drop after the $\mathrm{tail\_cap}{=}64$ fix.}
+\label{fig:flash_kv_scaling}
+\end{figure*}
+
+\hi{KV Scaling, Coalesced Parallel I/O, and Encryption Overhead.}
+As shown in Figure~\ref{fig:flash_kv_scaling}(a), hybrid GDN+QSA \flashkv held QSA GPU KV memory nearly flat across $8\unit{K}$--$128\unit{K}$ contexts, shrinking $128\unit{K}$ GPU KV allocation from $3{,}256.0\unit{MiB}$ to $180.8\unit{MiB}$ ($306.3\unit{MiB}$ including fixed GDN states—an $18.01\times$ KV reduction). Replacing serial queue-depth-1 \texttt{F\_NOCACHE} I/O with run-coalesced parallel transfers and $\mathrm{tail\_cap}{=}64$ cut full-vocabulary evaluation I/O wait by $16.1\times$ ($12{,}552 \to 782\unit{ms}$) while keeping mean $\DKL{=}5.98{\times}10^{-4}$ (top-1 agreement $95.7\%$, $245/256$). On $16\unit{K}$-token prompts (Figure~\ref{fig:flash_kv_scaling}(b)), $\mathrm{tail\_cap}{=}64$ slashed refreshes by $10.9\times$--$11.3\times$ ($13{,}019 \to 1{,}150$) and read traffic by $8.6\times$--$8.8\times$, restoring Q8\_0 prefill to $308.4 \pm 0.5\unit{tok/s}$ ($96.1\%$ of full FP16's $320.8\unit{tok/s}$) and decode to $47.9 \pm 0.3\unit{tok/s}$ ($97.8\%$ of full FP16's $49.0\unit{tok/s}$). On $8\unit{K}$ prompts ($N{=}3$), hardware ARMv8 AES-256-GCM encryption cost only $-1.1\%$ decode throughput ($47.1 \pm 0.6$ vs.\ $47.6 \pm 0.3\unit{tok/s}$ unencrypted), while asynchronous prefetch added $+4.9\%$ ($47.1$ vs.\ $44.9\unit{tok/s}$ synchronous). Both $8\unit{K}$ and $16\unit{K}$ 8-needle tests achieved $8/8$ exact factual recall across Full, FP16 \flashkv, and Q8\_0 \flashkv. On cross-process restarts at $13.6\unit{K}$ tokens, encrypted \texttt{.mkvc} checkpoints cut end-to-end wall-clock latency by $5.95\times$ ($8.17\unit{s}$ vs.\ $48.64\unit{s}$ cold recompute) with byte-identical greedy output and zero plaintext matches on disk.
+
+\hi{Metal~4 \texttt{MPP} Prefill and Lazy Multimodal Residency.}
+On $5{,}843$-token prompts ($N{=}5$), fixing an initial scalar weight-unpacking confound in Metal~4 \texttt{MPP matmul2d} raised prefill throughput from $269.1$ to $343.4 \pm 6.3\unit{tok/s}$ ($+19.2\%$ over FP32's $288.2 \pm 19.9\unit{tok/s}$, $+8.8\%$ over hand-tuned \texttt{simdgroup\_half8x8} FP16 shared memory at $315.7 \pm 5.0\unit{tok/s}$). On the two-shard $35.93\unit{GiB}$ checkpoint, \oursys auto-discovered shard~2's $13.11\unit{GiB}$ PLE ($0\unit{GPU}$ bytes, $49.7\unit{tok/s}$) and kept \texttt{mmproj} at $0\unit{MiB}$ GPU during text sessions; once triggered by an image, vectorized \texttt{vis\_flash\_attn\_d72} sped up ViT encoding by $6.3\times$ ($14.92 \to 2.37\unit{s}$ on $1440{\times}896$), 3D \texttt{IMRoPE} consistently lowered PPL over 1D RoPE across OCR/table/spatial tasks ($100\%$ objective accuracy, $121/121$ $M{=}1$ vs.\ $M{=}2$ parity), and Turn-2 visual+KV prefix caching cut TTFT by $24.8\times$ ($6{,}658.7 \to 268.6\unit{ms}$).
+
+\subsection{Negative Results, Threats to Validity, and Limitations}
+\label{sec:eval_limits}
+
+To preserve scientific rigor, we explicitly report six negative results and operational boundaries observed during real-hardware testing:
+(1)~\emph{Wide speculation under tight I/O budgets}: $M{=}8$ DFlash2 consistently underperformed $M{=}2$ MTP under $8$--$12\unit{GiB}$ \flashmoe budgets (\S\ref{sec:eval_flash_moe}), and even in \softmoe $16\unit{GiB}$ $M{=}2$ MTP occasionally trailed $M{=}1$ ($43.0$ vs.\ $44.5\unit{tok/s}$ under $\qerr$) because the $0.52\unit{GiB}$ MTP layer displaced $\sim 700$ hot native slots while Q2\_K cold weights reduced draft acceptance.
+(2)~\emph{Router L2-norm structural prior}: in our 10-way pruning ladder, adding the router norm prior produced zero measurable change ($0.0000$ delta across all metrics) once calibration exceeded $1{,}500$ tokens, serving only as a cold-start tie-breaker.
+(3)~\emph{Aggressive \flashkv refresh interval}: setting $r{=}1$ at $8\unit{K}$ degraded decode throughput by $-24.1\%$ ($35.7$ vs.\ $47.1\unit{tok/s}$) and p99 step latency from $41.1$ to $59.3\unit{ms}$; $r{=}16$ was strictly superior.
+(4)~\emph{FP16/\texttt{MPP} prefill fidelity boundary}: FP16 activation rounding across 30 recurrent GDN layers yielded $\DKL{=}5.81{\times}10^{-3}$ ($\Delta\mathrm{PPL}{=}+0.033$), exceeding our $10^{-3}$ strict default gate; FP32 therefore remained the default prefill precision.
+(5)~\emph{Cold transcoding and disk space}: first-time \texttt{.q2cache} generation over USB SSD took $111.6\unit{s}$ and wrote $9.84\unit{GiB}$ (zero subsequent transcode time upon hit, placed on the model's own volume to spare internal SSDs).
+(6)~\emph{Threats to validity and remaining gaps}: external USB SSD throughput exhibited substantial run-to-run variance ($\pm 2.0$--$4.2\unit{tok/s}$ vs.\ $\pm 0.5\unit{tok/s}$ in Full mode), and background host daemons contributed to a $-25.9\%$ residual slowdown on $16\unit{K}$ FP16 \flashkv prefill ($237.8 \pm 17.0\unit{tok/s}$ vs.\ $308.4\unit{tok/s}$ for Q8\_0). Finally, our experiments centered on Apple M4 Pro and the Qwen4-35B-A3B family (with Quest \flashkv verified via synthetic GQA tests rather than a second $32\unit{K}$--$128\unit{K}$ pure-GQA checkpoint); evaluating \oursys across additional UMA chips (e.g., M3/M4 Max, AMD Strix Halo) and $64\unit{K}$--$128\unit{K}$ end-to-end prompts remains important future work.

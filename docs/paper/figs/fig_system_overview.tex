@@ -1,0 +1,111 @@
+% Vector TikZ architecture overview of MAKO (B&W-safe styling, generous spacing, zero overlap).
+\begin{figure*}[t!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  >=stealth,
+  box/.style={draw=black!85, rounded corners=2.5pt, line width=0.75pt, align=center, inner sep=4.5pt},
+  tier/.style={draw=black!55, dashed, rounded corners=4pt, line width=0.7pt},
+  arr/.style={->, line width=0.85pt, black!85},
+  darr/.style={->, dashed, line width=0.75pt, black!75}
+]
+
+% ======================== LEFT COLUMN (a): x = 0.0 .. 6.2 ========================
+\draw[tier, fill=black!3] (0.0, 0.0) rectangle (6.2, 7.6);
+\node[font=\footnotesize\bfseries\sffamily, anchor=north west] at (0.18, 7.46) {(a) UMA Disaggregation \& Control (\S\ref{sec:uma_disagg})};
+
+\node[box, fill=black!10, text width=5.4cm, minimum height=0.92cm] (l3) at (3.1, 6.42)
+  {\textbf{L3 External USB / SSD} (0.8--1.0\,GB/s)\\[1pt]\scriptsize GGUF Shards (33.6\,GiB) + Sparse PLE};
+
+\node[box, fill=black!6, text width=5.4cm, minimum height=0.92cm] (l2) at (3.1, 4.98)
+  {\textbf{L2 Internal NVMe} (3--5\,GB/s, \texttt{F\_NOCACHE})\\[1pt]\scriptsize \texttt{.q2cache} / L2 Expert Mirror / Encrypted KV};
+
+\node[box, fill=white, text width=5.4cm, minimum height=1.52cm] (l1) at (3.1, 3.16)
+  {\textbf{L1 Unified Memory} (273\,GB/s LPDDR5X)\\[2pt]
+   \scriptsize GPU Resident: Dense + GDN + QSA (3.3\,GiB)\\
+   \scriptsize CPU \texttt{mmap}: \textbf{0-GPU PLE} (13.11\,GiB $\rightarrow$ 0\,GPU)\\
+   \scriptsize Lazy \texttt{mmproj} ViT (856\,MiB on image only)};
+
+\node[box, fill=black!8, text width=5.4cm, minimum height=1.42cm] (ctrl) at (3.1, 1.02)
+  {\textbf{Budget-Coupled Speculative Controller}\\[1pt]
+   \scriptsize Full / \softmoe: $M{=}2$ MTP / DFlash2\\
+   \scriptsize Tight I/O Budget: clamp $M{=}1$ (no miss amplification)\\
+   \scriptsize Commit-Only \texttt{.eprof} Telemetry (no draft pollution)};
+
+\draw[arr] (l3.south) -- (l2.north) node[midway, right, font=\tiny\sffamily] {promote};
+\draw[arr] (l2.south) -- (l1.north) node[midway, right, font=\tiny\sffamily] {zero-copy / pread};
+\draw[darr] (ctrl.north) -- (l1.south);
+
+% ======================== MIDDLE COLUMN (b): x = 6.8 .. 13.8 ========================
+\draw[tier, fill=black!2] (6.8, 0.0) rectangle (13.8, 7.6);
+\node[font=\footnotesize\bfseries\sffamily, anchor=north west] at (6.98, 7.46) {(b) Dual-Path MoE Residency (\S\ref{sec:soft_moe})};
+
+\node[box, fill=black!12, text width=6.2cm, minimum height=1.18cm] (scorer) at (10.3, 6.28)
+  {\textbf{Per-Expert Sensitivity \& Hybrid Scorer}\\[1pt]
+   \scriptsize Zero-Data $\qerr(l,e) = \sum_p \norm{W^{p}_{l,e}-\hat{W}^{p,\mathrm{Q2}}_{l,e}}_F^2 / \Delta B$\\
+   \scriptsize Adaptive Hybrid: $\bigl((1{-}0.85\gamma)\tilde{q} + 0.85\gamma\tilde{S}_{\reap}\bigr)/\Delta B$};
+
+\node[box, fill=white, text width=6.2cm, minimum height=1.96cm] (softpool) at (10.3, 4.22)
+  {\textbf{Path 1: Zero-Deletion \softmoe (Default, 15.5\,GiB)}\\[3pt]
+   \scriptsize
+   \begin{tabular}{@{}c@{\quad}c@{}}
+     \fbox{\parbox{2.65cm}{\centering \textbf{Hot Pool} (Q4/Q6)\\40--54\% experts}} &
+     \fbox{\parbox{2.65cm}{\centering \textbf{Cold Pool} (Q2\_K)\\46--60\% experts}}
+   \end{tabular}\\[3pt]
+   \scriptsize \textbf{100\% expert retention} $\cdot$ \textbf{0 SSD traps} $\cdot$ 41--47\,tok/s};
+
+\node[box, fill=black!6, text width=6.2cm, minimum height=1.22cm] (flashpool) at (10.3, 2.22)
+  {\textbf{Path 2: Bit-Exact \flashmoe (Lossless, $\le$12\,GiB)}\\[1pt]
+   \scriptsize 2Q Replacement ($A1_{\mathrm{in}}/A1_{\mathrm{out}}/A_m$) + L2 NVMe Mirror\\
+   \scriptsize \textbf{First-Miss Trap \& Resume} (exact native weights)};
+
+\node[box, fill=black!14, text width=6.2cm, minimum height=0.96cm] (kernels) at (10.3, 0.78)
+  {\textbf{Fused Metal Execution Kernels}\\[1pt]
+   \scriptsize Block-Vectorized Dual-Pool Decode + \texttt{MMA16} / Metal~4 \texttt{MPP}};
+
+\draw[arr] (scorer.south) -- (softpool.north) node[midway, right, font=\tiny\sffamily] {default};
+\draw[darr] (scorer.east) -- ++(0.16, 0) |- (flashpool.east);
+\draw[arr] (softpool.west) -- ++(-0.16, 0) |- (kernels.west);
+\draw[arr] (flashpool.south) -- (kernels.north);
+
+% ======================== RIGHT COLUMN (c): x = 14.4 .. 20.6 ========================
+\draw[tier, fill=black!3] (14.4, 0.0) rectangle (20.6, 7.6);
+\node[font=\footnotesize\bfseries\sffamily, anchor=north west] at (14.58, 7.46) {(c) Hybrid Encrypted \flashkv (\S\ref{sec:flash_kv})};
+
+\node[box, fill=white, text width=5.4cm, minimum height=1.12cm] (hybrid) at (17.5, 6.32)
+  {\textbf{Hybrid Layer Disaggregation}\\[1pt]
+   \scriptsize 30 GDN Layers: $O(1)$ fixed recurrent state (42\,MiB)\\
+   \scriptsize 10 QSA Layers: paged KV (10/40 layers only)};
+
+\node[box, fill=black!8, text width=5.4cm, minimum height=1.62cm] (gpukv) at (17.5, 4.46)
+  {\textbf{Bounded GPU KV Working Set}\\[1pt]
+   \scriptsize [64 Sink] + [2K Local] + [2K Top-$k$ Pages]\\
+   \scriptsize Quest Min/Max Key Envelopes (16\,tok/page)\\
+   \scriptsize 180.8\,MiB KV at 128K (\textbf{18.0$\times$} vs.\ full FP16)};
+
+\node[box, fill=black!5, text width=5.4cm, minimum height=1.52cm] (nvmekv) at (17.5, 2.42)
+  {\textbf{NVMe Spill \& Disk Prefix Cache}\\[1pt]
+   \scriptsize Run-Coalesced Parallel \texttt{F\_NOCACHE} I/O (\textbf{16.1$\times$})\\
+   \scriptsize ARMv8 \textbf{AES-256-GCM} AEAD (per-session key)\\
+   \scriptsize Async Prefetch Window overlaps Metal compute};
+
+\node[box, fill=white, text width=5.4cm, minimum height=0.96cm] (outbox) at (17.5, 0.78)
+  {\textbf{Verified Output \& Privacy Guarantees}\\[1pt]
+   \scriptsize Mean $\DKL = 5.98{\times}10^{-4}$ $\cdot$ Zero plaintext on disk};
+
+\draw[arr] (hybrid.south) -- (gpukv.north);
+\draw[arr] (gpukv.south) -- (nvmekv.north) node[midway, right, font=\tiny\sffamily] {evict / fetch};
+\draw[arr] (nvmekv.south) -- (outbox.north);
+
+% ======================== CROSS-COLUMN LINKS (STRICTLY IN GAPS) ========================
+\draw[arr, line width=0.95pt] (l1.east) -- (6.46, 3.16) |- (scorer.west);
+\draw[arr, line width=0.95pt] (6.46, 4.22) -- (softpool.west);
+\draw[darr, line width=0.85pt] (ctrl.east) -- (6.58, 1.02) |- (flashpool.west);
+\draw[arr, line width=0.95pt] (kernels.east) -- (14.10, 0.78) |- (gpukv.west);
+
+\end{tikzpicture}%
+}
+\caption{Architecture overview of \oursys for resource-constrained unified-memory (UMA) Apple Silicon workstations. Three co-designed subsystems address the UMA memory wall: (a)~asymmetric tensor disaggregation (0-GPU PLE, lazy vision projector, and budget-coupled speculative width control), (b)~dual-path MoE residency offering zero-deletion \softmoe (0~SSD traps) and bit-exact \flashmoe, and (c)~hybrid GDN+QSA encrypted \flashkv with Quest page selection and run-coalesced NVMe spill.}
+\label{fig:system_overview}
+\end{figure*}

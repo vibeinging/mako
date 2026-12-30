@@ -1,0 +1,50 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[letterpaper,margin=0.72in,columnsep=0.24in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage{xspace}
+\usepackage[hidelinks]{hyperref}
+
+\input{commands}
+
+% Compact section spacing appropriate for two-column systems venues.
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-2.2ex \@plus -0.6ex \@minus -0.2ex}%
+  {1.0ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.6ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.6ex \@plus 0.2ex}%
+  {\normalfont\normalsize\bfseries}}
+\makeatother
+
+\title{\Large\bfseries \oursys: Zero-Trap Sparse MoE Inference on Unified-Memory Workstations}
+\author{Anonymous Authors\\
+\small Research Technical Report \& Artifact Evaluation Manuscript}
+\date{}
+
+\begin{document}
+\maketitle
+
+\input{sections/abstract}
+\input{sections/sec_intro}
+\input{sections/sec_problem}
+\input{sections/sec_overview}
+\input{sections/sec_uma_disagg}
+\input{sections/sec_soft_moe}
+\input{sections/sec_flash_kv}
+\input{sections/sec_eval}
+\input{sections/sec_related}
+\input{sections/sec_conclusion}
+
+\bibliographystyle{abbrv}
+\bibliography{LLM}
+
+\end{document}
