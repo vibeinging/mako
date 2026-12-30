@@ -586,7 +586,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		resp.Header.Del("Access-Control-Allow-Origin")
 		resp.Header.Del("Access-Control-Allow-Credentials")
 		return nil
-	}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+	}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		if isLocalOllamaAccount(account, target) && isConnRefused(err) {
+			problem(w, 502, "本机 Ollama 服务（"+target.Host+"）未运行，请先启动 Ollama 或改用本机 Metal 模型别名")
+			return
+		}
 		problem(w, 502, "上游连接失败，请检查厂商地址、网络或稍后重试")
 	}}
 	proxy.ServeHTTP(tr, r)

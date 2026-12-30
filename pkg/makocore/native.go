@@ -377,6 +377,99 @@ func (m *NativeManager) isHealthyURL(ctx context.Context, base string) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
+func discoverOllamaModelsDir() string {
+	if v := strings.TrimSpace(os.Getenv("OLLAMA_MODELS")); v != "" {
+		return v
+	}
+	// Check macOS launchd user environment first (common for Ollama.app GUI config).
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "launchctl", "getenv", "OLLAMA_MODELS").Output(); err == nil {
+		if v := strings.TrimSpace(string(out)); v != "" {
+			if fi, err := os.Stat(v); err == nil && fi.IsDir() {
+				return v
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	// Read-only parse of common shell dotfiles for macOS LaunchServices GUI apps.
+	var found string
+	for _, rc := range []string{".zshenv", ".zprofile", ".zshrc", ".profile", ".bash_profile", ".bashrc"} {
+		raw, err := os.ReadFile(filepath.Join(home, rc))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if len(raw) > 256<<10 {
+			raw = raw[:256<<10]
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			s := strings.TrimSpace(line)
+			if s == "" || strings.HasPrefix(s, "#") {
+				continue
+			}
+			if strings.HasPrefix(s, "export") && len(s) > 6 && (s[6] == ' ' || s[6] == '\t') {
+				s = strings.TrimSpace(s[6:])
+			}
+			if !strings.HasPrefix(s, "OLLAMA_MODELS=") {
+				continue
+			}
+			val := strings.TrimSpace(strings.TrimPrefix(s, "OLLAMA_MODELS="))
+			if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') {
+				q := val[0]
+				if end := strings.IndexByte(val[1:], q); end >= 0 {
+					val = val[1 : 1+end]
+				} else {
+					continue
+				}
+			} else if cut := strings.IndexAny(val, " \t\r;#"); cut >= 0 {
+				val = val[:cut]
+			}
+			switch {
+			case strings.HasPrefix(val, "~/"):
+				val = filepath.Join(home, val[2:])
+			case strings.HasPrefix(val, "$HOME/"):
+				val = filepath.Join(home, val[6:])
+			case strings.HasPrefix(val, "${HOME}/"):
+				val = filepath.Join(home, val[8:])
+			}
+			if filepath.IsAbs(val) {
+				found = val
+			}
+		}
+	}
+	if found != "" {
+		if fi, err := os.Stat(found); err == nil && fi.IsDir() {
+			return found
+		}
+	}
+	return ""
+}
+
+// SupportsModel wakes the local native engine (if managed) and checks whether
+// modelID is among the supported local models served by md_serve.
+func (m *NativeManager) SupportsModel(ctx context.Context, modelID string) bool {
+	modelID = strings.TrimSpace(modelID)
+	if m == nil || modelID == "" {
+		return false
+	}
+	if err := m.EnsureRunning(ctx); err != nil {
+		return false
+	}
+	ml, err := m.fetchModels(ctx)
+	if err != nil || ml == nil {
+		return false
+	}
+	for _, item := range ml.Data {
+		if strings.EqualFold(strings.TrimSpace(item.ID), modelID) {
+			return true
+		}
+	}
+	return false
+}
+
 // EnsureRunning verifies md_serve is reachable, spawning the managed subprocess
 // if necessary and waiting up to 5 seconds for /health to respond.
 func (m *NativeManager) EnsureRunning(ctx context.Context) error {
@@ -416,12 +509,19 @@ func (m *NativeManager) EnsureRunning(ctx context.Context) error {
 
 	if m.cmd == nil {
 		cmd := exec.Command(m.binaryPath, "--host", host, "--port", port, "--parent", strconv.Itoa(os.Getpid()))
+		env := append([]string{}, os.Environ()...)
 		if m.dataDir != "" {
-			cmd.Env = append(os.Environ(),
+			env = append(env,
 				"MAKO_DATA_DIR="+m.dataDir,
 				"MAKO_MODELS_DIR="+filepath.Join(m.dataDir, "models"),
 			)
 		}
+		if strings.TrimSpace(os.Getenv("OLLAMA_MODELS")) == "" {
+			if ollamaDir := discoverOllamaModelsDir(); ollamaDir != "" {
+				env = append(env, "OLLAMA_MODELS="+ollamaDir)
+			}
+		}
+		cmd.Env = env
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
 		if err := cmd.Start(); err != nil {

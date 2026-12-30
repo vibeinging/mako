@@ -1146,6 +1146,17 @@ main:has(.chat-layout) {
   font-size: 12px;
   border-radius: 7px;
 }
+.chat-think-btn.is-active {
+  background: rgba(127, 127, 127, 0.13);
+  border-color: rgba(127, 127, 127, 0.34);
+  color: var(--ui-text);
+}
+.chat-io-hint {
+  font-size: 11.5px;
+  color: var(--ui-text-muted);
+  margin-top: 4px;
+  line-height: 1.4;
+}
 .chat-composer-hint {
   font-size: 11.5px;
   color: var(--ui-text-muted);

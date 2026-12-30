@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -26,11 +27,13 @@ type chatWireMessage struct {
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
 }
 type chatRequest struct {
-	ConversationID string            `json:"conversation_id"`
-	Alias          string            `json:"alias"`
-	Messages       []chatWireMessage `json:"messages"`
-	Retry          bool              `json:"retry,omitempty"`
-	Regenerate     bool              `json:"regenerate,omitempty"`
+	ConversationID  string            `json:"conversation_id"`
+	Alias           string            `json:"alias"`
+	Messages        []chatWireMessage `json:"messages"`
+	Retry           bool              `json:"retry,omitempty"`
+	Regenerate      bool              `json:"regenerate,omitempty"`
+	EnableThinking  *bool             `json:"enable_thinking,omitempty"`
+	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 }
 
 // chatStageSnapshot represents real-time request lifecycle telemetry served
@@ -110,6 +113,10 @@ func (s *Server) chatStageGet(w http.ResponseWriter, r *http.Request) {
 func isLoopbackHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func isConnRefused(err error) bool {
+	return err != nil && errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func isLocalOllamaAccount(account Account, target *url.URL) bool {
@@ -374,6 +381,13 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "请指定会话与模型")
 		return
 	}
+	in.ReasoningEffort = strings.TrimSpace(in.ReasoningEffort)
+	switch in.ReasoningEffort {
+	case "", "off", "low", "high", "xhigh":
+	default:
+		problem(w, 400, "思考档位不正确")
+		return
+	}
 	if len(in.Messages) == 0 || len(in.Messages) > 200 {
 		problem(w, 400, "对话消息数量需在 1 到 200 条之间")
 		return
@@ -426,11 +440,29 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	payload, e := json.Marshal(struct {
-		Model    string            `json:"model"`
-		Messages []chatWireMessage `json:"messages"`
-		Stream   bool              `json:"stream"`
-	}{Model: route.Model, Messages: in.Messages, Stream: true})
+	marshalPayload := func(includeThinking bool) ([]byte, error) {
+		body := struct {
+			Model           string            `json:"model"`
+			Messages        []chatWireMessage `json:"messages"`
+			Stream          bool              `json:"stream"`
+			EnableThinking  *bool             `json:"enable_thinking,omitempty"`
+			ReasoningEffort string            `json:"reasoning_effort,omitempty"`
+		}{Model: route.Model, Messages: in.Messages, Stream: true}
+		if includeThinking {
+			if in.ReasoningEffort != "" {
+				body.ReasoningEffort = in.ReasoningEffort
+			}
+			if in.EnableThinking != nil {
+				body.EnableThinking = in.EnableThinking
+			} else if in.ReasoningEffort == "off" {
+				f := false
+				body.EnableThinking = &f
+			}
+		}
+		return json.Marshal(body)
+	}
+	isNative := s.Native != nil && s.Native.IsNativeAccount(account)
+	payload, e := marshalPayload(isNative)
 	if e != nil {
 		problem(w, 400, "请求数据不正确")
 		return
@@ -449,7 +481,6 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		defer s.chatStages.Delete(reqID)
 	}
 
-	isNative := s.Native != nil && s.Native.IsNativeAccount(account)
 	if isNative {
 		if stageTrack != nil {
 			if !s.Native.IsRunning() {
@@ -552,7 +583,44 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp, e := s.Transport.RoundTrip(upstream)
 	stopProbe()
+	if e != nil && !isNative && isLocalOllamaAccount(account, target) && isConnRefused(e) && ctx.Err() == nil {
+		if s.Native != nil && s.Native.SupportsModel(ctx, route.Model) {
+			isNative = true
+			if stageTrack != nil {
+				stageTrack.set(chatStageSnapshot{
+					Phase:       "connecting",
+					Subphase:    "native_connect",
+					Provider:    "Mako Native",
+					LocalEngine: true,
+					ColdLoad:    true,
+				})
+			}
+			nativePayload, perr := marshalPayload(true)
+			if perr != nil {
+				nativePayload = payload
+			}
+			nativeReq, nerr := http.NewRequestWithContext(ctx, "POST", s.Native.BaseURL()+"/v1/chat/completions", bytes.NewReader(nativePayload))
+			if nerr == nil {
+				nativeReq.Header.Set("Content-Type", "application/json")
+				nativeReq.Header.Set("Accept", "text/event-stream")
+				nativeReq.Header.Set("Accept-Encoding", "identity")
+				// Auth isolation: never forward external account keys to loopback Native engine.
+				resp, e = s.Transport.RoundTrip(nativeReq)
+			}
+		}
+	}
 	if e != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if isLocalOllamaAccount(account, target) && isConnRefused(e) {
+			problem(w, 502, "本机 Ollama 服务（"+target.Host+"）未运行，且内置 Metal 引擎暂不支持该模型；请先启动 Ollama 后重试")
+			return
+		}
+		if isNative {
+			problem(w, 502, "本机 Metal 推理引擎连接失败，请稍后重试")
+			return
+		}
 		problem(w, 502, "上游连接失败，请检查厂商地址、网络或稍后重试")
 		return
 	}

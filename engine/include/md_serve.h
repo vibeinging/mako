@@ -82,6 +82,7 @@ class ThinkStreamSplitter {
 
   SplitDelta feed(const std::string& piece);
   SplitDelta flush();
+  bool in_think() const { return state_ == State::PreThink || state_ == State::InThink; }
 
  private:
   enum class State { PreThink, InThink, AfterThinkTrim, InContent };
@@ -91,6 +92,21 @@ class ThinkStreamSplitter {
 
   State state_;
   std::string buf_;
+};
+
+// Lightweight zero-allocation online detector for degenerate periodic token repetition loops.
+class TokenLoopDetector {
+ public:
+  void reset();
+  bool observe(int32_t token_id, std::string_view piece);
+  bool triggered() const { return triggered_; }
+
+ private:
+  static constexpr size_t kWindow = 512;
+  int32_t ring_[kWindow]{};
+  uint8_t is_ws_[kWindow]{};
+  size_t count_ = 0;
+  bool triggered_ = false;
 };
 
 struct ToolDefinition {
@@ -167,6 +183,9 @@ struct LastStats {
   uint32_t image_count = 0;
   uint32_t image_tokens = 0;
   double vision_ms = 0.0;
+  double external_io_wait_ms = 0.0;
+  bool loop_terminated = false;
+  bool think_budget_closed = false;
 };
 
 struct EngineStatus {
@@ -230,7 +249,8 @@ struct ChatRequest {
   std::string model;
   std::vector<ChatTurn> messages;
   bool stream = false;
-  uint32_t max_tokens = 1024;
+  uint32_t max_tokens = 32768;
+  bool has_explicit_max_tokens = false;
   float temperature = 0.0f;
   float top_p = 0.95f;
   uint32_t top_k = 20;
@@ -267,6 +287,9 @@ struct ChatCompletionStats {
   uint32_t image_count = 0;
   uint32_t image_tokens = 0;
   double vision_ms = 0.0;
+  double external_io_wait_ms = 0.0;
+  bool loop_terminated = false;
+  bool think_budget_closed = false;
   bool hit_max_tokens = false;
   bool cancelled = false;
 };

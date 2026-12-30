@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -562,7 +563,11 @@ func (s *Server) proxyAnthropicToOpenAI(w http.ResponseWriter, r *http.Request, 
 		if ctx.Err() != nil {
 			return
 		}
-		writeAnthropicError(tr, 502, "上游连接失败，请检查厂商地址、网络或稍后重试")
+		if upURL, uerr := url.Parse(account.BaseURL); uerr == nil && isLocalOllamaAccount(account, upURL) && isConnRefused(err) {
+			writeAnthropicError(tr, 502, "本机 Ollama 服务（"+upURL.Host+"）未运行，请先启动 Ollama 或改用本机 Metal 模型别名")
+		} else {
+			writeAnthropicError(tr, 502, "上游连接失败，请检查厂商地址、网络或稍后重试")
+		}
 		completed = true
 		return
 	}

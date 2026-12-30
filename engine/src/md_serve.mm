@@ -697,6 +697,59 @@ SplitDelta ThinkStreamSplitter::flush() {
 
 // ============================================================================
 // 2b. Streaming <tool_call>...</tool_call> Parser (Qwen4 XML + Qwen3/Hermes JSON)
+void TokenLoopDetector::reset() {
+  count_ = 0;
+  triggered_ = false;
+}
+
+bool TokenLoopDetector::observe(int32_t token_id, std::string_view piece) {
+  if (triggered_) return true;
+  const bool ws = !piece.empty() && piece.find_first_not_of(" \t\r\n") == std::string_view::npos;
+  ring_[count_ % kWindow] = token_id;
+  is_ws_[count_ % kWindow] = ws ? 1u : 0u;
+  ++count_;
+  if (count_ < 96u || (count_ & 7u) != 0u) return false;
+
+  // 1. Period P = 1 (single-token stutter): 96 non-whitespace or 160 whitespace tokens.
+  {
+    const size_t max_check = std::min<size_t>(count_, 160u);
+    size_t run = 1u;
+    while (run < max_check && ring_[(count_ - 1u - run) % kWindow] == token_id) {
+      ++run;
+    }
+    if ((!ws && run >= 96u) || run >= 160u) {
+      triggered_ = true;
+      return true;
+    }
+  }
+
+  // 2. Period P in [2..64]: require >= 8 consecutive exact cycles and >= 160 total tokens.
+  for (size_t period = 2u; period <= 64u; ++period) {
+    const size_t need = std::max<size_t>(160u, 8u * period);
+    if (count_ < need || need > kWindow) continue;
+    bool all_ws = true;
+    for (size_t j = 0; j < period; ++j) {
+      if (is_ws_[(count_ - 1u - j) % kWindow] == 0u) {
+        all_ws = false;
+        break;
+      }
+    }
+    if (all_ws && need < 256u) continue;
+    bool match = true;
+    for (size_t k = 1u; k <= need - period; ++k) {
+      if (ring_[(count_ - k) % kWindow] != ring_[(count_ - k - period) % kWindow]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      triggered_ = true;
+      return true;
+    }
+  }
+  return false;
+}
+
 // ============================================================================
 namespace {
 
@@ -1600,6 +1653,15 @@ json::Value status_to_json(const EngineStatus& st) {
   ls.set("dflash_accepted", json::Value::integer(st.last_stats.dflash_accepted));
   ls.set("ngram_drafted", json::Value::integer(st.last_stats.ngram_drafted));
   ls.set("ngram_accepted", json::Value::integer(st.last_stats.ngram_accepted));
+  if (st.last_stats.external_io_wait_ms > 0.0) {
+    ls.set("external_io_wait_ms", json::Value::number(st.last_stats.external_io_wait_ms));
+  }
+  if (st.last_stats.loop_terminated) {
+    ls.set("loop_terminated", json::Value::boolean(true));
+  }
+  if (st.last_stats.think_budget_closed) {
+    ls.set("think_budget_closed", json::Value::boolean(true));
+  }
 
   json::Value root = json::Value::object();
   root.set("ok", json::Value::boolean(st.ok));
@@ -1761,6 +1823,15 @@ json::Value build_native_ext_json(const ChatCompletionStats& st) {
   x.set("dflash_accepted", json::Value::integer(st.dflash_accepted));
   x.set("ngram_drafted", json::Value::integer(st.ngram_drafted));
   x.set("ngram_accepted", json::Value::integer(st.ngram_accepted));
+  if (st.external_io_wait_ms > 0.0) {
+    x.set("external_io_wait_ms", json::Value::number(st.external_io_wait_ms));
+  }
+  if (st.loop_terminated) {
+    x.set("loop_terminated", json::Value::boolean(true));
+  }
+  if (st.think_budget_closed) {
+    x.set("think_budget_closed", json::Value::boolean(true));
+  }
   return x;
 }
 
@@ -2258,11 +2329,13 @@ bool parse_chat_request(const json::Value& body, ChatRequest& req, std::string& 
   if (const auto* v = body.get("stream"); v && v->is_bool()) req.stream = v->b;
 
   if (const auto* v = body.get("max_completion_tokens"); v && v->is_number()) {
-    int64_t n = v->as_int(1024);
+    int64_t n = v->as_int(32768);
     req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(n, 131072)));
+    req.has_explicit_max_tokens = true;
   } else if (const auto* v2 = body.get("max_tokens"); v2 && v2->is_number()) {
-    int64_t n = v2->as_int(1024);
+    int64_t n = v2->as_int(32768);
     req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(n, 131072)));
+    req.has_explicit_max_tokens = true;
   }
 
   if (const auto* v = body.get("temperature"); v && v->is_number()) {
@@ -4449,7 +4522,25 @@ struct ServeServer::Impl {
           gp.vision_spans.push_back({span.start_token_pos, feature.nx, feature.ny,
                                      feature.image_hash, feature.embeddings.data()});
         }
-        gp.max_tokens = req.max_tokens;
+        const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        const uint32_t seq_cap = active_max_seq_len > 0u ? active_max_seq_len : 32768u;
+        const uint32_t rem_ctx = (seq_cap > prompt_tok_cnt + 2u) ? (seq_cap - prompt_tok_cnt - 2u) : 1u;
+        const uint32_t eff_max_tokens =
+            req.has_explicit_max_tokens ? std::min<uint32_t>(req.max_tokens, rem_ctx) : rem_ctx;
+
+        uint32_t think_budget = 0u;
+        if (prompt_starts_in_think && !req.has_explicit_max_tokens && eff_max_tokens >= 1024u) {
+          think_budget = std::min<uint32_t>(6144u, (eff_max_tokens * 2u) / 3u);
+          if (const char* tb_env = std::getenv("MAKO_THINK_BUDGET"); tb_env && tb_env[0] != '\0') {
+            char* endp = nullptr;
+            long v = std::strtol(tb_env, &endp, 10);
+            if (endp && *endp == '\0' && v >= 64 && v <= 32768) {
+              think_budget = std::min<uint32_t>(static_cast<uint32_t>(v), eff_max_tokens - 64u);
+            }
+          }
+        }
+
+        gp.max_tokens = eff_max_tokens;
         gp.temperature = req.temperature;
         gp.top_k = req.top_k;
         gp.top_p = req.top_p;
@@ -4459,7 +4550,11 @@ struct ServeServer::Impl {
         gp.reuse_prefix_cache = true;
         gp.cancel_flag = cancel_flag.get();
 
-        const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        const double io_wait_before =
+            (qwen4->stats().external_volume && qwen4->expert_cache_stats().active)
+                ? qwen4->expert_cache_stats().io_wait_ms
+                : 0.0;
+
         std::atomic<uint32_t> prefill_done{0};
         std::atomic<uint32_t> prefill_cached{0};
         auto prefill_t0 = std::chrono::steady_clock::now();
@@ -4496,14 +4591,79 @@ struct ServeServer::Impl {
           });
         }
 
+        std::vector<int32_t> gen_ids;
+        if (think_budget > 0u) gen_ids.reserve(std::min<uint32_t>(think_budget + 16u, 8192u));
+        TokenLoopDetector loop_det;
+        bool force_close_think = false;
         Qwen4Stats qst;
         gen_ok = qwen4->generate(
             prompt.token_ids, gp,
-            [&](int32_t /*token_id*/, const std::string& text) -> bool {
-              return on_raw_piece(text);
+            [&](int32_t token_id, const std::string& text) -> bool {
+              if (prompt_starts_in_think) gen_ids.push_back(token_id);
+              const bool in_think_before = !splitter || splitter->in_think();
+              if (!on_raw_piece(text)) return false;
+              const bool still_in_think = splitter && splitter->in_think();
+              const bool loop_now = loop_det.observe(token_id, text);
+              if (prompt_starts_in_think && in_think_before && still_in_think &&
+                  eff_max_tokens > gen_ids.size() + 64u &&
+                  (loop_now || (think_budget > 0u && gen_ids.size() >= think_budget))) {
+                force_close_think = true;
+                return false;
+              }
+              if (loop_now) {
+                stats.loop_terminated = true;
+                return false;
+              }
+              return true;
             },
             qst, gen_err);
         prefill_hb.stop();
+
+        // Phase 2 graceful think-close: inject "\n</think>\n\n" onto the KV-cached prefix so the model
+        // writes a complete final answer instead of terminating with empty content.
+        if (gen_ok && !qst.cancelled && !hit_stop && !cancel_flag->load() && force_close_think) {
+          const std::string bridge = "\n</think>\n\n";
+          std::vector<int32_t> bridge_ids = qwen4->tokenizer().encode(bridge, false, true);
+          if (!bridge_ids.empty() && on_raw_piece(bridge)) {
+            stats.think_budget_closed = true;
+            std::vector<int32_t> cont_ids;
+            cont_ids.reserve(prompt.token_ids.size() + gen_ids.size() + bridge_ids.size());
+            cont_ids.insert(cont_ids.end(), prompt.token_ids.begin(), prompt.token_ids.end());
+            cont_ids.insert(cont_ids.end(), gen_ids.begin(), gen_ids.end());
+            cont_ids.insert(cont_ids.end(), bridge_ids.begin(), bridge_ids.end());
+            const uint32_t used_with_bridge =
+                static_cast<uint32_t>(gen_ids.size() + bridge_ids.size());
+            if (eff_max_tokens > used_with_bridge) {
+              Qwen4GenerateParams gp2 = gp;
+              gp2.max_tokens = eff_max_tokens - used_with_bridge;
+              gp2.prefill_cb = nullptr;
+              gp2.checkpoint_pos = 0;
+              TokenLoopDetector loop_det2;
+              Qwen4Stats qst2;
+              gen_ok = qwen4->generate(
+                  cont_ids, gp2,
+                  [&](int32_t token_id, const std::string& text) -> bool {
+                    if (!on_raw_piece(text)) return false;
+                    if (loop_det2.observe(token_id, text)) {
+                      stats.loop_terminated = true;
+                      return false;
+                    }
+                    return true;
+                  },
+                  qst2, gen_err);
+              qst.generated_tokens += qst2.generated_tokens;
+              qst.decode_ms += qst2.prefill_ms + qst2.decode_ms;
+              qst.mtp_drafted += qst2.mtp_drafted;
+              qst.mtp_accepted += qst2.mtp_accepted;
+              qst.dflash_drafted += qst2.dflash_drafted;
+              qst.dflash_accepted += qst2.dflash_accepted;
+              qst.ngram_drafted += qst2.ngram_drafted;
+              qst.ngram_accepted += qst2.ngram_accepted;
+              qst.spec_cycles += qst2.spec_cycles;
+              qst.cancelled = qst.cancelled || qst2.cancelled;
+            }
+          }
+        }
 
         const bool dflash_on = qst.dflash_enabled;
         const bool mtp_on = qst.mtp_enabled || qwen4->stats().mtp_enabled;
@@ -4525,14 +4685,25 @@ struct ServeServer::Impl {
         stats.ngram_drafted = qst.ngram_drafted;
         stats.ngram_accepted = qst.ngram_accepted;
         stats.cancelled = qst.cancelled;
-        stats.hit_max_tokens = (!hit_stop && !qst.cancelled && qst.generated_tokens >= req.max_tokens);
+        stats.hit_max_tokens =
+            (!hit_stop && !qst.cancelled && !stats.loop_terminated && qst.generated_tokens >= eff_max_tokens);
+        if (qwen4->stats().external_volume && qwen4->expert_cache_stats().active) {
+          stats.external_io_wait_ms =
+              std::max(0.0, qwen4->expert_cache_stats().io_wait_ms - io_wait_before);
+        }
         updated_state_kv_bytes = qwen4->stats().state_kv_bytes;
       } else if (llm) {
         FormattedChatPrompt prompt = llm->tokenizer().encode_chat_messages(req.messages, fmt_opts);
         prompt_starts_in_think = prompt.prompt_starts_in_think;
 
+        const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
+        const uint32_t seq_cap = active_max_seq_len > 0u ? active_max_seq_len : 32768u;
+        const uint32_t rem_ctx = (seq_cap > prompt_tok_cnt + 1u) ? (seq_cap - prompt_tok_cnt - 1u) : 1u;
+        const uint32_t eff_max_tokens =
+            req.has_explicit_max_tokens ? std::min<uint32_t>(req.max_tokens, rem_ctx) : rem_ctx;
+
         LlmGenerateParams gp;
-        gp.max_tokens = req.max_tokens;
+        gp.max_tokens = eff_max_tokens;
         gp.temperature = req.temperature;
         gp.top_k = req.top_k;
         gp.top_p = req.top_p;
@@ -4540,7 +4711,6 @@ struct ServeServer::Impl {
         gp.seed = req.seed;
         gp.cancel_flag = cancel_flag.get();
 
-        const uint32_t prompt_tok_cnt = static_cast<uint32_t>(prompt.token_ids.size());
         std::atomic<uint32_t> prefill_done{0};
         std::atomic<uint32_t> prefill_cached{0};
         auto prefill_t0 = std::chrono::steady_clock::now();
@@ -4577,11 +4747,17 @@ struct ServeServer::Impl {
           });
         }
 
+        TokenLoopDetector loop_det;
         LlmStats lst;
         gen_ok = llm->generate(
             prompt.token_ids, gp,
-            [&](int32_t /*token_id*/, const std::string& text) -> bool {
-              return on_raw_piece(text);
+            [&](int32_t token_id, const std::string& text) -> bool {
+              if (!on_raw_piece(text)) return false;
+              if (loop_det.observe(token_id, text)) {
+                stats.loop_terminated = true;
+                return false;
+              }
+              return true;
             },
             lst, gen_err);
         prefill_hb.stop();
@@ -4600,7 +4776,8 @@ struct ServeServer::Impl {
         stats.mean_accept_len = 0.0;
         stats.draft_accept_rate = 0.0;
         stats.cancelled = lst.cancelled;
-        stats.hit_max_tokens = (!hit_stop && !lst.cancelled && lst.generated_tokens >= req.max_tokens);
+        stats.hit_max_tokens =
+            (!hit_stop && !lst.cancelled && !stats.loop_terminated && lst.generated_tokens >= eff_max_tokens);
       } else {
         gen_err = "no model loaded";
         gen_ok = false;
@@ -4617,6 +4794,9 @@ struct ServeServer::Impl {
       status.last_stats.image_count = stats.image_count;
       status.last_stats.image_tokens = stats.image_tokens;
       status.last_stats.vision_ms = stats.vision_ms;
+      status.last_stats.external_io_wait_ms = stats.external_io_wait_ms;
+      status.last_stats.loop_terminated = stats.loop_terminated;
+      status.last_stats.think_budget_closed = stats.think_budget_closed;
       status.last_stats.prompt_tokens = stats.prompt_tokens;
       status.last_stats.cached_prefix_tokens = stats.cached_prefix_tokens;
       status.last_stats.generated_tokens = stats.generated_tokens;
@@ -4695,7 +4875,9 @@ struct ServeServer::Impl {
     const std::string finish_reason =
         (emitted_tool_calls > 0)
             ? "tool_calls"
-            : ((!hit_stop && (stats.hit_max_tokens || stats.generated_tokens >= req.max_tokens))
+            : ((!hit_stop && !stats.loop_terminated &&
+                (stats.hit_max_tokens ||
+                 (req.has_explicit_max_tokens && stats.generated_tokens >= req.max_tokens)))
                    ? "length"
                    : "stop");
 

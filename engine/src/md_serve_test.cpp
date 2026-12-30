@@ -1102,6 +1102,71 @@ void test_content_parts() {
     CHECK(post(R"({"type":"input_text","text":"2"},{"text":"3"})") && c.status == 200 && calls == i,
           "concatenate typed and untyped text once per request");
   }
+  uint32_t seen_default_max = 0, seen_explicit_max = 0;
+  bool seen_default_explicit = true, seen_override_explicit = false;
+  cfg.chat_handler = [&](const mdock::ChatRequest& req, const std::atomic<bool>&, bool& thinking,
+                         const auto& emit, mdock::ChatCompletionStats&, std::string&) {
+    thinking = false;
+    if (!req.has_explicit_max_tokens) {
+      seen_default_max = req.max_tokens;
+      seen_default_explicit = req.has_explicit_max_tokens;
+    } else {
+      seen_explicit_max = req.max_tokens;
+      seen_override_explicit = req.has_explicit_max_tokens;
+    }
+    return emit("ok");
+  };
+  mdock::ServeServer s2(cfg);
+  CHECK(s2.start(err), "start default max_tokens test");
+  EngineClient c2{s2.bound_port(), 0, {}};
+  CHECK(c2.request("POST", "/v1/chat/completions",
+                   R"({"model":"test","stream":false,"messages":[{"role":"user","content":"hi"}]})") &&
+        c2.status == 200 && seen_default_max == 32768 && !seen_default_explicit,
+        "default max_tokens is 32768 and marked implicit");
+  CHECK(c2.request("POST", "/v1/chat/completions",
+                   R"({"model":"test","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]})") &&
+        c2.status == 200 && seen_explicit_max == 64 && seen_override_explicit,
+        "explicit max_tokens overrides default");
+}
+
+void test_token_loop_detector_and_think_state() {
+  mdock::ThinkStreamSplitter sp(true);
+  CHECK(sp.in_think(), "starts in think");
+  (void)sp.feed("thinking...");
+  CHECK(sp.in_think(), "still in think before close tag");
+  (void)sp.feed("</think>\n\nanswer");
+  CHECK(!sp.in_think(), "exited think after close tag");
+
+  mdock::TokenLoopDetector det;
+  for (int32_t i = 0; i < 500; ++i) {
+    CHECK(!det.observe(i, "tok"), "varied tokens never trigger loop");
+  }
+  det.reset();
+  for (int32_t i = 0; i < 120; ++i) {
+    CHECK(!det.observe(42, "    "), "120 indentation space tokens do not false-trigger");
+  }
+  det.reset();
+  for (int row = 0; row < 30; ++row) {
+    for (int col = 0; col < 6; ++col) {
+      CHECK(!det.observe(1000 + col, "|"), "table sep");
+      CHECK(!det.observe(2000 + row * 10 + col, "cell"), "table cell varies");
+    }
+  }
+  det.reset();
+  bool fired_p1 = false;
+  for (int i = 0; i < 120 && !fired_p1; ++i) {
+    fired_p1 = det.observe(777, "again");
+  }
+  CHECK(fired_p1 && det.triggered(), "P=1 single-token stutter triggers loop detector");
+
+  det.reset();
+  bool fired_p20 = false;
+  for (int cycle = 0; cycle < 10 && !fired_p20; ++cycle) {
+    for (int j = 0; j < 20 && !fired_p20; ++j) {
+      fired_p20 = det.observe(500 + j, "word");
+    }
+  }
+  CHECK(fired_p20 && det.triggered(), "P=20 exact periodic phrase loop triggers detector");
 }
 
 void test_vision_content_parts() {
@@ -1533,6 +1598,7 @@ int main() {
   RUN_TEST(test_think_splitter_pre_think_random_chunks);
   RUN_TEST(test_think_splitter_plain_text_with_angle_brackets);
   RUN_TEST(test_think_splitter_qwen4_special_close_tag);
+  RUN_TEST(test_token_loop_detector_and_think_state);
   RUN_TEST(test_path_resolution);
   RUN_TEST(test_loopback_http_sse_and_cancel);
   RUN_TEST(test_sse_error_propagation_mid_stream);

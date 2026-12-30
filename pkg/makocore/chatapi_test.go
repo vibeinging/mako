@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -869,4 +870,237 @@ func TestChatVisionStageWhileStreaming(t *testing.T) {
 	if err = json.NewDecoder(poll.Body).Decode(&snap); err != nil || snap.Phase != "vision_encode" {
 		t.Fatalf("live phase %q, error %v", snap.Phase, err)
 	}
+}
+
+func TestChatLocalOllamaFallbackToNative(t *testing.T) {
+	// Reserve and immediately close a loopback port so dialing returns ECONNREFUSED deterministically.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	var nativeCalls atomic.Int32
+	var leakedAuth atomic.Bool
+	var sawThinkingFalse atomic.Bool
+	var sawEffort atomic.Value
+	blockCancel := make(chan struct{})
+	nativeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), "ollama-secret-key") {
+			leakedAuth.Store(true)
+		}
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(200)
+			io.WriteString(w, `{"ok":true}`)
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"object":"list","data":[{"id":"qwen4:35b-a3b-uncensored","supported":true,"vision":true}]}`)
+		case "/v1/chat/completions":
+			nativeCalls.Add(1)
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if v, ok := req["enable_thinking"].(bool); ok && !v {
+				sawThinkingFalse.Store(true)
+			}
+			if e, ok := req["reasoning_effort"].(string); ok && e != "" {
+				sawEffort.Store(e)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			if msgs, _ := req["messages"].([]any); len(msgs) > 0 {
+				if m0, _ := msgs[0].(map[string]any); m0["content"] == "hold-for-cancel" {
+					io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n")
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-blockCancel:
+					}
+					return
+				}
+			}
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"native-ok\"}}]}\n\n")
+			io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer nativeSrv.Close()
+	defer close(blockCancel)
+
+	// Also spin up a live Ollama stub that returns HTTP 500 to verify no duplicate retry to Native.
+	var liveOllamaCalls atomic.Int32
+	liveOllamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		liveOllamaCalls.Add(1)
+		w.WriteHeader(500)
+		io.WriteString(w, `{"error":{"message":"ollama internal error"}}`)
+	}))
+	defer liveOllamaSrv.Close()
+
+	dir := t.TempDir()
+	store, err := OpenStore(dir, testSecrets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ollamaAcct, err := store.SaveAccount(Account{
+		Provider: "Ollama",
+		Name:     "local",
+		Slug:     "local",
+		BaseURL:  "http://" + closedAddr + "/v1",
+		Protocol: "openai",
+		Enabled:  true,
+	}, "ollama-secret-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveOllamaAcct, err := store.SaveAccount(Account{
+		Provider: "Ollama",
+		Name:     "live",
+		Slug:     "live",
+		BaseURL:  liveOllamaSrv.URL + "/v1",
+		Protocol: "openai",
+		Enabled:  true,
+	}, "ollama-live-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	supportedRoute, err := store.SaveRoute(Route{
+		AccountID: ollamaAcct.ID,
+		Alias:     "ollama/local/qwen4:35b-a3b-uncensored",
+		Model:     "qwen4:35b-a3b-uncensored",
+		Name:      "Qwen4-35B-A3B 去审查版",
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsupportedRoute, err := store.SaveRoute(Route{
+		AccountID: ollamaAcct.ID,
+		Alias:     "ollama/local/unsupported:7b",
+		Model:     "unsupported:7b",
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveErrRoute, err := store.SaveRoute(Route{
+		AccountID: liveOllamaAcct.ID,
+		Alias:     "ollama/live/qwen4:35b-a3b-uncensored",
+		Model:     "qwen4:35b-a3b-uncensored",
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	activity, err := OpenActivity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats, err := OpenChatStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { chats.Close() })
+
+	nm := NewNativeManager()
+	nm.SetExternal(true)
+	nm.SetBaseURL(nativeSrv.URL)
+
+	s := NewServer(store, activity, "")
+	s.Chats = chats
+	s.Native = nm
+	ts := httptest.NewServer(s)
+	s.BaseURL = ts.URL
+	defer ts.Close()
+
+	// 1. Streaming fallback on ECONNREFUSED + enable_thinking & reasoning_effort forwarding + auth isolation + restart persistence.
+	conv, err := chats.CreateChat(supportedRoute.Alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEffortResp := apiRequest(t, ts, "POST", "/api/chat", s.Token, fmt.Sprintf(
+		`{"conversation_id":%q,"alias":%q,"reasoning_effort":"invalid","messages":[{"role":"user","content":"hi"}]}`,
+		conv.ID, supportedRoute.Alias,
+	))
+	badEffortResp.Body.Close()
+	if badEffortResp.StatusCode != 400 {
+		t.Fatalf("expected 400 on invalid reasoning_effort, got %d", badEffortResp.StatusCode)
+	}
+	body := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"enable_thinking":false,"reasoning_effort":"off","messages":[{"role":"user","content":"hi"}]}`, conv.ID, supportedRoute.Alias)
+	resp := apiRequest(t, ts, "POST", "/api/chat", s.Token, body)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "native-ok") {
+		t.Fatalf("expected 200 streaming fallback, got %d: %s", resp.StatusCode, string(raw))
+	}
+	if !sawThinkingFalse.Load() || sawEffort.Load() != "off" {
+		t.Fatalf("expected enable_thinking=false and reasoning_effort=off forwarded, got thinking=%v effort=%v",
+			sawThinkingFalse.Load(), sawEffort.Load())
+	}
+	if leakedAuth.Load() {
+		t.Fatal("ollama secret leaked to loopback native engine")
+	}
+	if nativeCalls.Load() != 1 {
+		t.Fatalf("expected 1 native call, got %d", nativeCalls.Load())
+	}
+	reopened, err := OpenChatStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	msgs, err := reopened.ChatMessages(conv.ID)
+	if err != nil || len(msgs) != 2 || string(msgs[1].Content) != `"native-ok"` {
+		t.Fatalf("expected persisted assistant reply across reopen, got err=%v msgs=%+v", err, msgs)
+	}
+
+	// 2. Unsupported model on stopped Ollama returns clear Ollama diagnostic 502.
+	conv2, err := chats.CreateChat(unsupportedRoute.Alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2 := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"hi"}]}`, conv2.ID, unsupportedRoute.Alias)
+	resp2 := apiRequest(t, ts, "POST", "/api/chat", s.Token, body2)
+	raw2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != 502 || !strings.Contains(string(raw2), "本机 Ollama 服务") {
+		t.Fatalf("expected 502 local ollama diagnostic, got %d: %s", resp2.StatusCode, string(raw2))
+	}
+
+	// 3. Live Ollama returning HTTP 500 must NOT duplicate/retry onto Native.
+	conv3, err := chats.CreateChat(liveErrRoute.Alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3 := fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"hi"}]}`, conv3.ID, liveErrRoute.Alias)
+	resp3 := apiRequest(t, ts, "POST", "/api/chat", s.Token, body3)
+	resp3.Body.Close()
+	if resp3.StatusCode != 500 || liveOllamaCalls.Load() != 1 || nativeCalls.Load() != 1 {
+		t.Fatalf("expected single live Ollama 500 without native retry, got code=%d ollama=%d native=%d",
+			resp3.StatusCode, liveOllamaCalls.Load(), nativeCalls.Load())
+	}
+
+	// 4. Client cancellation during fallback streaming aborts cleanly.
+	conv4, err := chats.CreateChat(supportedRoute.Alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req4, err := http.NewRequestWithContext(ctx, "POST", ts.URL+"/api/chat", strings.NewReader(
+		fmt.Sprintf(`{"conversation_id":%q,"alias":%q,"messages":[{"role":"user","content":"hold-for-cancel"}]}`, conv4.ID, supportedRoute.Alias),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req4.Header.Set("Authorization", "Bearer "+s.Token)
+	resp4, err := ts.Client().Do(req4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	if _, err := resp4.Body.Read(buf); err != nil {
+		t.Fatalf("expected initial streamed chunk before cancel: %v", err)
+	}
+	cancel()
+	resp4.Body.Close()
 }

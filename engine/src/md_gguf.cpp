@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -889,6 +890,95 @@ static std::vector<std::filesystem::path> mako_files() {
   return files;
 }
 
+static std::vector<std::string> discover_ollama_roots() {
+  namespace fs = std::filesystem;
+  std::vector<std::string> roots;
+  std::unordered_set<std::string> seen;
+  auto push_unique = [&](const std::string& raw) {
+    if (raw.empty()) return;
+    std::string norm = fs::path(raw).lexically_normal().string();
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    if (seen.insert(norm).second) roots.push_back(norm);
+  };
+
+  const char* home = std::getenv("HOME");
+  const std::string home_str = (home && *home) ? std::string(home) : std::string();
+
+  if (const char* env_dir = std::getenv("OLLAMA_MODELS"); env_dir && *env_dir) {
+    push_unique(env_dir);
+    if (!home_str.empty()) push_unique(home_str + "/.ollama/models");
+    return roots;
+  }
+
+  // macOS GUI apps launched via LaunchServices do not source shell dotfiles.
+  // Parse OLLAMA_MODELS assignments read-only without spawning a shell.
+  if (!home_str.empty()) {
+    static const char* kDotfiles[] = {
+        ".zshenv", ".zprofile", ".zshrc", ".profile", ".bash_profile", ".bashrc",
+    };
+    std::string found_from_rc;
+    for (const char* rc : kDotfiles) {
+      std::ifstream in(fs::path(home_str) / rc, std::ios::binary);
+      if (!in.is_open()) continue;
+      std::string line;
+      size_t total = 0;
+      while (total < (256U << 10) && std::getline(in, line)) {
+        total += line.size() + 1;
+        size_t i = 0;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+        if (i >= line.size() || line[i] == '#') continue;
+        std::string_view sv(line.data() + i, line.size() - i);
+        if (sv.starts_with("export")) {
+          if (sv.size() <= 6 || (sv[6] != ' ' && sv[6] != '\t')) continue;
+          sv.remove_prefix(6);
+          while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        }
+        if (!sv.starts_with("OLLAMA_MODELS=")) continue;
+        sv.remove_prefix(14);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        std::string val;
+        if (!sv.empty() && (sv.front() == '"' || sv.front() == '\'')) {
+          char q = sv.front();
+          sv.remove_prefix(1);
+          size_t endq = sv.find(q);
+          if (endq == std::string_view::npos) continue;
+          val.assign(sv.substr(0, endq));
+        } else {
+          size_t cut = sv.find_first_of(" \t\r;#");
+          val.assign(cut == std::string_view::npos ? sv : sv.substr(0, cut));
+        }
+        if (val.starts_with("~/")) val = home_str + val.substr(1);
+        else if (val.starts_with("$HOME/")) val = home_str + val.substr(5);
+        else if (val.starts_with("${HOME}/")) val = home_str + val.substr(7);
+        if (!val.empty() && val.front() == '/') found_from_rc = val;
+      }
+    }
+    if (!found_from_rc.empty() && can_read_external_path_bounded(found_from_rc)) {
+      std::error_code ec;
+      if (fs::is_directory(found_from_rc, ec)) push_unique(found_from_rc);
+    }
+    push_unique(home_str + "/.ollama/models");
+  }
+
+  // Also check common Ollama model stores on mounted external volumes (bounded, non-blocking).
+  std::error_code vec;
+  for (fs::directory_iterator it("/Volumes", fs::directory_options::skip_permission_denied, vec), end;
+       !vec && it != end; it.increment(vec)) {
+    const auto name = it->path().filename().string();
+    if (name.empty() || name.front() == '.' || name == "Macintosh HD") continue;
+    const std::string vol_str = it->path().string();
+    if (!can_read_external_path_bounded(vol_str)) continue;
+    for (const char* rel : {"ollama-models", ".ollama/models"}) {
+      fs::path cand = it->path() / rel;
+      std::error_code ec;
+      if (fs::is_directory(cand / "manifests", ec) || fs::is_directory(cand / "manifests-v2", ec)) {
+        push_unique(cand.string());
+      }
+    }
+  }
+  return roots;
+}
+
 bool resolve_ollama_model_blobs(const std::string& model_or_path,
                                 std::vector<std::string>& out_paths,
                                 std::string& err) {
@@ -942,13 +1032,7 @@ bool resolve_ollama_model_blobs(const std::string& model_or_path,
       "manifests-v2/ollama.com/",
       "manifests-v2/registry.ollama.ai/",
   };
-  std::vector<std::string> roots;
-  if (const char* env_dir = std::getenv("OLLAMA_MODELS"); env_dir && *env_dir) {
-    roots.emplace_back(env_dir);
-  }
-  if (const char* home = std::getenv("HOME"); home && *home) {
-    roots.push_back(std::string(home) + "/.ollama/models");
-  }
+  const std::vector<std::string> roots = discover_ollama_roots();
   for (const auto& root : roots) {
     for (const char* base : kManifestBases) {
       if (parse_ollama_manifest_file(root + "/" + base + sub_path, root + "/blobs", out_paths)) {
@@ -1329,12 +1413,20 @@ std::string resolve_mmproj_path(const std::string& model_or_path,
   };
   const fs::path primary(primary_blob_path);
   const auto dir = primary.has_parent_path() ? primary.parent_path() : fs::path(".");
+  const bool in_blobs_dir = (dir.filename() == "blobs");
   std::vector<std::pair<std::string, std::string>> matches;
   std::error_code ec;
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
     const auto& path = it->path();
-    if (!has_gguf_extension(path) || path.filename().string().starts_with('.') ||
-        path.filename() == primary.filename()) continue;
+    const auto fname = path.filename().string();
+    if (fname.empty() || fname.starts_with('.') || path.filename() == primary.filename()) continue;
+    bool candidate = has_gguf_extension(path);
+    if (!candidate && in_blobs_dir && fname.starts_with("sha256-")) {
+      std::error_code sec;
+      const auto sz = it->file_size(sec);
+      if (!sec && sz >= 256ULL && sz <= (4ULL << 30)) candidate = true;
+    }
+    if (!candidate) continue;
     GgufFile g;
     if (compatible(path, g)) matches.emplace_back(path.string(), g.get_string("general.name"));
   }
@@ -1461,14 +1553,8 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
   for (const auto& p : mako_files())
     add_candidate("mako/" + p.stem().string(), p.string(), "mako");
 
-  // 1. Scan Ollama roots: $OLLAMA_MODELS and ~/.ollama/models (manifests + manifests-v2)
-  std::vector<std::string> ollama_roots;
-  if (const char* env_dir = std::getenv("OLLAMA_MODELS"); env_dir && *env_dir) {
-    ollama_roots.emplace_back(env_dir);
-  }
-  if (const char* home = std::getenv("HOME"); home && *home) {
-    ollama_roots.push_back(std::string(home) + "/.ollama/models");
-  }
+  // 1. Scan Ollama roots: $OLLAMA_MODELS (or GUI-safe shell rc / external volumes) and ~/.ollama/models
+  const std::vector<std::string> ollama_roots = discover_ollama_roots();
 
   const char* kRegRelPaths[] = {
       "manifests/registry.ollama.ai",
@@ -1489,8 +1575,8 @@ std::vector<LocalModelInfo> list_local_gguf_models() {
         std::string fname = it->path().filename().string();
         if (fname.empty() || fname[0] == '.') continue;
 
-        fs::path rel = fs::relative(it->path(), reg_dir, fec);
-        if (fec) continue;
+        fs::path rel = it->path().lexically_relative(reg_dir);
+        if (rel.empty() || rel.begin()->string() == "..") continue;
         std::vector<std::string> parts;
         for (const auto& comp : rel) {
           parts.push_back(comp.string());
@@ -1630,6 +1716,13 @@ int main() {
   fs::copy_file(good, blobs / "sibling.gguf");
   std::ofstream(manifest) << R"({"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:base"},{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:projector"}]})";
   assert(resolve_mmproj_path("fixture", blobs / "sha256-base", 2048) == blobs / "sha256-projector");
+  // Also verify sibling sha256-* projector blob fallback when a model manifest omits the projector layer.
+  const auto no_proj_manifest = root / "manifests/registry.ollama.ai/library/fixture/noproj";
+  std::ofstream(no_proj_manifest) << R"({"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:base"}]})";
+  assert(resolve_mmproj_path("fixture:noproj", blobs / "sha256-base", 2048) == blobs / "sha256-projector" ||
+         resolve_mmproj_path("fixture:noproj", blobs / "sha256-base", 2048) == blobs / "sibling.gguf");
+  fs::remove(blobs / "sibling.gguf");
+  assert(resolve_mmproj_path("fixture:noproj", blobs / "sha256-base", 2048) == blobs / "sha256-projector");
   setenv("MAKO_MMPROJ_PATH", good.c_str(), 1);
   assert(resolve_mmproj_path("fixture", blobs / "sha256-base", 2048) == good);
   fs::remove_all(root);

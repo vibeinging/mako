@@ -16,11 +16,33 @@
   }
 
   const SIDEBAR_KEY = 'mako-chat-sidebar';
+  const THINKING_KEY = 'mako-chat-thinking';
+  const THINKING_MODE_KEY = 'mako-chat-thinking-mode';
   const loadSidebarPref = () => {
     try { return typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(SIDEBAR_KEY) !== 'collapsed' : true; } catch { return true; }
   };
   const saveSidebarPref = open => {
     try { if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(SIDEBAR_KEY, open ? 'open' : 'collapsed'); } catch {}
+  };
+  const loadThinkingMode = () => {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return 'low';
+      const v = window.localStorage.getItem(THINKING_MODE_KEY);
+      if (v === 'low' || v === 'high' || v === 'off') return v;
+      return window.localStorage.getItem(THINKING_KEY) === '0' ? 'off' : 'low';
+    } catch { return 'low'; }
+  };
+  const saveThinkingMode = mode => {
+    try { if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(THINKING_MODE_KEY, mode); } catch {}
+  };
+  const thinkingModeMeta = mode => {
+    if (mode === 'high') {
+      return { label: '深思', active: true, effort: 'high', enable: true, title: '深度思考（适合复杂代码与数学推理；点击切换为快速回答）' };
+    }
+    if (mode === 'off') {
+      return { label: '快答', active: false, effort: 'off', enable: false, title: '快速回答（跳过思考直接输出；点击切换为均衡思考）' };
+    }
+    return { label: '思考', active: true, effort: 'low', enable: true, title: '均衡思考（默认：简明推理后快速输出正文；点击切换为深度思考）' };
   };
 
   const Chat = {
@@ -33,6 +55,7 @@
     images: [],
     search: '',
     sidebarOpen: loadSidebarPref(),
+    thinkingMode: loadThinkingMode(),
     streaming: false,
     abort: null,
     loaded: false,
@@ -359,8 +382,16 @@
   }
 
   // ---- Model & Formatting Helpers ----
+  function isNativeAccountObj(a) {
+    return Boolean(a && (a.preset_id === 'native-metal' || a.provider === 'ModelDock Native' || a.provider === 'Mako Native'));
+  }
   function chatModels() {
-    return activeRoutes().filter(r => account(r.account_id).protocol === 'openai');
+    const list = activeRoutes().filter(r => account(r.account_id).protocol === 'openai');
+    return list.sort((a, b) => {
+      const na = isNativeAccountObj(account(a.account_id)) ? 0 : 1;
+      const nb = isNativeAccountObj(account(b.account_id)) ? 0 : 1;
+      return na - nb;
+    });
   }
   function routeByAlias(alias) {
     return routes().find(r => r.alias === alias) || null;
@@ -384,6 +415,11 @@
   }
   function modelOptionsHtml(models) {
     if (!models.length) return '<option value="">暂无可用 OpenAI 模型</option>';
+    const modelCounts = new Map();
+    for (const m of models) {
+      const id = String(m.model || '').toLowerCase();
+      modelCounts.set(id, (modelCounts.get(id) || 0) + 1);
+    }
     const groups = new Map();
     for (const m of models) {
       const a = account(m.account_id);
@@ -392,9 +428,15 @@
       groups.get(key).push(m);
     }
     return Array.from(groups, ([group, items]) =>
-      `<optgroup label="${h(group)}">${items.map(m =>
-        `<option value="${h(m.alias)}" ${m.alias === Chat.selectedAlias ? 'selected' : ''}>${h(m.name || m.model)}${window.MakoNative?.routeVision?.(m) ? ' · 视觉' : ''}</option>`
-      ).join('')}</optgroup>`
+      `<optgroup label="${h(group)}">${items.map(m => {
+        const a = account(m.account_id);
+        const dup = (modelCounts.get(String(m.model || '').toLowerCase()) || 0) > 1;
+        const engineTag = dup
+          ? (isNativeAccountObj(a) ? ' · 本机 Metal' : (a.provider === 'Ollama' ? ' · Ollama' : ''))
+          : '';
+        const visTag = window.MakoNative?.routeVision?.(m) ? ' · 视觉' : '';
+        return `<option value="${h(m.alias)}" ${m.alias === Chat.selectedAlias ? 'selected' : ''}>${h(m.name || m.model)}${engineTag}${visTag}</option>`;
+      }).join('')}</optgroup>`
     ).join('');
   }
   function timeAgo(ms) {
@@ -677,11 +719,22 @@
     const nativePillHtml = nativePillText
       ? `<span class="chat-native-pill mono" title="本机原生 Metal 推理指标">${h(nativePillText)}</span>`
       : '';
+    const extIoWaitMs = Number(m.nativeStats?.external_io_wait_ms) || 0;
+    const totalTurnMs = (Number(m.nativeStats?.ttft_ms) || 0) + (Number(m.nativeStats?.decode_ms) || 0);
+    const ioHintHtml = extIoWaitMs >= 5000 && (!totalTurnMs || extIoWaitMs >= 0.4 * totalTurnMs)
+      ? `<div class="chat-io-hint">外置盘动态换页等待 ${(extIoWaitMs / 1000).toFixed(1)}s · 内存占用较高时可在顶部切换「Soft-MoE 16G」免读盘提速</div>`
+      : '';
+
+    const emptyNote = m.truncated
+      ? '<p class="chat-muted-note">（思考过程已达输出长度上限，未生成正文；可点击「重新生成」或切换为下方「快答」后重试）</p>'
+      : (m.aborted
+        ? '<p class="chat-muted-note">（已在思考阶段停止生成）</p>'
+        : '<p class="chat-muted-note">（仅返回了思考内容）</p>');
 
     return `<div class="chat-row assistant" data-msg-index="${index}">
       <div class="chat-msg-col assistant">
         <div class="chat-assistant-head"><span class="chat-assistant-badge">${icon('spark')}</span><span>${h(modelLabel)}</span>${m.aborted ? '<span class="chat-aborted-pill">已停止</span>' : ''}</div>
-        <div class="chat-bubble assistant">${reasoningHtml}<div class="chat-body">${m.content ? renderMarkdown(m.content) : '<p class="chat-muted-note">（仅返回了思考内容）</p>'}</div></div>
+        <div class="chat-bubble assistant">${reasoningHtml}<div class="chat-body">${m.content ? renderMarkdown(m.content) : emptyNote}</div></div>
         <div class="chat-msg-footer">
           <div class="chat-msg-actions assistant">
             <button type="button" class="chat-act-btn" data-chat-action="copy-msg" data-index="${index}" title="复制 Markdown 原文">${icon('copy')}<span>复制</span></button>
@@ -689,6 +742,7 @@
           </div>
           ${nativePillHtml}
         </div>
+        ${ioHintHtml}
       </div>
     </div>`;
   }
@@ -811,6 +865,16 @@
     }
     const attach = document.querySelector('[data-chat-action="attach"]');
     if (attach) attach.disabled = !models.length || Chat.streaming || Chat.images.length >= 4;
+    const thinkBtn = $('chat-think-btn');
+    if (thinkBtn) {
+      const tmeta = thinkingModeMeta(Chat.thinkingMode);
+      thinkBtn.disabled = !models.length || Chat.streaming;
+      thinkBtn.classList.toggle('is-active', tmeta.active);
+      thinkBtn.setAttribute('aria-pressed', String(tmeta.active));
+      thinkBtn.title = tmeta.title;
+      const lbl = $('chat-think-label');
+      if (lbl) lbl.textContent = tmeta.label;
+    }
   }
 
   function syncDraftToInput() {
@@ -1229,7 +1293,7 @@
     updateComposerActionDOM();
 
     const history = Chat.messages
-      .filter(m => !m.streaming && !m.error && !(m.role === 'assistant' && !m.content && !m.reasoning))
+      .filter(m => !m.streaming && !m.error && !(m.role === 'assistant' && !String(plainMessageText(m.content)).trim()))
       .map(m => {
         const wire = { role: m.role, content: m.content };
         if (m.role === 'assistant' && m.reasoning) wire.reasoning_content = m.reasoning;
@@ -1297,10 +1361,13 @@
       }
     }, 1000);
     try {
+      const tmeta = thinkingModeMeta(Chat.thinkingMode);
       const payload = {
         conversation_id: Chat.currentId,
         alias: Chat.selectedAlias,
         messages: history,
+        enable_thinking: tmeta.enable,
+        reasoning_effort: tmeta.effort,
       };
       if (retry) payload.retry = true;
       if (regenerate) payload.regenerate = true;
@@ -1392,6 +1459,7 @@
               assistant.nativeStats = nativeEv;
             }
             const choice = ev.choices && ev.choices[0] ? ev.choices[0] : {};
+            if (choice.finish_reason === 'length') assistant.truncated = true;
             const delta = choice.delta || {};
             if (delta.reasoning_content) appendStream('reason', delta.reasoning_content);
             else if (delta.reasoning) appendStream('reason', delta.reasoning);
@@ -1405,7 +1473,9 @@
         if (nativeData && typeof nativeData === 'object') {
           assistant.nativeStats = nativeData;
         }
-        const msg = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message : {};
+        const firstChoice = data.choices && data.choices[0] ? data.choices[0] : {};
+        if (firstChoice.finish_reason === 'length') assistant.truncated = true;
+        const msg = firstChoice.message ? firstChoice.message : {};
         if (msg.reasoning_content) appendStream('reason', msg.reasoning_content);
         if (msg.content) appendStream('body', msg.content);
       }
@@ -1612,6 +1682,7 @@
               <div class="chat-composer-bar">
                 <div class="chat-composer-left">
                   <button type="button" class="button ghost small chat-attach-btn" data-chat-action="attach" title="添加图片（支持粘贴或拖入）" aria-label="添加图片" ${!models.length || Chat.streaming ? 'disabled' : ''}>${icon('image')}<span id="chat-attach-label">${Chat.images.length ? `图片 ${Chat.images.length}/4` : '图片'}</span></button>
+                  <button type="button" class="button ghost small chat-attach-btn chat-think-btn ${thinkingModeMeta(Chat.thinkingMode).active ? 'is-active' : ''}" id="chat-think-btn" data-chat-action="toggle-thinking" aria-pressed="${thinkingModeMeta(Chat.thinkingMode).active}" title="${h(thinkingModeMeta(Chat.thinkingMode).title)}" ${!models.length || Chat.streaming ? 'disabled' : ''}>${icon('spark')}<span id="chat-think-label">${h(thinkingModeMeta(Chat.thinkingMode).label)}</span></button>
                   <span class="chat-composer-hint">Enter 发送 · Shift+Enter 换行</span>
                 </div>
                 <div class="chat-composer-right" id="chat-composer-action">${composerActionHtml()}</div>
@@ -1710,6 +1781,11 @@
       updateScrollButton();
     }
     else if (action === 'attach') { const f = $('chat-file'); if (f) f.click(); }
+    else if (action === 'toggle-thinking') {
+      Chat.thinkingMode = Chat.thinkingMode === 'low' ? 'high' : (Chat.thinkingMode === 'high' ? 'off' : 'low');
+      saveThinkingMode(Chat.thinkingMode);
+      updateComposerActionDOM();
+    }
     else if (action === 'remove-image') {
       Chat.images.splice(Number(el.dataset.index), 1);
       updateAttachmentsDOM();
@@ -1723,7 +1799,7 @@
     }
     else if (action === 'copy-msg') {
       const m = Chat.messages[Number(el.dataset.index)];
-      if (m) copyWithFeedback(plainMessageText(m.content), el);
+      if (m) copyWithFeedback(plainMessageText(m.content) || m.reasoning || '', el);
     }
     else if (action === 'fill-prompt') {
       const input = $('chat-input');
