@@ -1,58 +1,55 @@
 \section{Problem Formulation}
 \label{sec:problem}
 
-We formalize local inference of a sparse Mixture-of-Experts (MoE) language model on a unified-memory architecture (UMA) workstation whose usable GPU working-set budget $B$ is smaller than the model's total parameter footprint. Unlike discrete-GPU servers that stage overflow tensors in high-capacity host DRAM across a PCIe link, a UMA machine shares a single physical LPDDR pool between CPU and GPU; any allocation exceeding $B$ either triggers OS swap compression or stalls directly on a $50\times$--$300\times$ storage bandwidth cliff between unified memory ($273\unit{GB/s}$) and internal NVMe ($3$--$5\unit{GB/s}$) or external USB flash ($0.8$--$1.0\unit{GB/s}$).
+We formalize local sparse MoE inference on a UMA workstation whose usable GPU working-set budget $B$ is smaller than the checkpoint footprint. Unlike discrete-GPU servers backed by high-capacity host DRAM over PCIe, a UMA machine shares one physical LPDDR pool; allocations exceeding $B$ trigger OS swap compression or stall on a $50\times$--$300\times$ storage bandwidth cliff between unified RAM ($273\unit{GB/s}$) and internal NVMe ($3$--$5\unit{GB/s}$) or external USB flash ($0.8$--$1.0\unit{GB/s}$).
 
 \hi{System Model and Objective.}
-Consider an $L$-layer sparse MoE transformer (or hybrid recurrent-attention MoE) consisting of non-routed dense parameters $\Theta_{\mathrm{dense}}$, optional per-layer token embeddings $\Theta_{\mathrm{PLE}}$, optional multimodal projection weights $\Theta_{\mathrm{vis}}$, and $L \times E$ routed expert weight triples $\{W_{l,e}\}_{l=1,\dots,L;\; e=1,\dots,E}$ where each token activates top-$k$ experts per layer ($k \ll E$). At generation step $t$ with context length $N_t$, the KV/state cache occupies $M_{\mathrm{KV}}(N_t)$ bytes. Our goal is to choose:
-(i)~a tensor placement policy $\pi_{\mathrm{place}}$ partitioning $\Theta_{\mathrm{dense}}, \Theta_{\mathrm{PLE}}, \Theta_{\mathrm{vis}}$ across unified GPU memory and zero-GPU CPU memory mappings;
-(ii)~a per-expert residency and precision map $\pi_{\mathrm{exp}}(l,e) \in \{\mathrm{Hot}, \mathrm{ColdQ2}, \mathrm{Flash}\}$ assigning each expert to native precision in GPU memory, compact low-bit resident quantization in GPU memory, or demand-paged flash storage;
-(iii)~a speculative verification width $M \ge 1$; and
-(iv)~a KV tiering policy $\pi_{\mathrm{KV}}$ maintaining at most $N_{\mathrm{phys}}$ active KV tokens in GPU memory while spilling older pages to encrypted NVMe.
-
-Formally, given a hard unified-memory budget $B$, an input distribution $\mathcal{D}$ (spanning both in-domain and unseen out-of-domain workloads), and exact full-precision next-token distributions $P_t(\cdot \mid x_{<t})$ over vocabulary $V$, \oursys solves the constrained multi-objective trade-off:
+Consider an $L$-layer sparse MoE (or hybrid recurrent-attention MoE) with non-routed dense weights $\Theta_{\mathrm{dense}}$, optional per-layer token embeddings $\Theta_{\mathrm{PLE}}$, optional vision weights $\Theta_{\mathrm{vis}}$, and $L \times E$ routed expert triples $\{W_{l,e}\}$ activating top-$k$ experts per token ($k \ll E$). At step $t$ with context length $N_t$, the KV/state cache occupies $M_{\mathrm{KV}}(N_t)$ bytes. We jointly choose:
+(i)~tensor placement $\pi_{\mathrm{place}}$ across GPU RAM and zero-GPU CPU \texttt{mmap};
+(ii)~per-expert residency $\pi_{\mathrm{exp}}(l,e) \in \{\mathrm{Hot}, \mathrm{ColdQ2}, \mathrm{Flash}\}$;
+(iii)~speculative verification width $M \ge 1$; and
+(iv)~KV tiering $\pi_{\mathrm{KV}}$ keeping at most $N_{\mathrm{phys}}$ active KV tokens on GPU.
+Given budget $B$, workload distribution $\mathcal{D}$ (in-domain and out-of-domain), and exact full-vocabulary next-token distributions $P_t(\cdot \mid x_{<t})$ over $V$, \oursys solves:
 \begin{equation}
 \label{eq:problem_obj}
 \begin{aligned}
-\min_{\pi_{\mathrm{place}},\, \pi_{\mathrm{exp}},\, M,\, \pi_{\mathrm{KV}}} \quad &
+\min_{\pi_{\mathrm{place}},\, \pi_{\mathrm{exp}},\, M,\, \pi_{\mathrm{KV}}} \;&
   \Bigl(\E_{x \sim \mathcal{D}}\bigl[\DKL(P_t \,\|\, Q_t(\pi))\bigr],\;
   T_{\mathrm{dec}}(\pi, M)\Bigr) \\
-\text{s.t.} \quad &
+\text{s.t.} \;&
   M_{\mathrm{GPU}}(\pi_{\mathrm{place}}) + M_{\mathrm{exp}}(\pi_{\mathrm{exp}}) \\
   &\quad + M_{\mathrm{KV}}(\pi_{\mathrm{KV}}) \le B,
 \end{aligned}
 \end{equation}
-where $Q_t(\pi)$ is the next-token distribution produced under configuration $\pi$, $\DKL(P_t \,\|\, Q_t) = \sum_{v=1}^{V} P_t(v)\ln\bigl(P_t(v)/Q_t(v)\bigr)$ is the exact full-vocabulary Kullback--Leibler divergence, and $T_{\mathrm{dec}}(\pi, M)$ is the mean per-committed-token decode latency:
+where $\DKL(P_t \,\|\, Q_t) = \sum_{v=1}^{V} P_t(v)\ln(P_t(v)/Q_t(v))$ is exact full-vocabulary KL divergence and $T_{\mathrm{dec}}(\pi, M)$ is mean per-committed-token decode latency:
 \begin{equation}
 \label{eq:decode_lat}
 T_{\mathrm{dec}}(\pi, M) =
   \frac{T_{\mathrm{comp}}(M) + \sum_{l=1}^{L} n_{\mathrm{miss}}(l, M)\cdot \tau_{\mathrm{io}}(l)}{\E[\ell_{\mathrm{acc}}(M)]}.
 \end{equation}
-Here $T_{\mathrm{comp}}(M)$ is GPU compute time for an $M$-token verification pass, $n_{\mathrm{miss}}(l, M)$ is the number of non-resident experts demanded in layer $l$, $\tau_{\mathrm{io}}(l)$ is the storage-tier fault latency per missed expert, and $\E[\ell_{\mathrm{acc}}(M)] \in [1, M]$ is the expected number of accepted tokens per step. Table~\ref{tab:notation} summarizes all symbols used throughout the paper.
+Here $T_{\mathrm{comp}}(M)$ is GPU compute time for an $M$-token verification pass, $n_{\mathrm{miss}}(l, M)$ is the count of non-resident experts demanded in layer $l$, $\tau_{\mathrm{io}}(l)$ is fault latency per missed expert, and $\E[\ell_{\mathrm{acc}}(M)] \in [1, M]$ is expected accepted length. Table~\ref{tab:notation} summarizes our notation.
 
 \begin{table}[t!]
 \centering
 \caption{Summary of frequently used notation.}
 \label{tab:notation}
-\footnotesize
-\setlength{\tabcolsep}{4pt}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
 \begin{tabularx}{\columnwidth}{@{}lX@{}}
 \toprule
 \textbf{Symbol} & \textbf{Definition} \\
 \midrule
 $B$ & Usable unified-memory GPU working-set budget (bytes) \\
-$L, E, k$ & Number of layers, routed experts per layer, active top-$k$ \\
-$W_{l,e}, \hat{W}^{\mathrm{Q2}}_{l,e}$ & Native (e.g., Q4\_K/Q6\_K) and Q2\_K expert weights \\
+$L, E, k$ & Layers, routed experts per layer, active top-$k$ experts \\
+$W_{l,e}, \hat{W}^{\mathrm{Q2}}_{l,e}$ & Native (Q4\_K/Q6\_K) and Q2\_K expert weight tensors \\
 $B^{\mathrm{nat}}_{l,e}, B^{\mathrm{Q2}}_{l,e}$ & Byte sizes of expert $(l,e)$ in native and Q2\_K format \\
-$\qerr(l,e)$ & Per-expert Frobenius quantization error density (Eq.~\ref{eq:qerr}) \\
-$S_{\reap}(l,e)$ & Commit-only REAP saliency score from \texttt{.eprof} \\
-$M, \ell_{\mathrm{acc}}$ & Speculative verification width and accepted tokens per step \\
-$n_{\mathrm{miss}}(l, M)$ & Missed routed experts in layer $l$ during an $M$-token step \\
-$N_t, N_{\mathrm{phys}}$ & Logical context length and bounded GPU KV token pool \\
-$\DKL(P_t \,\|\, Q_t)$ & Exact full-vocabulary ($V$) KL divergence at step $t$ \\
+$\qerr(l,e)$ & Per-expert Frobenius error density (Eq.~\ref{eq:qerr}) \\
+$S_{\reap}(l,e)$ & Commit-only REAP saliency from \texttt{.eprof} \\
+$M, \ell_{\mathrm{acc}}, n_{\mathrm{miss}}$ & Speculative width, accepted tokens, missed experts \\
+$N_t, N_{\mathrm{phys}}, \DKL$ & Context length, GPU KV pool, full-vocab KL divergence \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \hi{Running Example.}
-To make Equation~\eqref{eq:problem_obj} concrete, we carry a running example throughout the paper: deploying \texttt{Qwen4-35B-A3B-Q4\_K\_M} ($L{=}40$ trunk layers plus $1$ multi-token prediction layer, $E{=}256$ experts/layer, $k{=}8$, $V{=}248{,}320$, total file size $33.60\unit{GiB}$) on an Apple Silicon workstation under a $B{=}16\unit{GiB}$ GPU memory budget with model shards stored on an external USB SSD ($0.8$--$1.0\unit{GB/s}$). A naive runtime maps all $33.60\unit{GiB}$—including $13.11\unit{GiB}$ of sparse per-layer token embeddings (PLE)—into GPU memory, immediately exceeding $B$ by $2.1\times$ and forcing OS paging. Even after excluding PLE, the $20.55\unit{GiB}$ of GPU weights still exceed $B{=}16\unit{GiB}$, and a $128\unit{K}$ FP16 KV cache adds another $3.26\unit{GiB}$. Static $50\%$ expert pruning shrinks weights to $10.90\unit{GiB}$ but permanently destroys cold experts, causing catastrophic out-of-domain divergence ($\DKL{=}0.62$--$2.09$). Conversely, bit-exact demand paging keeps $\DKL{=}0$ but incurs over $1{,}000$ SSD traps per turn ($\tau_{\mathrm{io}} \gg T_{\mathrm{comp}}$), dragging decode down to $9$--$25\unit{tok/s}$. We show in Sections~\ref{sec:uma_disagg}--\ref{sec:flash_kv} how \oursys disaggregates PLE to $0\unit{GiB}$ GPU RAM, retains all $10{,}240$ experts in $15.44$--$15.57\unit{GiB}$ via dual-pool \softmoe with $n_{\mathrm{miss}}{=}0$, and bounds $128\unit{K}$ KV memory to $306.3\unit{MiB}$.
+Throughout the paper, we trace \texttt{Qwen4-35B-A3B-Q4\_K\_M} ($L{=}40$ trunk $+$ $1$ MTP layer, $E{=}256$, $k{=}8$, $V{=}248{,}320$, $33.60\unit{GiB}$ on external USB SSD) under a $B{=}16\unit{GiB}$ GPU budget. Mapping all $33.60\unit{GiB}$—including $13.11\unit{GiB}$ sparse PLE—into GPU RAM exceeds $B$ by $2.1\times$; even without PLE, $20.55\unit{GiB}$ GPU weights plus $3.26\unit{GiB}$ ($128\unit{K}$ KV) exceed $B$. Static $50\%$ pruning fits in $10.90\unit{GiB}$ but suffers out-of-domain collapse ($\DKL{=}0.62$--$2.09$), whereas bit-exact demand paging incurs $>1{,}000$ SSD traps per turn ($9$--$25\unit{tok/s}$). Sections~\ref{sec:uma_disagg}--\ref{sec:flash_kv} show how \oursys maps PLE to $0\unit{GiB}$ GPU RAM, retains all $10{,}240$ experts in $15.44$--$15.57\unit{GiB}$ via \softmoe ($n_{\mathrm{miss}}{=}0$), and bounds $128\unit{K}$ KV to $306.3\unit{MiB}$.

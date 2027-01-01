@@ -294,6 +294,13 @@ struct ChatCompletionStats {
   bool cancelled = false;
 };
 
+inline uint64_t compute_qwen4_gpu_bytes(uint64_t zerocopy_bytes, uint64_t repacked_bytes,
+                                        const ExpertCacheStats& cache, const SoftMoeStats& soft,
+                                        uint64_t vision_bytes = 0) {
+  const uint64_t soft_bytes = soft.active ? (soft.hot_native_bytes + soft.cold_q2_bytes) : 0ULL;
+  return zerocopy_bytes + repacked_bytes + cache.capacity_bytes + soft_bytes + vision_bytes;
+}
+
 // Optional injected chat handler for unit testing HTTP/SSE/splitter/cancel without loading real GGUF weights.
 using ChatHandler = std::function<bool(
     const ChatRequest& req,

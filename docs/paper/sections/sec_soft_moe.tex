@@ -1,25 +1,25 @@
 \section{Zero-Deletion \softmoe and Bit-Exact \flashmoe}
 \label{sec:soft_moe}
 
-Challenge~C2 asks how to fit $L \times E$ sparse routed experts inside a strict unified-memory budget $B$ without suffering either the out-of-domain collapse of static expert pruning or the SSD trap stalls of demand paging. \oursys solves this via a dual-path residency subsystem whose default interactive mode is \emph{zero-deletion in-memory \softmoe}, complemented by a strictly lossless \emph{\flashmoe} fallback.
+Challenge~C2 asks how to fit $L \times E$ routed experts inside a strict UMA budget $B$ without either static pruning's out-of-domain collapse or demand paging's SSD trap stalls. \oursys addresses this with \emph{zero-deletion in-memory \softmoe} as its default interactive path and bit-exact \emph{\flashmoe} as a strict lossless fallback.
 
-\subsection{Calibration-Free Error Density and Adaptive Hybrid Scoring}
+\subsection{Calibration-Free Error Density and Hybrid Scoring}
 \label{sec:qerr_hybrid}
 
 \hi{Zero-Deletion Dual-Pool Principle.}
-Static one-shot pruning~\cite{lasby2025reap} assumes that experts rarely activated on a calibration corpus can be permanently erased. On a personal workstation whose user switches unpredictably between C++ debugging, financial analysis, and multilingual writing, permanently erasing cold experts destroys the model's tail knowledge. \softmoe takes a fundamentally different stance: \emph{every} routed expert remains permanently resident in unified memory, eliminating SSD traps ($n_{\mathrm{miss}}{=}0$) while compressing only the cold tail from native Q4\_K/Q6\_K ($1.70$--$2.14\unit{MiB/expert}$) into compact resident Q2\_K ($0.984\unit{MiB/expert}$, a $1.73\times$--$2.17\times$ reduction).
+One-shot pruning~\cite{lasby2025reap} permanently erases experts cold on a calibration corpus, breaking tail knowledge when workstation users switch across coding, finance, and multilingual tasks. \softmoe instead keeps \emph{all} $L \times E$ experts permanently resident in unified memory ($n_{\mathrm{miss}}{=}0$), retaining hot experts in native Q4\_K/Q6\_K ($1.70$--$2.14\unit{MiB/exp}$) and compressing only the cold tail into resident Q2\_K ($0.984\unit{MiB/exp}$, $1.73\times$--$2.17\times$ smaller).
 
 \hi{Calibration-Free Error Density ($\qerr$).}
-When a user loads a newly downloaded model with zero historical telemetry ($N_{\mathrm{obs}}{=}0$), how should \softmoe decide which experts stay in the native Hot Pool and which move to the Q2\_K Cold Pool? Rather than picking uniformly or randomly, \oursys computes each expert's exact Frobenius reconstruction-error density during one-time Q2\_K transcoding:
+For newly downloaded models ($N_{\mathrm{obs}}{=}0$), \oursys scores each expert during one-time Q2\_K transcoding by exact Frobenius reconstruction-error density:
 \begin{equation}
 \label{eq:qerr}
-\qerr(l,e) = \frac{\sum_{p \in \{\mathrm{gate},\mathrm{up},\mathrm{down}\}}
-  \norm{W^{p}_{l,e} - \hat{W}^{p,\mathrm{Q2}}_{l,e}}_F^2}{B^{\mathrm{nat}}_{l,e} - B^{\mathrm{Q2}}_{l,e}}.
+\qerr(l,e) = \frac{\sum_{p \in \{\mathrm{g},\mathrm{u},\mathrm{d}\}}
+  \norm{W^{p}_{l,e} - \hat{W}^{p,\mathrm{Q2}}_{l,e}}_F^2}{B^{\mathrm{nat}}_{l,e} - B^{\mathrm{Q2}}_{l,e}},
 \end{equation}
-Equation~\eqref{eq:qerr} measures the exact squared weight distortion prevented per byte of unified memory invested in keeping expert $(l,e)$ at native precision—requiring \emph{zero} calibration text, zero forward passes, and zero domain assumptions. Because each expert's Q2\_K blocks and $\qerr(l,e)$ scalar are deterministic functions of the checkpoint, \oursys persists them in a single FNV-1a-verified same-volume sidecar (\texttt{.q2cache}); subsequent loads hit the sidecar with $0.0\unit{ms}$ transcode overhead and zero internal-SSD write amplification when the model lives on an external drive.
+where $p \in \{\mathrm{g},\mathrm{u},\mathrm{d}\}$ indexes gate, up, and down projections. Equation~\eqref{eq:qerr} measures squared distortion prevented per byte invested in native precision—requiring \emph{zero} calibration text or forward passes. Both Q2\_K blocks and $\qerr(l,e)$ are deterministic checkpoint functions persisted in an FNV-1a-verified same-volume sidecar (\texttt{.q2cache}), giving $0.0\unit{ms}$ warm transcode time and zero internal-SSD wear for external-drive checkpoints.
 
 \hi{Smooth Layer-Normalized Hybrid Transition.}
-Once the user accumulates commit-only telemetry (\S\ref{sec:commit_telemetry}), activation skew provides even stronger guidance than weight distortion alone. \oursys smoothly blends layer-normalized squared Frobenius quantization error $\tilde{q}(l,e)$ and commit-only REAP saliency $\tilde{S}_{\reap}(l,e)$ via an observation-driven schedule, normalized by the per-expert byte savings $\Delta B_{l,e} = B^{\mathrm{nat}}_{l,e} - B^{\mathrm{Q2}}_{l,e}$:
+As commit-only telemetry (\S\ref{sec:commit_telemetry}) accumulates, \oursys blends layer-normalized squared Frobenius error $\tilde{q}(l,e)$ and commit-only REAP saliency $\tilde{S}_{\reap}(l,e)$ per saved byte $\Delta B_{l,e} = B^{\mathrm{nat}}_{l,e} - B^{\mathrm{Q2}}_{l,e}$:
 \begin{equation}
 \label{eq:hybrid_score}
 \begin{aligned}
@@ -28,27 +28,19 @@ Once the user accumulates commit-only telemetry (\S\ref{sec:commit_telemetry}), 
 \gamma &= \min\!\bigl(1,\; N_{\mathrm{obs}} / 2048\bigr).
 \end{aligned}
 \end{equation}
-At cold start ($N_{\mathrm{obs}}{=}0$), $\gamma{=}0$ and \softmoe reduces cleanly to layer-normalized calibration-free $\qerr$; after $2{,}048$ committed tokens, it converges to $85\%$ saliency plus $15\%$ error-density regularization per saved byte, preserving high-sensitivity cold experts even under abrupt domain shifts. A greedy global allocator then promotes the highest-scoring experts into the Hot Native Pool until the remaining budget $B_{\mathrm{exp}}$ is filled:
-\begin{equation}
-\label{eq:budget_pack}
-\sum_{(l,e)\in\mathcal{H}} B^{\mathrm{nat}}_{l,e} + \sum_{(l,e)\notin\mathcal{H}} B^{\mathrm{Q2}}_{l,e} \le B_{\mathrm{exp}}.
-\end{equation}
-In our running example ($B{=}16\unit{GiB}$), \softmoe keeps all $10{,}240$ experts resident in $15.44$--$15.57\unit{GiB}$ of total GPU working memory (e.g., $4{,}042$--$5{,}407$ native experts in the Hot Pool and the remaining experts in the Q2\_K Cold Pool depending on whether $M{=}2$ MTP weights and $8\unit{K}$ KV buffers are active).
+Cold start ($\gamma{=}0$) reduces cleanly to calibration-free $\qerr$; after $2{,}048$ committed tokens, it converges to $85\%$ saliency plus $15\%$ error-density regularization. A greedy global allocator promotes top-scoring experts into Hot Pool $\mathcal{H}$ subject to $\sum_{\mathcal{H}} B^{\mathrm{nat}}_{l,e} + \sum_{\notin\mathcal{H}} B^{\mathrm{Q2}}_{l,e} \le B_{\mathrm{exp}}$, keeping all $10{,}240$ \texttt{Qwen4} experts resident in $15.44$--$15.57\unit{GiB}$ total GPU memory.
 
-\subsection{Lock-Free Dual-Pool Addressing and Vectorized Metal Kernels}
+\subsection{Lock-Free Dual-Pool Addressing and Metal Kernels}
 \label{sec:soft_kernels}
 
-\hi{Preserving 16-bit Batch Dispatch Invariants.}
-In \oursys's MoE execution pipeline, the batched router kernel packs each expert workgroup's token count and logical expert identifier into a single 32-bit word (\texttt{cnt << 16 | eid\_key}, with \texttt{eid\_key} $= 0$ for the shared expert and $1 \dots 256$ for routed experts). Replacing \texttt{slot\_table} with split pool indices would break this high-16-bit packing or force CPU-side re-sorting. Instead, \softmoe keeps \texttt{slot\_table} as a lock-free identity map (so \texttt{ExpertTrapState} is never triggered) and introduces an $80\unit{KiB}$ 8-byte-aligned descriptor table \texttt{SoftExpertEntry[64][256]} storing $\{\texttt{slot}, \texttt{is\_cold\_q2}, \texttt{gu\_fmt}, \texttt{down\_fmt}\}$. Every decode ($M{=}1$), speculative verification ($M{=}2$), and prefill ($B \le 512$) Metal kernel indexes \texttt{SoftExpertEntry[l][e]} in constant $O(1)$ registers and dynamically branches to the Hot Native Pool or Cold Q2\_K Pool within a single unified command buffer.
+\hi{Preserving 16-bit Dispatch Invariants.}
+\oursys's batched MoE router packs token count and logical expert ID into one 32-bit word (\texttt{cnt << 16 | eid\_key}). To avoid breaking this packing or re-sorting on CPU, \softmoe keeps \texttt{slot\_table} as a lock-free identity map (never triggering \texttt{ExpertTrapState}) and adds an $80\unit{KiB}$ 8-byte-aligned table \texttt{SoftExpertEntry[64][256]} storing $\{\texttt{slot}, \texttt{is\_cold\_q2}, \texttt{gu\_fmt}, \texttt{down\_fmt}\}$. Decode ($M{=}1$), speculative verification ($M{=}2$), and prefill ($B \le 512$) kernels dispatch transparently to Hot or Cold pools in one command buffer.
 
-\hi{Block-Vectorized Decode and Dual-Pool \texttt{MMA16} / Metal~4 \texttt{MPP} Prefill.}
-Our initial prototype dequantized dual-pool Q4\_K/Q2\_K elements via scalar helper calls, saturating ALU issue slots and throttling decode to $16.3$--$18.6\unit{tok/s}$. Refactoring \texttt{q4e\_pool\_gate} and \texttt{q4e\_pool\_down} to block-vectorized SIMD-group loads (decoding 256-element K-quant super-blocks directly in threadgroup registers using fused multiply-add) raised \softmoe decode throughput by $2.6\times$ to $41.2$--$45.8\unit{tok/s}$—matching or slightly exceeding full Q4\_K\_M because cold Q2\_K experts cut LPDDR bytes read by $\sim 45\%$. For long prompts, we further implemented dual-pool \texttt{MMA16} tiled matrix-multiply kernels (\texttt{q4e\_moe\_gate\_up\_soft\_mma16} and \texttt{down}), lifting \softmoe $5.8\unit{K}$-token prefill from $\sim 130\unit{tok/s}$ to $305.5\unit{tok/s}$ (FP32) and $322.3\unit{tok/s}$ (FP16 shared memory). On full-precision checkpoints with Metal~4, \oursys also provides vectorized \texttt{MPP matmul2d} prefill kernels reaching $343.4\unit{tok/s}$ ($+19.2\%$ over FP32), gated behind an explicit option because FP16 activation rounding induces $\DKL{=}5.81{\times}10^{-3}$ across 30 recurrent GDN layers.
+\hi{Block-Vectorized Decode and Dual-Pool \texttt{MMA16} / Metal~4 \texttt{MPP}.}
+Refactoring our initial scalar dequantization prototype into SIMD-group block-vectorized loads (\texttt{q4e\_pool\_gate}/\texttt{down}) lifted \softmoe decode $2.6\times$ from $16.3$--$18.6$ to $41.2$--$45.8\unit{tok/s}$—matching or slightly exceeding full Q4\_K\_M because cold Q2\_K reads $\sim 45\%$ fewer LPDDR bytes. Adding dual-pool tiled \texttt{MMA16} prefill lifted $5.8\unit{K}$-token prefill from $\sim 130$ to $305.5\unit{tok/s}$ (FP32) and $322.3\unit{tok/s}$ (FP16 smem). On full checkpoints with Metal~4, optional vectorized \texttt{MPP matmul2d} reaches $343.4\unit{tok/s}$ ($+19.2\%$ over FP32), gated off by default because FP16 activation rounding induces $\DKL{=}5.81{\times}10^{-3}$ across 30 recurrent GDN layers.
 
 \subsection{Bit-Exact \flashmoe Fallback and Adaptive Mode Selection}
 \label{sec:flash_moe}
 
 \hi{First-Miss Trap \& Resume with 2Q Replacement.}
-When a user requires strictly bit-exact ($\DKL{=}0$) execution or operates under an extreme $\le 12\unit{GiB}$ budget where even Uniform Q2\_K ($11.71\unit{GiB}$) leaves insufficient headroom, \oursys switches to demand-paged \flashmoe. On any layer where a routed expert is absent from GPU cache, the Metal router writes missing expert IDs into a tiny unified trap buffer and aborts the command buffer cleanly (\emph{First-Miss Trap}). The host loads only the missing experts via parallel \texttt{pread}, updates the GPU cache using a \emph{2Q replacement policy}~\cite{johnson19942q} (FIFO probation queue $A1_{\mathrm{in}}$, ghost history $A1_{\mathrm{out}}$, and protected LRU main queue $A_m$ with a per-layer minimum residency floor to prevent single-layer starvation), and resumes GPU execution from the exact trapped layer (\emph{Resume}). For models hosted on slow external USB drives (L3, $0.8$--$1.0\unit{GB/s}$), \flashmoe transparently mirrors promoted experts into an internal NVMe L2 cache ($3$--$5\unit{GB/s}$), avoiding repeated USB stalls across turns.
-
-\hi{Adaptive Mode Policy.}
-Given detected unified-memory headroom $B$ and user fidelity preference, \oursys selects its residency mode automatically: \emph{Full} when $B \ge M_{\mathrm{full}}$; zero-deletion \softmoe when $M_{\mathrm{Q2}} \le B < M_{\mathrm{full}}$ (default interactive regime); and bit-exact \flashmoe when strict $\DKL{=}0$ is requested or $B < M_{\mathrm{Q2}}$.
+When strict $\DKL{=}0$ is required or $B < M_{\mathrm{Q2}}$ ($\le 12\unit{GiB}$), \oursys activates demand-paged \flashmoe. Missing experts trigger a clean Metal \emph{First-Miss Trap}; the host fetches only missing IDs via parallel \texttt{pread}, updates the GPU cache via \emph{2Q replacement}~\cite{johnson19942q} ($A1_{\mathrm{in}} / A1_{\mathrm{out}} / A_m$ with per-layer residency floors), mirrors hot external-USB (L3) experts into an internal NVMe L2 cache, and resumes GPU execution from the exact trapped layer. \oursys selects \emph{Full} ($B \ge M_{\mathrm{full}}$), \softmoe ($M_{\mathrm{Q2}} \le B < M_{\mathrm{full}}$, default), or \flashmoe ($\DKL{=}0$ or $B < M_{\mathrm{Q2}}$) automatically.

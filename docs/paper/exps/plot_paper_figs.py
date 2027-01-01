@@ -22,6 +22,7 @@ EXP_DIR = Path(__file__).resolve().parent
 FIGS_DIR = EXP_DIR.parent / "figs"
 FIGS_DIR.mkdir(parents=True, exist_ok=True)
 RESULTS_PATH = EXP_DIR / "results.json"
+ATC27_RESULTS_PATH = EXP_DIR / "results_atc27.json"
 
 plt.rcParams.update({
     "font.family": "serif",
@@ -76,7 +77,7 @@ def plot_fig_e2e_baselines(res: dict) -> None:
         for k in keys
     ]
 
-    fig, axes = plt.subplots(1, 3, figsize=(7.05, 2.25), gridspec_kw={"width_ratios": [1.25, 1.0, 1.0]})
+    fig, axes = plt.subplots(1, 3, figsize=(7.05, 1.88), gridspec_kw={"width_ratios": [1.25, 1.0, 1.0]})
     x = np.arange(len(keys))
 
     # (a) Decode Throughput (short & long)
@@ -94,7 +95,7 @@ def plot_fig_e2e_baselines(res: dict) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=7.2)
     ax.set_ylabel("Decode Throughput (tok/s)")
-    ax.set_ylim(0, max(max(short_dec), max(long_dec)) * 1.36)
+    ax.set_ylim(0, max(max(short_dec), max(long_dec)) * 1.50)
     ax.set_title("(a) Decode Throughput (N=3)")
     ax.grid(axis="y")
     ax.set_axisbelow(True)
@@ -140,7 +141,7 @@ def plot_fig_e2e_baselines(res: dict) -> None:
 
 def plot_fig_pareto_kl_acc(res: dict) -> None:
     """Fig 3: (a) Full-vocab D_KL In-Domain vs OOD (audited Split B/C); (b) 24-Task Accuracy (Exp 2)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 2.38), gridspec_kw={"width_ratios": [1.12, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 1.94), gridspec_kw={"width_ratios": [1.12, 1.0]})
 
     # (a) Full 248,320-vocab D_KL from audited v0.9 Table B1 & Phase 1B 6.2
     methods_a = [
@@ -214,7 +215,7 @@ def plot_fig_pareto_kl_acc(res: dict) -> None:
 
 def plot_fig_flash_moe_spec() -> None:
     """Fig 4: (a) Speculative width M=1/2/8 negative result; (b) Flash-MoE budget Pareto (Tables B1, B3)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 2.35))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 1.92))
 
     # (a) Speculative Width Isolation (Table B1, N=3 ABBA)
     widths = ["M=1\n(NoSpec)", "M=2\n(MTP)", "M=8\n(DFlash2)"]
@@ -299,7 +300,7 @@ def plot_fig_flash_moe_spec() -> None:
 
 def plot_fig_flash_kv_scaling() -> None:
     """Fig 5: (a) GPU KV Scaling 8K-128K; (b) 16K Prefill Tail-Cap & 8K Refresh/Encryption Ablation."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 2.30))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 1.88))
 
     # (a) GPU KV Scaling (Table 3.2)
     ctxs = ["8K", "16K", "32K", "64K", "128K"]
@@ -339,7 +340,7 @@ def plot_fig_flash_kv_scaling() -> None:
     ax2.set_xticks(xb)
     ax2.set_xticklabels(cfgs, fontsize=7.0)
     ax2.set_ylabel("16K Prefill Throughput (tok/s)")
-    ax2.set_ylim(0, 395)
+    ax2.set_ylim(0, 455)
     ax2.grid(axis="y")
     ax2.set_axisbelow(True)
 
@@ -347,16 +348,112 @@ def plot_fig_flash_kv_scaling() -> None:
     ax2_r.plot(xb[1:], rd_gib[1:], marker="D", linestyle="--", color="#111111", markerfacecolor="white",
                markersize=4.8, linewidth=1.1, label="3-Run NVMe Read (GiB)")
     ax2_r.set_ylabel("NVMe Read Traffic (GiB)")
-    ax2_r.set_ylim(0, 18.5)
-    ax2_r.annotate("8.8x less I/O\n(96.1% speed)", xy=(4, 0.88), xytext=(1.95, 13.8),
+    ax2_r.set_ylim(0, 22.5)
+    ax2_r.annotate("8.8x less I/O\n(96.1% speed)", xy=(4, 0.88), xytext=(1.95, 14.5),
                    arrowprops={"arrowstyle": "->", "lw": 0.75, "color": "#111111"},
-                   fontsize=6.7, fontweight="bold",
-                   bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.2, "alpha": 0.94})
+                   fontsize=6.5, fontweight="bold",
+                   bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.0, "alpha": 0.94})
     ax2.set_title("(b) 16K Prefill Tail-Cap Fix & Q8_0 Spill")
     ax2_r.legend(loc="upper right", fontsize=6.7, frameon=True, facecolor="white", framealpha=0.92, edgecolor="#888888")
 
     fig.tight_layout(pad=0.6, w_pad=1.0)
     fig.savefig(FIGS_DIR / "fig_flash_kv_scaling.pdf", bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_fig_qwen3_mlx_quest(atc: dict) -> None:
+    """Fig 6: Cross-arch Qwen3-30B-A3B (MLX vs Ollama vs Mako + NVMe Flash-MoE) & Real Pure-GQA Quest Flash-KV."""
+    sys_data = atc["qwen3_30b_a3b"]["systems"]
+    order = [
+        ("mlx_apple", "Apple MLX\n(4-bit)"),
+        ("ollama_llamacpp", "Ollama\n(llama.cpp)"),
+        ("mako_full", "Mako\nFull"),
+        ("mako_flash_moe_12g_nvme", "Mako Flash\n12G (NVMe)"),
+        ("mako_flash_moe_10g_nvme", "Mako Flash\n10G (NVMe)"),
+    ]
+    keys = [k for k, _ in order if k in sys_data]
+    labels = [lbl for k, lbl in order if k in sys_data]
+
+    short_dec = [sys_data[k]["short"]["decode_tps_mean"] for k in keys]
+    short_sd = [sys_data[k]["short"]["decode_tps_sd"] for k in keys]
+    long_dec = [sys_data[k]["long"]["decode_tps_mean"] for k in keys]
+    long_sd = [sys_data[k]["long"]["decode_tps_sd"] for k in keys]
+    gpu_gib = [
+        sys_data[k].get("peak_gpu_gib", sys_data[k].get("reported_vram_gib", sys_data[k].get("gpu_bytes_gib", 0.0)))
+        for k in keys
+    ]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 1.94), gridspec_kw={"width_ratios": [1.18, 1.0]})
+
+    # (a) Qwen3-30B-A3B decode throughput & GPU memory across MLX, Ollama, Mako
+    x = np.arange(len(keys))
+    w = 0.35
+    b1 = ax1.bar(x - w / 2, short_dec, w, yerr=short_sd, capsize=2.0, label="Short Decode",
+                 facecolor="#404040", edgecolor="#111111", linewidth=0.7, error_kw={"lw": 0.7})
+    b2 = ax1.bar(x + w / 2, long_dec, w, yerr=long_sd, capsize=2.0, label="Long Decode (~3K)",
+                 facecolor="#d9d9d9", edgecolor="#111111", linewidth=0.7, hatch="///", error_kw={"lw": 0.7})
+    for bars in (b1, b2):
+        for bar in bars:
+            h = bar.get_height()
+            ax1.text(bar.get_x() + bar.get_width() / 2, h + 1.8, f"{h:.0f}",
+                     ha="center", va="bottom", fontsize=6.3)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, fontsize=6.6)
+    ax1.set_ylabel("Decode Throughput (tok/s)")
+    ax1.set_ylim(0, max(max(short_dec), max(long_dec)) * 1.48)
+    ax1.grid(axis="y")
+    ax1.set_axisbelow(True)
+
+    ax1_r = ax1.twinx()
+    ax1_r.plot(x, gpu_gib, marker="D", linestyle="--", color="#111111", markerfacecolor="white",
+               markersize=4.5, linewidth=1.1, label="Active GPU (GiB)")
+    ax1_r.set_ylabel("Active GPU Mem (GiB)")
+    ax1_r.set_ylim(0, max(gpu_gib) * 1.52)
+    ax1.set_title("(a) Qwen3-30B-A3B: MLX vs. Ollama vs. Mako")
+    h1, l1 = ax1.get_legend_handles_labels()
+    h2, l2 = ax1_r.get_legend_handles_labels()
+    ax1.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=6.1, frameon=True,
+               facecolor="white", framealpha=0.94, edgecolor="#888888")
+
+    # (b) Real Pure-GQA Quest Flash-KV on Qwen3-30B-A3B (11K & 21K, 48 layers)
+    qkv = atc.get("quest_pure_gqa_qwen3", {})
+    kv_order = [
+        ("16k_full_fp16", "11K\nFull"),
+        ("16k_quest_fp16", "11K\nQuest\nFP16"),
+        ("16k_quest_q8", "11K\nQuest\nQ8_0"),
+        ("30k_full_fp16", "21K\nFull"),
+        ("30k_quest_q8", "21K\nQuest\nQ8_0"),
+    ]
+    kv_keys = [k for k, _ in kv_order if k in qkv]
+    kv_labels = [lbl for k, lbl in kv_order if k in qkv]
+    kv_mib = [qkv[k]["gpu_kv_mib"] for k in kv_keys]
+    kv_dec = [qkv[k]["decode_tps"] for k in kv_keys]
+    kv_rec = [qkv[k]["recall_found"] for k in kv_keys]
+
+    xk = np.arange(len(kv_keys))
+    for i in range(len(kv_keys)):
+        st = BAR_STYLES[i % len(BAR_STYLES)]
+        ax2.bar(xk[i], kv_mib[i], 0.54, linewidth=0.7, **st)
+        ax2.text(xk[i], kv_mib[i] + max(kv_mib) * 0.025, f"{kv_mib[i]:.0f}M\n({kv_rec[i]}/8)",
+                 ha="center", va="bottom", fontsize=6.1)
+    ax2.set_xticks(xk)
+    ax2.set_xticklabels(kv_labels, fontsize=6.6)
+    ax2.set_ylabel("GPU KV Memory (MiB)")
+    ax2.set_ylim(0, max(kv_mib) * 1.50)
+    ax2.grid(axis="y")
+    ax2.set_axisbelow(True)
+
+    ax2_r = ax2.twinx()
+    ax2_r.plot(xk, kv_dec, marker="s", linestyle="-", color="#111111", markerfacecolor="#111111",
+               markersize=4.4, linewidth=1.15, label="Decode (tok/s)")
+    ax2_r.set_ylabel("Decode Throughput (tok/s)")
+    ax2_r.set_ylim(0, max(kv_dec) * 1.55)
+    ax2.set_title("(b) Real Pure-GQA Quest Flash-KV (48L)")
+    ax2_r.legend(loc="upper center", fontsize=6.2, frameon=True,
+                 facecolor="white", framealpha=0.94, edgecolor="#888888")
+
+    fig.tight_layout(pad=0.55, w_pad=0.95)
+    fig.savefig(FIGS_DIR / "fig_qwen3_mlx_quest.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -366,6 +463,9 @@ def main() -> None:
     plot_fig_pareto_kl_acc(res)
     plot_fig_flash_moe_spec()
     plot_fig_flash_kv_scaling()
+    if ATC27_RESULTS_PATH.exists():
+        atc = json.loads(ATC27_RESULTS_PATH.read_text(encoding="utf-8"))
+        plot_fig_qwen3_mlx_quest(atc)
     print("ALL_FIGURES_GENERATED ->", FIGS_DIR)
 
 

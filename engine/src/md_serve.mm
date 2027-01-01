@@ -2633,7 +2633,8 @@ struct ServeServer::Impl {
       const uint64_t vbytes = vision_proj ? vision_proj->gpu_bytes() : 0;
       std::lock_guard<std::mutex> lk(status_mu);
       status.vision_gpu_bytes = vbytes;
-      status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + cache.capacity_bytes + vbytes;
+      status.gpu_bytes = compute_qwen4_gpu_bytes(
+          st.gpu_zerocopy_bytes, st.gpu_repacked_bytes, cache, soft, vbytes);
       status.expert_cache = cache;
       status.flash_kv = flash;
       status.soft_moe = soft;
@@ -3341,7 +3342,8 @@ struct ServeServer::Impl {
         status.spec_mode = compute_spec_mode(st.dflash_enabled, opts.enable_ngram, st.mtp_enabled);
         status.mean_accept_len = 0.0;
         status.draft_accept_rate = 0.0;
-        status.gpu_bytes = st.gpu_zerocopy_bytes + st.gpu_repacked_bytes + st.expert_cache.capacity_bytes;
+        status.gpu_bytes = compute_qwen4_gpu_bytes(
+            st.gpu_zerocopy_bytes, st.gpu_repacked_bytes, st.expert_cache, soft, 0);
         status.expert_cache = st.expert_cache;
         status.soft_moe = soft;
         status.flash_kv = flash;

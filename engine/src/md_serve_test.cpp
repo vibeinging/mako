@@ -1583,6 +1583,31 @@ void test_idle_unload_watchdog() {
 }
 #endif
 
+void test_compute_qwen4_gpu_bytes_includes_soft_moe() {
+  mdock::ExpertCacheStats cache{};
+  cache.capacity_bytes = 2ULL << 30;
+  mdock::SoftMoeStats soft{};
+  soft.active = false;
+  soft.hot_native_bytes = 7ULL << 30;
+  soft.cold_q2_bytes = 6ULL << 30;
+  const uint64_t dense = 2564100000ULL;
+  const uint64_t repacked = 0ULL;
+  const uint64_t vision = 1053935552ULL;
+
+  CHECK(mdock::compute_qwen4_gpu_bytes(dense, repacked, cache, soft, vision) ==
+            dense + cache.capacity_bytes + vision,
+        "inactive soft_moe excluded from gpu_bytes");
+
+  cache.capacity_bytes = 0;
+  soft.active = true;
+  CHECK(mdock::compute_qwen4_gpu_bytes(dense, repacked, cache, soft, 0) ==
+            dense + soft.hot_native_bytes + soft.cold_q2_bytes,
+        "active soft_moe hot+cold bytes included in gpu_bytes");
+  CHECK(mdock::compute_qwen4_gpu_bytes(dense, repacked, cache, soft, vision) ==
+            dense + soft.hot_native_bytes + soft.cold_q2_bytes + vision,
+        "active soft_moe + vision_bytes summed without double counting");
+}
+
 }  // namespace
 
 int main() {
@@ -1599,6 +1624,7 @@ int main() {
   RUN_TEST(test_think_splitter_plain_text_with_angle_brackets);
   RUN_TEST(test_think_splitter_qwen4_special_close_tag);
   RUN_TEST(test_token_loop_detector_and_think_state);
+  RUN_TEST(test_compute_qwen4_gpu_bytes_includes_soft_moe);
   RUN_TEST(test_path_resolution);
   RUN_TEST(test_loopback_http_sse_and_cancel);
   RUN_TEST(test_sse_error_propagation_mid_stream);

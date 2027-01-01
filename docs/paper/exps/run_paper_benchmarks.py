@@ -77,7 +77,9 @@ def total_gpu_bytes(st: dict) -> int:
     base = int(st.get("gpu_bytes", 0))
     sm = st.get("soft_moe", {})
     if sm.get("active"):
-        return base + int(sm.get("hot_native_bytes", 0)) + int(sm.get("cold_q2_bytes", 0))
+        soft_sum = int(sm.get("hot_native_bytes", 0)) + int(sm.get("cold_q2_bytes", 0))
+        if base < soft_sum:
+            return base + soft_sum
     return base
 
 

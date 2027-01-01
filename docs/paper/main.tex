@@ -1,6 +1,9 @@
+% ACM SIGOPS ATC '27 Double-Blind Submission (SIGPLAN 10pt geometry, <= 11 pages excluding references).
+% For Overleaf / full TeX Live builds with official acmart.cls installed, replace lines 4-6 with:
+%   \documentclass[sigplan,10pt,anonymous,review]{acmart}
 \documentclass[10pt,twocolumn]{article}
+\usepackage{atc27_sigplan}
 
-\usepackage[letterpaper,margin=0.72in,columnsep=0.24in]{geometry}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
 \usepackage{booktabs}
@@ -13,25 +16,14 @@
 
 \input{commands}
 
-% Compact section spacing appropriate for two-column systems venues.
-\makeatletter
-\renewcommand\section{\@startsection{section}{1}{\z@}%
-  {-2.2ex \@plus -0.6ex \@minus -0.2ex}%
-  {1.0ex \@plus 0.2ex}%
-  {\normalfont\large\bfseries}}
-\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
-  {-1.6ex \@plus -0.4ex \@minus -0.2ex}%
-  {0.6ex \@plus 0.2ex}%
-  {\normalfont\normalsize\bfseries}}
-\makeatother
-
 \title{\Large\bfseries \oursys: Zero-Trap Sparse MoE Inference on Unified-Memory Workstations}
-\author{Anonymous Authors\\
-\small Research Technical Report \& Artifact Evaluation Manuscript}
+\author{\normalsize Anonymous Submission\\
+\small Paper \#XXX --- Submitted for Double-Blind Review}
 \date{}
 
 \begin{document}
 \maketitle
+\thispagestyle{firstpage}
 
 \input{sections/abstract}
 \input{sections/sec_intro}
